@@ -1,4 +1,5 @@
 import writeXlsxFile, { type Row } from 'write-excel-file/browser';
+import type { ExportOrientation } from './media';
 import {
   SHIFT_ORDER,
   formatViDate,
@@ -25,8 +26,9 @@ const EXCEL_HEADER_STYLE = {
 export async function exportWeeklyMatrixToExcel(params: {
   rows: MatrixExportRow[];
   weekDays: WeekDayInfo[];
+  orientation?: ExportOrientation;
 }): Promise<{ fileName: string; rowCount: number }> {
-  const { rows, weekDays } = params;
+  const { rows, weekDays, orientation = 'landscape' } = params;
   const header: Row = [
     { value: 'Ngày', ...EXCEL_HEADER_STYLE },
     { value: 'Họ và tên', ...EXCEL_HEADER_STYLE },
@@ -84,6 +86,8 @@ export async function exportWeeklyMatrixToExcel(params: {
           { width: 15 },
           { width: 30 },
         ],
+        stickyRowsCount: 1,
+        ...(orientation === 'landscape' ? { orientation: 'landscape' as const } : {}),
       },
     ],
     { fontFamily: 'Roboto', fontSize: 11 }

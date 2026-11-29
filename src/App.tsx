@@ -1185,7 +1185,7 @@ function MainApp() {
       }
       if (res.schemaWarning && !schemaWarningShownRef.current) {
         schemaWarningShownRef.current = true;
-        notify('info', res.schemaWarning);
+        console.warn(res.schemaWarning);
       }
       setScansLoading(false);
       setSchedulesLoading(false);
@@ -2610,8 +2610,13 @@ function MainApp() {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-center">
-          <div className="h-10 w-10 rounded-lg bg-blue-600 text-white flex items-center justify-center mx-auto">
-            <ScanBarcode className="h-5 w-5" />
+          <div className="h-14 w-14 rounded-full bg-white border border-slate-200 p-0.5 flex items-center justify-center mx-auto shadow-xs overflow-hidden">
+            <img
+              src="/assets/aistudio/Huy_hi_u_F-OPS_v_n_h_nh_th_c_ph_m_xanh_c62069aa.png"
+              alt="F-OPS Food Operations"
+              referrerPolicy="no-referrer"
+              className="h-full w-full rounded-full object-contain"
+            />
           </div>
           <h1 className="text-lg font-bold text-slate-900">
             {orphanedCallback.error
@@ -2647,10 +2652,18 @@ function MainApp() {
   if (!authReady || (currentUser && !accessChecked)) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-        <div className="text-center space-y-2">
-          <div className="h-9 w-9 rounded-lg bg-blue-600 text-white flex items-center justify-center mx-auto">
-            <ScanBarcode className="h-5 w-5" />
+        <div className="text-center space-y-3">
+          <div className="h-14 w-14 rounded-full bg-white border border-slate-200 p-0.5 flex items-center justify-center mx-auto shadow-xs overflow-hidden">
+            <img
+              src="/assets/aistudio/Huy_hi_u_F-OPS_v_n_h_nh_th_c_ph_m_xanh_c62069aa.png"
+              alt="F-OPS Food Operations"
+              referrerPolicy="no-referrer"
+              className="h-full w-full rounded-full object-contain"
+            />
           </div>
+          <p className="text-base font-bold text-slate-900">
+            F-OPS <span className="font-medium text-emerald-700">(Food Operations)</span>
+          </p>
           <p className="text-sm font-medium text-slate-600">
             Đang kiểm tra xác thực và phân quyền tài khoản...
           </p>
@@ -2832,13 +2845,23 @@ function MainApp() {
           }`}
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="h-9 w-9 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0">
-              <ScanBarcode className="h-5 w-5" />
+            <div className="h-10 w-10 rounded-full bg-white border border-slate-200 p-0.5 flex items-center justify-center shrink-0 overflow-hidden shadow-2xs">
+              <img
+                src="/assets/aistudio/Huy_hi_u_F-OPS_v_n_h_nh_th_c_ph_m_xanh_c62069aa.png"
+                alt="F-OPS Food Operations"
+                referrerPolicy="no-referrer"
+                className="h-full w-full rounded-full object-contain"
+              />
             </div>
             {!sidebarCompact && (
-              <span className="text-base font-bold tracking-tight text-slate-900 truncate">
-                Vận Hành TPCN
-              </span>
+              <div className="min-w-0 leading-tight">
+                <span className="block text-base font-bold tracking-tight text-slate-900 truncate">
+                  F-OPS
+                </span>
+                <span className="block text-[11px] font-medium text-emerald-700 truncate">
+                  Food Operations
+                </span>
+              </div>
             )}
           </div>
           {!sidebarCompact && (
@@ -2931,11 +2954,23 @@ function MainApp() {
           />
           <div className="relative w-72 max-w-[85vw] bg-white h-full flex flex-col shadow-xl z-10">
             <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200">
-              <div className="flex items-center gap-2">
-                <div className="h-8 w-8 rounded-lg bg-blue-600 text-white flex items-center justify-center">
-                  <ScanBarcode className="h-4 w-4" />
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="h-9 w-9 rounded-full bg-white border border-slate-200 p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
+                  <img
+                    src="/assets/aistudio/Huy_hi_u_F-OPS_v_n_h_nh_th_c_ph_m_xanh_c62069aa.png"
+                    alt="F-OPS Food Operations"
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full rounded-full object-contain"
+                  />
                 </div>
-                <span className="font-bold text-slate-900">Vận Hành TPCN</span>
+                <div className="min-w-0 leading-tight">
+                  <span className="block text-sm font-bold text-slate-900 truncate">
+                    F-OPS
+                  </span>
+                  <span className="block text-[11px] font-medium text-emerald-700 truncate">
+                    Food Operations
+                  </span>
+                </div>
               </div>
               <button
                 type="button"
@@ -2974,7 +3009,7 @@ function MainApp() {
       >
         {/* Mobile Compact Top App Bar (56px) */}
         <header className="md:hidden sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-xs border-b border-slate-200 px-3 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
@@ -2983,7 +3018,13 @@ function MainApp() {
             >
               <Menu className="h-5 w-5" />
             </button>
-            <span className="text-sm font-bold text-slate-900 truncate">
+            <img
+              src="/assets/aistudio/Huy_hi_u_F-OPS_v_n_h_nh_th_c_ph_m_xanh_c62069aa.png"
+              alt="F-OPS"
+              referrerPolicy="no-referrer"
+              className="h-7 w-7 rounded-full object-contain bg-white border border-slate-200 shrink-0"
+            />
+            <span className="text-base font-bold text-slate-900 truncate">
               {TAB_META[activeTab].title}
             </span>
           </div>
@@ -2992,7 +3033,7 @@ function MainApp() {
               state={syncState}
               backendMode={backendMode}
               lastSyncedAt={lastSyncedAt}
-              compact
+              iconOnly
               onRetrySync={handleForceResync}
             />
             <button
@@ -3000,6 +3041,7 @@ function MainApp() {
               onClick={() => selectTab('staff')}
               className="min-h-[40px] min-w-[36px] flex items-center justify-end shrink-0"
               aria-label="Hồ sơ cá nhân"
+              title={`${currentUser.displayName} · ${ROLE_LABELS[permissions.role]}`}
             >
               {currentUser.photoURL ? (
                 <img
@@ -3019,30 +3061,45 @@ function MainApp() {
 
         {/* Desktop / Tablet Top Bar */}
         <header className="hidden md:flex h-16 bg-white border-b border-slate-200 px-6 lg:px-8 items-center justify-between gap-4 sticky top-0 z-20">
-          <div className="min-w-0">
-            <h1 className="text-lg lg:text-xl font-bold text-slate-900 truncate">
+          <div className="min-w-0 flex-1">
+            <h1 className="text-xl font-bold text-slate-900 truncate">
               {TAB_META[activeTab].title}
             </h1>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <SyncStatusBadge
               state={syncState}
               backendMode={backendMode}
               lastSyncedAt={lastSyncedAt}
+              compact
               onRetrySync={handleForceResync}
             />
-            <span className="hidden lg:inline text-sm text-slate-500 whitespace-nowrap">
-              {ROLE_LABELS[permissions.role]} · {currentUser.email}
-            </span>
+            <button
+              type="button"
+              onClick={() => selectTab('staff')}
+              title={`${currentUser.displayName} · ${ROLE_LABELS[permissions.role]} · ${currentUser.email}`}
+              className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+            >
+              <span className="font-semibold text-slate-900 max-w-[150px] truncate">
+                {ROLE_LABELS[permissions.role]}
+              </span>
+            </button>
             {permissions.allowSupabase && (
               <button
                 type="button"
                 onClick={() => selectTab('supabase')}
-                className="min-h-[38px] inline-flex items-center gap-2 px-3 py-1.5 text-sm font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 whitespace-nowrap"
+                title={
+                  backendMode === 'supabase'
+                    ? 'Supabase Realtime đang hoạt động'
+                    : supabaseReady
+                      ? 'Supabase đã sẵn sàng'
+                      : 'Cài đặt Supabase'
+                }
+                className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 whitespace-nowrap"
               >
                 <Database
-                  className={`h-4 w-4 ${
+                  className={`h-3.5 w-3.5 ${
                     backendMode === 'supabase'
                       ? 'text-emerald-600'
                       : supabaseReady
@@ -3052,10 +3109,10 @@ function MainApp() {
                 />
                 <span>
                   {backendMode === 'supabase'
-                    ? 'Supabase Realtime'
+                    ? 'Supabase'
                     : supabaseReady
-                      ? 'Supabase sẵn sàng'
-                      : 'Cài đặt Supabase'}
+                      ? 'Supabase'
+                      : 'Cài Supabase'}
                 </span>
               </button>
             )}
@@ -3064,13 +3121,17 @@ function MainApp() {
 
         {/* Main Viewport */}
         <main
-          onPointerDownCapture={() => {
+          onClickCapture={() => {
             if (
               uiPrefs.autoCollapseSidebar !== false &&
               !uiPrefs.compactSidebar &&
               activeTab !== 'settings'
             ) {
-              setUiPrefs((prev) => ({ ...prev, compactSidebar: true }));
+              window.requestAnimationFrame(() => {
+                setUiPrefs((prev) =>
+                  prev.compactSidebar ? prev : { ...prev, compactSidebar: true }
+                );
+              });
             }
           }}
           className="flex-1 px-3 sm:px-6 lg:px-8 py-4 sm:py-6 pb-24 md:pb-10 max-w-7xl w-full mx-auto"
@@ -3255,7 +3316,7 @@ function MainApp() {
 
             {/* Group 3: Hệ thống & dữ liệu */}
             {activeTab === 'supabase' && canSeeTab('supabase') && (
-              <div className="space-y-6 max-w-3xl">
+              <div className="space-y-6">
                 <SupabasePanel
                   config={supabaseConfig}
                   configSource={supabaseConfigSource}

@@ -1,25 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
-  BellRing,
   CalendarCheck,
-  FileSpreadsheet,
-  FileText,
   Filter,
-  ImageDown,
   Plus,
   Trash2,
   X,
 } from 'lucide-react';
 import { useDebouncedValue } from '../../lib/cache';
 import { exportReturnsToExcel } from '../../lib/excel';
-import { exportTableToPdf, exportTableToPng } from '../../lib/media';
+import { exportTableToPdf, exportTableToPng, type ExportOrientation } from '../../lib/media';
 import { extractShortStaffName } from '../../lib/permissions';
-import { formatViDate, formatViDateTime } from '../../lib/scheduleMeta';
+import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
 import {
   deleteReturnRecords,
   fetchAllPoliciesForCache,
+  fetchAllReturnsForExport,
   fetchAuthorizedStaffOptions,
+  fetchReturnFilterOptions,
   fetchReturnsPage,
   upsertReturnRecord,
   useScopedRealtime,
@@ -32,6 +30,7 @@ import type {
   SupplierPolicyItem,
 } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { ExportToolbar } from '../ExportToolbar';
 import { PaginationBar } from '../PaginationBar';
 
 interface GoodsReturnTabProps {
@@ -49,6 +48,13 @@ interface GoodsReturnTabProps {
   ) => void;
 }
 
+const DEFAULT_RETURN_METHODS = [
+  'Thu hồi trực tiếp tại CH',
+  'Đổi hàng date mới 1:1',
+  'Trừ công nợ hóa đơn sau',
+  'Gửi chuyển phát về NCC',
+];
+
 function formatViDdMmYyyy(ymd: string): string {
   return formatViDate(ymd);
 }
@@ -63,7 +69,7 @@ export function GoodsReturnTab({
   onNotify,
   onLogActivity,
 }: GoodsReturnTabProps) {
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = formatYmd(new Date());
   const defaultShortPt = useMemo(
     () => extractShortStaffName(user.displayName, user.email),
     [user.displayName, user.email]
@@ -77,6 +83,11 @@ export function GoodsReturnTab({
 
   const [staffOptions, setStaffOptions] = useState<AuthorizedStaffOption[]>([]);
   const [policyCache, setPolicyCache] = useState<SupplierPolicyItem[]>([]);
+  const [tableFilterOptions, setTableFilterOptions] = useState<{
+    suppliers: string[];
+    methods: string[];
+    ptCodes: string[];
+  }>({ suppliers: [], methods: [], ptCodes: [] });
 
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
@@ -86,10 +97,10 @@ export function GoodsReturnTab({
   const [methodFilter, setMethodFilter] = useState('');
   const [ptFilter, setPtFilter] = useState('');
 
-  const dSup = useDebouncedValue(supplierFilter, 380);
   const dItem = useDebouncedValue(itemFilter, 380);
-  const dMethod = useDebouncedValue(methodFilter, 380);
-  const dPt = useDebouncedValue(ptFilter, 380);
+
+  const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
+  const [exporting, setExporting] = useState(false);
 
   const [form, setForm] = useState({
     ptCode: defaultShortPt,
@@ -103,26 +114,23 @@ export function GoodsReturnTab({
   const [completeTarget, setCompleteTarget] = useState<ReturnRecordItem | null>(null);
   const [completeDateInput, setCompleteDateInput] = useState(todayStr);
 
-  const [lastLiveNotice, setLastLiveNotice] = useState<{
-    time: string;
-    actor: string;
-    summary: string;
-  } | null>(null);
-  const lastLiveNoticeRef = useRef(lastLiveNotice);
-  lastLiveNoticeRef.current = lastLiveNotice;
-
   const [deleteTarget, setDeleteTarget] = useState<ReturnRecordItem | null>(null);
 
-  useEffect(() => {
+  const loadAuxOptions = useCallback(async () => {
     if (!client) return;
-    void Promise.all([
+    const [staff, pols, fOpts] = await Promise.all([
       fetchAuthorizedStaffOptions(client, authorizedMembers),
       fetchAllPoliciesForCache(client),
-    ]).then(([staff, pols]) => {
-      setStaffOptions(staff);
-      setPolicyCache(pols);
-    });
+      fetchReturnFilterOptions(client),
+    ]);
+    setStaffOptions(staff);
+    setPolicyCache(pols);
+    setTableFilterOptions(fOpts);
   }, [client, authorizedMembers]);
+
+  useEffect(() => {
+    void loadAuxOptions();
+  }, [loadAuxOptions]);
 
   const supplierSuggestions = useMemo(() => {
     const uniq = new Set<string>();
@@ -131,6 +139,42 @@ export function GoodsReturnTab({
     }
     return Array.from(uniq).sort((a, b) => a.localeCompare(b, 'vi'));
   }, [policyCache]);
+
+  const supplierFilterOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of [...tableFilterOptions.suppliers, ...supplierSuggestions]) {
+      const clean = s.trim();
+      if (clean && !map.has(clean.toLowerCase())) {
+        map.set(clean.toLowerCase(), clean);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'vi'));
+  }, [tableFilterOptions.suppliers, supplierSuggestions]);
+
+  const methodFilterOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of [...tableFilterOptions.methods, ...DEFAULT_RETURN_METHODS]) {
+      const clean = m.trim();
+      if (clean && !map.has(clean.toLowerCase())) {
+        map.set(clean.toLowerCase(), clean);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'vi'));
+  }, [tableFilterOptions.methods]);
+
+  const ptFilterOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const pt of [
+      ...tableFilterOptions.ptCodes,
+      ...staffOptions.map((s) => s.shortName),
+    ]) {
+      const short = extractShortStaffName(pt);
+      if (short && !map.has(short.toLowerCase())) {
+        map.set(short.toLowerCase(), short);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'vi'));
+  }, [tableFilterOptions.ptCodes, staffOptions]);
 
   const loadRows = useCallback(async () => {
     if (!client) {
@@ -141,28 +185,21 @@ export function GoodsReturnTab({
     const res = await fetchReturnsPage(client, {
       page,
       pageSize,
-      supplierFilter: dSup,
+      supplierFilter,
       itemFilter: dItem,
-      methodFilter: dMethod,
-      ptFilter: dPt,
+      methodFilter,
+      ptFilter,
     });
     if (res.error) onNotify('error', res.error);
     else {
       setRows(res.rows);
       setTotal(res.total);
-      if (res.rows[0] && !lastLiveNoticeRef.current) {
-        const top = res.rows[0];
-        setLastLiveNotice({
-          time: top.updatedAt
-            ? formatViDateTime(top.updatedAt, false)
-            : formatViDate(todayStr),
-          actor: top.updatedBy || 'Hệ thống',
-          summary: top.lastUpdateNote || `${top.supplierSystemName} · ${top.productSummary}`,
-        });
+      if (res.clampedPage && res.clampedPage !== page) {
+        setPage(res.clampedPage);
       }
     }
     setLoading(false);
-  }, [client, page, pageSize, dSup, dItem, dMethod, dPt, onNotify, todayStr]);
+  }, [client, page, pageSize, supplierFilter, dItem, methodFilter, ptFilter, onNotify]);
 
   useEffect(() => {
     void loadRows();
@@ -170,6 +207,7 @@ export function GoodsReturnTab({
 
   useScopedRealtime(client, Boolean(client), ['return_records'], () => {
     void loadRows();
+    void fetchReturnFilterOptions(client!).then(setTableFilterOptions);
   });
 
   const handleAdd = async (e: React.FormEvent) => {
@@ -179,9 +217,10 @@ export function GoodsReturnTab({
       onNotify('error', 'Nhập Tên NCC HT và Hàng đổi trả.');
       return;
     }
+    const shortPt = extractShortStaffName(form.ptCode) || defaultShortPt;
     const noteText = `Tạo mới yêu cầu đổi trả ${form.productSummary} (${form.supplierSystemName})`;
     const res = await upsertReturnRecord(client, {
-      ptCode: form.ptCode,
+      ptCode: shortPt,
       supplierSystemName: form.supplierSystemName,
       productSummary: form.productSummary,
       returnMethod: form.returnMethod,
@@ -195,11 +234,6 @@ export function GoodsReturnTab({
       onNotify('error', res.error);
       return;
     }
-    setLastLiveNotice({
-      time: formatViDateTime(new Date(), false),
-      actor: user.email,
-      summary: noteText,
-    });
     onNotify('success', 'Đã ghi nhận phiếu đổi trả hàng hóa.');
     onLogActivity('create', form.supplierSystemName, noteText);
     setForm({
@@ -211,6 +245,7 @@ export function GoodsReturnTab({
     });
     setFormOpen(false);
     void loadRows();
+    void loadAuxOptions();
   };
 
   const commitProgressUpdate = async (
@@ -235,11 +270,6 @@ export function GoodsReturnTab({
       onNotify('error', res.error);
       return;
     }
-    setLastLiveNotice({
-      time: formatViDateTime(new Date(), false),
-      actor: user.email,
-      summary: summaryText,
-    });
     onNotify('success', summaryText);
     onLogActivity('update', item.id, summaryText);
     void loadRows();
@@ -283,30 +313,82 @@ export function GoodsReturnTab({
     { header: 'Báo đổi trả', width: 92 },
   ];
 
-  const exportValues = rows.map((r, idx) => [
-    idx + 1,
-    r.ptCode || '—',
-    r.supplierSystemName,
-    r.productSummary,
-    r.returnMethod,
-    r.progress === 'completed' ? 'Đã xử lý' : 'Đang xử lý',
-    r.completedDate ? formatViDdMmYyyy(r.completedDate) : '—',
-    r.reportedDate ? formatViDdMmYyyy(r.reportedDate) : '—',
-  ]);
+  const buildExportValues = (items: ReturnRecordItem[]) =>
+    items.map((r, idx) => [
+      idx + 1,
+      extractShortStaffName(r.ptCode) || '—',
+      r.supplierSystemName,
+      r.productSummary,
+      r.returnMethod,
+      r.progress === 'completed' ? 'Đã xử lý' : 'Đang xử lý',
+      r.completedDate ? formatViDdMmYyyy(r.completedDate) : '—',
+      r.reportedDate ? formatViDdMmYyyy(r.reportedDate) : '—',
+    ]);
+
+  const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
+    if (!client) return;
+    setExporting(true);
+    try {
+      const res = await fetchAllReturnsForExport(client, {
+        supplierFilter,
+        itemFilter: dItem,
+        methodFilter,
+        ptFilter,
+      });
+      if (res.error) {
+        onNotify('error', res.error);
+        return;
+      }
+      if (res.rows.length === 0) {
+        onNotify('info', 'Không có hồ sơ đổi trả nào khớp bộ lọc để xuất.');
+        return;
+      }
+
+      const stamp = formatYmd(new Date());
+      if (format === 'png') {
+        const f = `DoiTra_${stamp}.png`;
+        await exportTableToPng(
+          'THEO DÕI ĐỔI TRẢ HÀNG HÓA',
+          `Tổng ${res.rows.length} hồ sơ đổi trả theo bộ lọc`,
+          exportColumns,
+          buildExportValues(res.rows),
+          f,
+          exportOrientation
+        );
+        onNotify('success', `Đã xuất ảnh ${f} (${res.rows.length} dòng)`);
+        onLogActivity('export', f, `Xuất ảnh Đổi trả (${res.rows.length} dòng)`);
+      } else if (format === 'pdf') {
+        const f = `DoiTra_${stamp}.pdf`;
+        await exportTableToPdf(
+          'THEO DÕI ĐỔI TRẢ HÀNG HÓA',
+          `Tổng ${res.rows.length} hồ sơ đổi trả theo bộ lọc`,
+          exportColumns,
+          buildExportValues(res.rows),
+          f,
+          exportOrientation
+        );
+        onNotify('success', `Đã xuất PDF ${f} (${res.rows.length} dòng)`);
+        onLogActivity('export', f, `Xuất PDF Đổi trả (${res.rows.length} dòng)`);
+      } else {
+        const f = await exportReturnsToExcel(res.rows, exportOrientation);
+        onNotify('success', `Đã xuất ${f} (${res.rows.length} dòng)`);
+        onLogActivity('export', f, `Xuất Excel Đổi trả (${res.rows.length} dòng)`);
+      }
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Lỗi xuất dữ liệu đổi trả.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const hasActiveFilter =
+    supplierFilter !== '' ||
+    itemFilter.trim() !== '' ||
+    methodFilter !== '' ||
+    ptFilter !== '';
 
   return (
     <div className="space-y-4">
-      {/* Live Update Notification Line */}
-      {lastLiveNotice && (
-        <div className="bg-blue-50 border border-blue-200 rounded-xl px-4 py-2.5 flex items-center gap-2.5 text-xs sm:text-sm text-blue-950">
-          <BellRing className="h-4 w-4 text-blue-600 shrink-0" />
-          <p className="truncate">
-            <strong>Cập nhật mới nhất ({lastLiveNotice.time}):</strong>{' '}
-            <span className="font-mono">{lastLiveNotice.actor}</span> · {lastLiveNotice.summary}
-          </p>
-        </div>
-      )}
-
       {/* Toolbar */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -322,78 +404,50 @@ export function GoodsReturnTab({
             <button
               type="button"
               onClick={() => setFiltersOpen((v) => !v)}
-              className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
+              className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 ${
+                hasActiveFilter
+                  ? 'border-blue-300 bg-blue-50 text-blue-700'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
             >
               <Filter className="h-3.5 w-3.5" />
-              <span>Bộ lọc</span>
+              <span>Bộ lọc{hasActiveFilter ? ' (đang lọc)' : ''}</span>
             </button>
           </div>
 
           {canExport && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={async () => {
-                  const f = `DoiTra_${new Date().toISOString().slice(0, 10)}.png`;
-                  await exportTableToPng(
-                    'THEO DÕI ĐỔI TRẢ HÀNG HÓA',
-                    `Tổng ${rows.length} hồ sơ đổi trả`,
-                    exportColumns,
-                    exportValues,
-                    f
-                  );
-                  onNotify('success', `Đã xuất ảnh ${f}`);
-                }}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
-              >
-                <ImageDown className="h-4 w-4 text-blue-600" />
-                <span>Ảnh</span>
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const f = `DoiTra_${new Date().toISOString().slice(0, 10)}.pdf`;
-                  await exportTableToPdf(
-                    'THEO DÕI ĐỔI TRẢ HÀNG HÓA',
-                    `Tổng ${rows.length} hồ sơ đổi trả`,
-                    exportColumns,
-                    exportValues,
-                    f
-                  );
-                  onNotify('success', `Đã xuất PDF ${f}`);
-                }}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
-              >
-                <FileText className="h-4 w-4 text-red-600" />
-                <span>PDF</span>
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const f = await exportReturnsToExcel(rows);
-                  onNotify('success', `Đã xuất ${f}`);
-                }}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
-              >
-                <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
-                <span>Excel</span>
-              </button>
-            </div>
+            <ExportToolbar
+              orientation={exportOrientation}
+              onChangeOrientation={setExportOrientation}
+              onExportPng={() => void handleFullExport('png')}
+              onExportPdf={() => void handleFullExport('pdf')}
+              onExportExcel={() => void handleFullExport('excel')}
+              busy={exporting}
+              disabled={total === 0}
+              compact
+            />
           )}
         </div>
 
         {filtersOpen && (
           <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <input
-              type="text"
+            <select
               value={supplierFilter}
               onChange={(e) => {
                 setSupplierFilter(e.target.value);
                 setPage(1);
               }}
-              placeholder="Tên NCC HT..."
-              className="min-h-[40px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg"
-            />
+              aria-label="Lọc theo Tên NCC HT"
+              className="min-h-[40px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="">Tất cả Tên NCC HT</option>
+              {supplierFilterOptions.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+
             <input
               type="text"
               value={itemFilter}
@@ -401,29 +455,43 @@ export function GoodsReturnTab({
                 setItemFilter(e.target.value);
                 setPage(1);
               }}
-              placeholder="Hàng đổi trả..."
+              placeholder="Tìm hàng đổi trả..."
               className="min-h-[40px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg"
             />
-            <input
-              type="text"
+
+            <select
               value={methodFilter}
               onChange={(e) => {
                 setMethodFilter(e.target.value);
                 setPage(1);
               }}
-              placeholder="Hình thức..."
-              className="min-h-[40px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg"
-            />
-            <input
-              type="text"
+              aria-label="Lọc theo Hình thức"
+              className="min-h-[40px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="">Tất cả Hình thức</option>
+              {methodFilterOptions.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+
+            <select
               value={ptFilter}
               onChange={(e) => {
                 setPtFilter(e.target.value);
                 setPage(1);
               }}
-              placeholder="Người PT..."
-              className="min-h-[40px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg"
-            />
+              aria-label="Lọc theo Người PT"
+              className="min-h-[40px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="">Tất cả Người PT</option>
+              {ptFilterOptions.map((pt) => (
+                <option key={pt} value={pt}>
+                  {pt}
+                </option>
+              ))}
+            </select>
           </div>
         )}
 
@@ -599,7 +667,7 @@ export function GoodsReturnTab({
                       {(page - 1) * pageSize + idx + 1}
                     </td>
                     <td className="py-3 px-3 text-xs font-semibold text-slate-800 whitespace-nowrap">
-                      {item.ptCode || '—'}
+                      {extractShortStaffName(item.ptCode) || '—'}
                     </td>
                     <td className="py-3 px-3 font-bold text-slate-900">
                       {item.supplierSystemName}
@@ -701,7 +769,9 @@ export function GoodsReturnTab({
                 <div className="rounded-lg bg-slate-50 p-3 space-y-1.5 text-sm">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-500">Người PT:</span>
-                    <span className="font-semibold text-slate-900">{item.ptCode || '—'}</span>
+                    <span className="font-semibold text-slate-900">
+                      {extractShortStaffName(item.ptCode) || '—'}
+                    </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-500">Hình thức:</span>

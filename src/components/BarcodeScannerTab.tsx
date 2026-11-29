@@ -5,7 +5,6 @@ import {
   CameraOff,
   Check,
   Database,
-  FileSpreadsheet,
   Flashlight,
   Focus,
   Keyboard,
@@ -17,9 +16,11 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { exportBarcodesToExcel } from '../lib/excel';
-import { formatViDateTime } from '../lib/scheduleMeta';
+import { exportTableToPdf, exportTableToPng, type ExportOrientation } from '../lib/media';
+import { formatViDateTime, formatYmd } from '../lib/scheduleMeta';
 import type { BarcodeScan } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
+import { ExportToolbar } from './ExportToolbar';
 
 interface BarcodeScannerTabProps {
   scans: BarcodeScan[];
@@ -141,9 +142,11 @@ export function BarcodeScannerTab({
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingNoteText, setEditingNoteText] = useState('');
 
-  // Confirmations
+  // Confirmations & Exports
   const [deleteTarget, setDeleteTarget] = useState<BarcodeScan | null>(null);
   const [clearSessionConfirm, setClearSessionConfirm] = useState(false);
+  const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
+  const [exporting, setExporting] = useState(false);
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const videoTrackRef = useRef<MediaStreamTrack | null>(null);
@@ -487,17 +490,68 @@ export function BarcodeScannerTab({
     [scans]
   );
 
-  const handleExportExcel = async () => {
+  const handleBarcodeExport = async (format: 'png' | 'pdf' | 'excel') => {
     if (filteredScans.length === 0) {
-      onNotify('info', 'Chưa có dữ liệu mã vạch để xuất Excel.');
+      onNotify('info', 'Chưa có dữ liệu mã vạch phù hợp bộ lọc để xuất.');
       return;
     }
-    const label = sessionFilter === 'ALL' ? 'TatCa' : sessionFilter;
-    const fileName = await exportBarcodesToExcel(filteredScans, label);
-    if (onExportLogged) {
-      onExportLogged(fileName, filteredScans.length);
+    setExporting(true);
+    try {
+      const label = sessionFilter === 'ALL' ? 'TatCa' : sessionFilter;
+      const stamp = formatYmd(new Date());
+      const cols = [
+        { header: 'STT', width: 38, align: 'center' as const },
+        { header: 'Mã vạch', width: 135 },
+        { header: 'Phiên quét', width: 135 },
+        { header: 'Định dạng', width: 82 },
+        { header: 'SL', width: 48, align: 'right' as const },
+        { header: 'Ghi chú', width: 180 },
+        { header: 'Thời gian', width: 120 },
+      ];
+      const vals = filteredScans.map((s, idx) => [
+        idx + 1,
+        s.code,
+        s.sessionName,
+        s.format,
+        s.quantity,
+        s.note || '—',
+        s.scannedAt ? formatViDateTime(s.scannedAt, true) : 'Vừa xong',
+      ]);
+
+      if (format === 'png') {
+        const fileName = `MaVach_${stamp}.png`;
+        await exportTableToPng(
+          'DANH SÁCH QUÉT MÃ VẠCH',
+          `Phiên: ${sessionFilter === 'ALL' ? 'Tất cả' : sessionFilter} · ${filteredScans.length} mã`,
+          cols,
+          vals,
+          fileName,
+          exportOrientation
+        );
+        onExportLogged?.(fileName, filteredScans.length);
+        onNotify('success', `Đã xuất ảnh: ${fileName} (${filteredScans.length} dòng)`);
+      } else if (format === 'pdf') {
+        const fileName = `MaVach_${stamp}.pdf`;
+        await exportTableToPdf(
+          'DANH SÁCH QUÉT MÃ VẠCH',
+          `Phiên: ${sessionFilter === 'ALL' ? 'Tất cả' : sessionFilter} · ${filteredScans.length} mã`,
+          cols,
+          vals,
+          fileName,
+          exportOrientation
+        );
+        onExportLogged?.(fileName, filteredScans.length);
+        onNotify('success', `Đã xuất PDF: ${fileName} (${filteredScans.length} dòng)`);
+      } else {
+        const fileName = await exportBarcodesToExcel(filteredScans, label, exportOrientation);
+        onExportLogged?.(fileName, filteredScans.length);
+        onNotify('success', `Đã xuất file Excel: ${fileName} (${filteredScans.length} dòng)`);
+      }
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Không thể xuất danh sách mã vạch.');
+    } finally {
+      setExporting(false);
     }
-    onNotify('success', `Đã xuất file Excel: ${fileName}`);
   };
 
   const saveEditedNote = async (scan: BarcodeScan) => {
@@ -929,15 +983,16 @@ export function BarcodeScannerTab({
             )}
 
             {canExport && (
-              <button
-                type="button"
-                onClick={handleExportExcel}
+              <ExportToolbar
+                orientation={exportOrientation}
+                onChangeOrientation={setExportOrientation}
+                onExportPng={() => void handleBarcodeExport('png')}
+                onExportPdf={() => void handleBarcodeExport('pdf')}
+                onExportExcel={() => void handleBarcodeExport('excel')}
+                busy={exporting}
                 disabled={filteredScans.length === 0}
-                className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2 text-sm font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-40 transition-colors whitespace-nowrap"
-              >
-                <FileSpreadsheet className="h-4 w-4" />
-                <span>Xuất Excel (.xlsx)</span>
-              </button>
+                compact
+              />
             )}
           </div>
         </div>

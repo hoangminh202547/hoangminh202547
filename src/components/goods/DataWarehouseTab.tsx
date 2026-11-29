@@ -1,12 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
-  BellRing,
   CheckSquare,
-  ChevronDown,
-  ChevronUp,
   Download,
-  FileSpreadsheet,
   Plus,
   Search,
   Trash2,
@@ -14,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useDebouncedValue } from '../../lib/cache';
 import {
+  buildColumnIndexResolver,
   downloadCatalogTemplate,
   downloadPolicyTemplate,
   exportCatalogToExcel,
@@ -22,22 +19,30 @@ import {
   normalizeCellString,
   readExcelSheetRows,
 } from '../../lib/excel';
+import {
+  exportTableToPdf,
+  exportTableToPng,
+  type ExportOrientation,
+} from '../../lib/media';
 import { extractNoticeMonthsFromPolicy } from '../../lib/permissions';
-import { formatViDateTime } from '../../lib/scheduleMeta';
+import { formatYmd } from '../../lib/scheduleMeta';
 import {
   batchDeleteCatalogWithCheck,
+  batchUpsertCatalogItems,
+  batchUpsertPolicyItems,
   deleteAllCatalogWithCheck,
   deleteAllSupplierPolicies,
   deletePoliciesBatch,
   fetchAllCatalogForCache,
+  fetchAllCatalogForExport,
   fetchAllPoliciesForCache,
+  fetchAllPoliciesForExport,
   fetchCatalogPage,
   fetchPoliciesPage,
-  fetchRecentWarehouseUpdates,
+  syncModulesFromWarehouseUpdates,
   upsertCatalogItem,
   upsertPolicyItem,
   useScopedRealtime,
-  type WarehouseUpdateEntry,
 } from '../../lib/supabaseOps';
 import type {
   AuthenticatedUser,
@@ -45,6 +50,7 @@ import type {
   SupplierPolicyItem,
 } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { ExportToolbar } from '../ExportToolbar';
 import { PaginationBar } from '../PaginationBar';
 
 interface DataWarehouseTabProps {
@@ -67,6 +73,7 @@ interface CatalogUpdateDiff {
   prevSupplier: string;
   priceChanged: boolean;
   supplierChanged: boolean;
+  metaChanged: boolean;
 }
 
 interface CatalogImportPreview {
@@ -90,10 +97,6 @@ interface PolicyImportPreview {
   errors: string[];
 }
 
-function formatDateTimeVi(iso: string | null): string {
-  return formatViDateTime(iso, false);
-}
-
 export function DataWarehouseTab({
   client,
   user,
@@ -109,11 +112,9 @@ export function DataWarehouseTab({
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 380);
   const [loading, setLoading] = useState(true);
-
-  // Recent updates notification table
-  const [recentUpdates, setRecentUpdates] = useState<WarehouseUpdateEntry[]>([]);
-  const [updatesPanelOpen, setUpdatesPanelOpen] = useState(false);
-  const [sessionUpdateBanner, setSessionUpdateBanner] = useState<string | null>(null);
+  const [exportOrientation, setExportOrientation] =
+    useState<ExportOrientation>('landscape');
+  const [exporting, setExporting] = useState(false);
 
   // Catalog state
   const [catalogRows, setCatalogRows] = useState<ProductCatalogItem[]>([]);
@@ -151,12 +152,6 @@ export function DataWarehouseTab({
   const [deletingAll, setDeletingAll] = useState(false);
   const [importing, setImporting] = useState(false);
 
-  const loadRecentUpdates = useCallback(async () => {
-    if (!client) return;
-    const list = await fetchRecentWarehouseUpdates(client, 15);
-    setRecentUpdates(list);
-  }, [client]);
-
   const loadData = useCallback(async () => {
     if (!client) {
       setLoading(false);
@@ -173,6 +168,9 @@ export function DataWarehouseTab({
       else {
         setCatalogRows(res.rows);
         setCatalogTotal(res.total);
+        if (res.clampedPage && res.clampedPage !== page) {
+          setPage(res.clampedPage);
+        }
       }
     } else {
       const res = await fetchPoliciesPage(client, {
@@ -184,6 +182,9 @@ export function DataWarehouseTab({
       else {
         setPolicyRows(res.rows);
         setPolicyTotal(res.total);
+        if (res.clampedPage && res.clampedPage !== page) {
+          setPage(res.clampedPage);
+        }
       }
     }
     setLoading(false);
@@ -191,8 +192,7 @@ export function DataWarehouseTab({
 
   useEffect(() => {
     void loadData();
-    void loadRecentUpdates();
-  }, [loadData, loadRecentUpdates]);
+  }, [loadData]);
 
   useScopedRealtime(
     client,
@@ -200,7 +200,6 @@ export function DataWarehouseTab({
     ['product_catalog', 'supplier_policies'],
     () => {
       void loadData();
-      void loadRecentUpdates();
     }
   );
 
@@ -235,10 +234,17 @@ export function DataWarehouseTab({
     if (res.error) {
       onNotify('error', res.error);
     } else {
-      onNotify('success', `Đã thêm mã hàng ${code}`);
+      const syncRes = await syncModulesFromWarehouseUpdates(client, {
+        catalogItems: [catForm],
+      });
+      const syncedTotal = syncRes.expirySynced + syncRes.promotionsSynced;
+      onNotify(
+        'success',
+        syncedTotal > 0
+          ? `Đã lưu mã hàng ${code} và đồng bộ ${syncRes.expirySynced} HSD, ${syncRes.promotionsSynced} KM.`
+          : `Đã thêm mã hàng ${code}`
+      );
       onLogActivity('create', code, `Thêm danh mục hàng ${code} - ${catForm.name}`);
-      setSessionUpdateBanner(`Vừa bổ sung mã hàng mới: ${code} — ${catForm.name}`);
-      setUpdatesPanelOpen(true);
       setCatForm({
         productCode: '',
         barcode: '',
@@ -249,7 +255,6 @@ export function DataWarehouseTab({
       });
       setShowCatForm(false);
       void loadData();
-      void loadRecentUpdates();
     }
   };
 
@@ -270,16 +275,28 @@ export function DataWarehouseTab({
     if (res.error) {
       onNotify('error', res.error);
     } else {
-      onNotify('success', `Đã lưu chính sách NCC ${polForm.supplierSystemName}`);
+      const syncRes = await syncModulesFromWarehouseUpdates(client, {
+        policies: [
+          {
+            supplierSystemName: polForm.supplierSystemName,
+            supplierName: polForm.supplierName,
+            returnPolicy: polForm.returnPolicy,
+            warnMonthsBefore: inferredMonths,
+          },
+        ],
+      });
+      const syncedTotal = syncRes.expirySynced + syncRes.returnsSynced;
+      onNotify(
+        'success',
+        syncedTotal > 0
+          ? `Đã lưu chính sách NCC ${polForm.supplierSystemName} và đồng bộ ${syncRes.expirySynced} HSD, ${syncRes.returnsSynced} Đổi trả.`
+          : `Đã lưu chính sách NCC ${polForm.supplierSystemName}`
+      );
       onLogActivity(
         'create',
         polForm.supplierSystemName,
         `Thêm chính sách đổi trả ${polForm.supplierSystemName}`
       );
-      setSessionUpdateBanner(
-        `Vừa bổ sung chính sách đổi trả NCC: ${polForm.supplierSystemName} (${polForm.returnPolicy})`
-      );
-      setUpdatesPanelOpen(true);
       setPolForm({
         category: 'TPCN',
         supplierName: '',
@@ -289,7 +306,6 @@ export function DataWarehouseTab({
       });
       setShowPolForm(false);
       void loadData();
-      void loadRecentUpdates();
     }
   };
 
@@ -313,7 +329,6 @@ export function DataWarehouseTab({
         onLogActivity('delete', 'batch', `Xóa ${res.deleted} mã hàng khỏi danh mục`);
         setSelectedCatIds(new Set());
         void loadData();
-        void loadRecentUpdates();
       }
     } else {
       const ids = Array.from(selectedPolIds);
@@ -325,7 +340,6 @@ export function DataWarehouseTab({
         onLogActivity('delete', 'batch', `Xóa ${ids.length} chính sách NCC`);
         setSelectedPolIds(new Set());
         void loadData();
-        void loadRecentUpdates();
       }
     }
     setConfirmBatchDelete(false);
@@ -345,7 +359,6 @@ export function DataWarehouseTab({
             setSelectedCatIds(new Set());
             setPage(1);
             void loadData();
-            void loadRecentUpdates();
           }
           return;
         }
@@ -377,11 +390,9 @@ export function DataWarehouseTab({
             res.blockedCodes.length > 0
               ? `Đã xóa ${res.deleted} mã hàng khỏi danh mục (giữ lại ${res.blockedCodes.length} mã đang liên kết HSD/KM).`
               : `Đã xóa toàn bộ ${res.deleted} mã hàng khỏi danh mục hiện tại.`;
-          setSessionUpdateBanner(msg);
           onLogActivity('delete', 'catalog_all', msg);
         }
         void loadData();
-        void loadRecentUpdates();
       } else {
         const res = await deleteAllSupplierPolicies(client);
         if (res.error) {
@@ -390,7 +401,6 @@ export function DataWarehouseTab({
             setSelectedPolIds(new Set());
             setPage(1);
             void loadData();
-            void loadRecentUpdates();
           }
           return;
         }
@@ -405,11 +415,9 @@ export function DataWarehouseTab({
         );
         if (res.deleted > 0) {
           const msg = `Đã xóa toàn bộ ${res.deleted} chính sách đổi trả NCC hiện tại.`;
-          setSessionUpdateBanner(msg);
           onLogActivity('delete', 'policies_all', msg);
         }
         void loadData();
-        void loadRecentUpdates();
       }
     } finally {
       setDeletingAll(false);
@@ -430,8 +438,16 @@ export function DataWarehouseTab({
         return;
       }
       const dataRows = sheetRows.slice(1);
+      const col = buildColumnIndexResolver(sheetRows[0]);
 
       if (subTab === 'catalog') {
+        const idxCode = col([/ma hang|product.?code/i, /^ma$/i], 1);
+        const idxBarcode = col([/ma vach|barcode/i], 2);
+        const idxName = col([/ten hang|ten san pham|product.?name|ten sp/i], 3);
+        const idxUnit = col([/dvt|don vi/i], 4);
+        const idxPrice = col([/gia ban|gia|price/i], 5);
+        const idxSupplier = col([/nha cung cap|ncc|supplier/i], 6);
+
         const existingAll = await fetchAllCatalogForCache(client);
         const existingMap = new Map<string, ProductCatalogItem>();
         existingAll.forEach((item) => existingMap.set(item.productCode.toLowerCase(), item));
@@ -442,51 +458,65 @@ export function DataWarehouseTab({
         let skippedCount = 0;
 
         dataRows.forEach((row, idx) => {
-          const code = normalizeCellString(row[1]);
-          const barcode = normalizeCellString(row[2]);
-          const name = normalizeCellString(row[3]);
-          const unit = normalizeCellString(row[4]);
-          const price = normalizeCellNumber(row[5], 0);
-          const supplierName = normalizeCellString(row[6]);
+          const code = normalizeCellString(row[idxCode]);
+          const barcode = normalizeCellString(row[idxBarcode]);
+          const rawName = normalizeCellString(row[idxName]);
+          const unit = normalizeCellString(row[idxUnit]);
+          const rawPriceStr = normalizeCellString(row[idxPrice]);
+          const parsedPrice = normalizeCellNumber(row[idxPrice], 0);
+          const supplierName = normalizeCellString(row[idxSupplier]);
 
-          if (!code || !name) {
-            errors.push(`Dòng ${idx + 2}: Thiếu Mã hàng hoặc Tên hàng.`);
+          if (!code) {
+            errors.push(`Dòng ${idx + 2}: Thiếu Mã hàng.`);
             return;
           }
           const existing = existingMap.get(code.toLowerCase());
+          const name = rawName || existing?.name || '';
+          if (!name) {
+            errors.push(`Dòng ${idx + 2}: Thiếu Tên hàng cho mã mới "${code}".`);
+            return;
+          }
           if (!existing) {
             toInsert.push({
               productCode: code,
               barcode,
               name,
               unit,
-              price,
+              price: parsedPrice,
               supplierName,
               updatedBy: user.email,
             });
           } else {
-            const priceChanged = existing.price !== price;
+            const finalPrice = rawPriceStr === '' ? existing.price : parsedPrice;
+            const finalSupplier = supplierName || existing.supplierName;
+            const priceChanged = existing.price !== finalPrice;
             const supplierChanged =
-              existing.supplierName.trim() !== supplierName.trim();
-            if (priceChanged || supplierChanged) {
+              existing.supplierName.trim() !== finalSupplier.trim();
+            const metaChanged = Boolean(
+              (barcode && barcode !== existing.barcode) ||
+                (rawName && rawName !== existing.name) ||
+                (unit && unit !== existing.unit)
+            );
+            if (priceChanged || supplierChanged || metaChanged) {
               toUpdate.push({
                 item: {
                   id: existing.id,
                   productCode: code,
                   barcode: barcode || existing.barcode,
-                  name: name || existing.name,
+                  name,
                   unit: unit || existing.unit,
-                  price,
-                  supplierName,
+                  price: finalPrice,
+                  supplierName: finalSupplier,
                   updatedBy: user.email,
                 },
                 prevPrice: existing.price,
                 prevSupplier: existing.supplierName,
                 priceChanged,
                 supplierChanged,
+                metaChanged,
               });
             } else {
-              // Skip rows whose price and supplier did not change to reduce write load
+              // Skip unchanged rows to reduce write load
               skippedCount += 1;
             }
           }
@@ -499,6 +529,13 @@ export function DataWarehouseTab({
           errors,
         });
       } else {
+        const idxCat = col([/nganh hang|category/i], 1);
+        const idxSupName = col([/^ten ncc$|supplier.?name/i], 2);
+        const idxSupSys = col([/ten ncc ht|ncc ht|system/i], 3);
+        const idxProd = col([/ten hang|san pham|product/i], 4);
+        const idxPol = col([/doi tra|chinh sach|policy/i], 5);
+        const idxWarn = col([/bao truoc|warn/i], 6);
+
         const existingAll = await fetchAllPoliciesForCache(client);
         const existingExactMap = new Map<string, SupplierPolicyItem>();
         const existingBySystemMap = new Map<string, SupplierPolicyItem[]>();
@@ -516,12 +553,12 @@ export function DataWarehouseTab({
         let skippedCount = 0;
 
         dataRows.forEach((row, idx) => {
-          const category = normalizeCellString(row[1]);
-          const supplierName = normalizeCellString(row[2]);
-          const supplierSystemName = normalizeCellString(row[3]);
-          const productName = normalizeCellString(row[4]) || 'Tất cả';
-          const returnPolicy = normalizeCellString(row[5]);
-          const legacyColMonths = normalizeCellNumber(row[6], 0);
+          const category = normalizeCellString(row[idxCat]);
+          const supplierName = normalizeCellString(row[idxSupName]);
+          const supplierSystemName = normalizeCellString(row[idxSupSys]);
+          const productName = normalizeCellString(row[idxProd]) || 'Tất cả';
+          const returnPolicy = normalizeCellString(row[idxPol]);
+          const legacyColMonths = normalizeCellNumber(row[idxWarn], 0);
           const warnMonthsBefore =
             extractNoticeMonthsFromPolicy(returnPolicy, legacyColMonths);
 
@@ -588,185 +625,169 @@ export function DataWarehouseTab({
   const applyCatalogImport = async () => {
     if (!client || !catImportPreview) return;
     setImporting(true);
-    let ok = 0;
     const rowsToSave = [
       ...catImportPreview.toInsert,
       ...catImportPreview.toUpdate.map((d) => d.item),
     ];
-    for (const row of rowsToSave) {
-      const res = await upsertCatalogItem(client, row);
-      if (!res.error) ok += 1;
+    const batchRes = await batchUpsertCatalogItems(client, rowsToSave);
+    if (batchRes.error) {
+      setImporting(false);
+      onNotify('error', batchRes.error);
+      return;
     }
+    const syncRes = await syncModulesFromWarehouseUpdates(client, {
+      catalogItems: rowsToSave,
+    });
     setImporting(false);
-    const summaryMsg = `Cập nhật danh mục hàng mới: +${catImportPreview.toInsert.length} mã mới, cập nhật giá/NCC ${catImportPreview.toUpdate.length} mã (bỏ qua ${catImportPreview.skippedCount} mã không đổi).`;
-    onNotify('success', `Đã cập nhật danh mục hàng (${ok} bản ghi).`);
+    const syncedTotal = syncRes.expirySynced + syncRes.promotionsSynced;
+    const summaryMsg = `Cập nhật danh mục hàng mới: +${catImportPreview.toInsert.length} mã mới, cập nhật ${catImportPreview.toUpdate.length} mã (bỏ qua ${catImportPreview.skippedCount} mã không đổi).`;
+    onNotify(
+      'success',
+      syncedTotal > 0
+        ? `Đã cập nhật danh mục hàng (${batchRes.saved} bản ghi) & đồng bộ ${syncRes.expirySynced} HSD, ${syncRes.promotionsSynced} KM.`
+        : `Đã cập nhật danh mục hàng (${batchRes.saved} bản ghi).`
+    );
     onLogActivity('update', 'catalog_import', summaryMsg);
-    setSessionUpdateBanner(summaryMsg);
-    setUpdatesPanelOpen(true);
     setCatImportPreview(null);
     void loadData();
-    void loadRecentUpdates();
   };
 
   const applyPolicyImport = async () => {
     if (!client || !polImportPreview) return;
     setImporting(true);
-    let ok = 0;
     const rowsToSave = [
       ...polImportPreview.toInsert,
       ...polImportPreview.toUpdate.map((d) => d.item),
     ];
-    for (const row of rowsToSave) {
-      const res = await upsertPolicyItem(client, row);
-      if (!res.error) ok += 1;
+    const batchRes = await batchUpsertPolicyItems(client, rowsToSave);
+    if (batchRes.error) {
+      setImporting(false);
+      onNotify('error', batchRes.error);
+      return;
     }
+    const syncRes = await syncModulesFromWarehouseUpdates(client, {
+      policies: rowsToSave,
+    });
     setImporting(false);
+    const syncedTotal = syncRes.expirySynced + syncRes.returnsSynced;
     const summaryMsg = `Cập nhật chính sách đổi trả: +${polImportPreview.toInsert.length} NCC mới, cập nhật Đổi trả SP ${polImportPreview.toUpdate.length} NCC (bỏ qua ${polImportPreview.skippedCount} dòng không đổi).`;
-    onNotify('success', `Đã cập nhật chính sách đổi trả (${ok} bản ghi).`);
+    onNotify(
+      'success',
+      syncedTotal > 0
+        ? `Đã cập nhật chính sách đổi trả (${batchRes.saved} bản ghi) & đồng bộ ${syncRes.expirySynced} HSD, ${syncRes.returnsSynced} Đổi trả.`
+        : `Đã cập nhật chính sách đổi trả (${batchRes.saved} bản ghi).`
+    );
     onLogActivity('update', 'policy_import', summaryMsg);
-    setSessionUpdateBanner(summaryMsg);
-    setUpdatesPanelOpen(true);
     setPolImportPreview(null);
     void loadData();
-    void loadRecentUpdates();
   };
 
-  const latestUpdate = recentUpdates[0] || null;
+  const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
+    if (!client || !canExport) return;
+    setExporting(true);
+    try {
+      const dateStr = formatYmd(new Date());
+      if (subTab === 'catalog') {
+        const res = await fetchAllCatalogForExport(client, { search: debouncedSearch });
+        if (res.error) {
+          onNotify('error', res.error);
+          return;
+        }
+        if (res.rows.length === 0) {
+          onNotify('info', 'Không có dữ liệu danh mục hàng phù hợp bộ lọc để xuất.');
+          return;
+        }
+        if (format === 'excel') {
+          const f = await exportCatalogToExcel(res.rows, exportOrientation);
+          onNotify('success', `Đã xuất ${f} (${res.rows.length} dòng)`);
+          onLogActivity('export', f, `Xuất Excel danh mục hàng (${res.rows.length} dòng)`);
+          return;
+        }
+        const cols = [
+          { header: 'STT', width: 42, align: 'center' as const },
+          { header: 'Mã hàng', width: 95 },
+          { header: 'Mã vạch', width: 120 },
+          { header: 'Tên hàng', width: 250 },
+          { header: 'ĐVT', width: 65 },
+          { header: 'Giá bán', width: 95, align: 'right' as const },
+          { header: 'Nhà cung cấp', width: 175 },
+        ];
+        const vals = res.rows.map((item, idx) => [
+          idx + 1,
+          item.productCode,
+          item.barcode || '—',
+          item.name,
+          item.unit || '—',
+          item.price.toLocaleString('vi-VN'),
+          item.supplierName || '—',
+        ]);
+        const title = 'KHO DỮ LIỆU — DANH MỤC HÀNG';
+        const sub = `Tổng ${res.rows.length.toLocaleString('vi-VN')} mặt hàng${debouncedSearch ? ` · Lọc: "${debouncedSearch}"` : ''}`;
+        if (format === 'png') {
+          const f = `DanhMucHang_${dateStr}.png`;
+          await exportTableToPng(title, sub, cols, vals, f, exportOrientation);
+          onNotify('success', `Đã xuất ảnh ${f} (${res.rows.length} dòng)`);
+        } else {
+          const f = `DanhMucHang_${dateStr}.pdf`;
+          await exportTableToPdf(title, sub, cols, vals, f, exportOrientation);
+          onNotify('success', `Đã xuất PDF ${f} (${res.rows.length} dòng)`);
+        }
+      } else {
+        const res = await fetchAllPoliciesForExport(client, { search: debouncedSearch });
+        if (res.error) {
+          onNotify('error', res.error);
+          return;
+        }
+        if (res.rows.length === 0) {
+          onNotify('info', 'Không có chính sách đổi trả phù hợp bộ lọc để xuất.');
+          return;
+        }
+        if (format === 'excel') {
+          const f = await exportPoliciesToExcel(res.rows, exportOrientation);
+          onNotify('success', `Đã xuất ${f} (${res.rows.length} dòng)`);
+          onLogActivity('export', f, `Xuất Excel chính sách NCC (${res.rows.length} dòng)`);
+          return;
+        }
+        const cols = [
+          { header: 'STT', width: 42, align: 'center' as const },
+          { header: 'Ngành hàng', width: 95 },
+          { header: 'Tên NCC', width: 170 },
+          { header: 'Tên NCC HT', width: 145 },
+          { header: 'Tên hàng hóa', width: 165 },
+          { header: 'Đổi trả SP', width: 225 },
+        ];
+        const vals = res.rows.map((item, idx) => [
+          idx + 1,
+          item.category || '—',
+          item.supplierName || '—',
+          item.supplierSystemName,
+          item.productName || 'Tất cả',
+          item.returnPolicy,
+        ]);
+        const title = 'KHO DỮ LIỆU — CHÍNH SÁCH ĐỔI TRẢ NCC';
+        const sub = `Tổng ${res.rows.length.toLocaleString('vi-VN')} chính sách${debouncedSearch ? ` · Lọc: "${debouncedSearch}"` : ''}`;
+        if (format === 'png') {
+          const f = `ChinhSachNCC_${dateStr}.png`;
+          await exportTableToPng(title, sub, cols, vals, f, exportOrientation);
+          onNotify('success', `Đã xuất ảnh ${f} (${res.rows.length} dòng)`);
+        } else {
+          const f = `ChinhSachNCC_${dateStr}.pdf`;
+          await exportTableToPdf(title, sub, cols, vals, f, exportOrientation);
+          onNotify('success', `Đã xuất PDF ${f} (${res.rows.length} dòng)`);
+        }
+      }
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Không thể xuất dữ liệu kho.'
+      );
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <div className="space-y-4">
-      {/* Warehouse Recent Updates Notification Banner & Table */}
-      {(latestUpdate || sessionUpdateBanner) && (
-        <div className="bg-blue-50/90 border border-blue-200 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-              <BellRing className="h-4 w-4 text-blue-600 shrink-0 mt-0.5 sm:mt-0" />
-              <div className="min-w-0 text-sm text-blue-950">
-                {sessionUpdateBanner ? (
-                  <p className="font-semibold text-blue-900">{sessionUpdateBanner}</p>
-                ) : latestUpdate ? (
-                  <p className="truncate">
-                    <span className="font-bold">Cập nhật mới nhất kho dữ liệu:</span>{' '}
-                    <span className="font-semibold text-blue-800">
-                      [{latestUpdate.source === 'catalog' ? 'Danh mục hàng' : 'Chính sách NCC'}]
-                    </span>{' '}
-                    {latestUpdate.codeOrSystem} — {latestUpdate.title}{' '}
-                    <span className="text-xs text-slate-600">
-                      ({formatDateTimeVi(latestUpdate.updatedAt || latestUpdate.createdAt)})
-                    </span>
-                  </p>
-                ) : null}
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setUpdatesPanelOpen((v) => !v)}
-              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-blue-300 text-xs font-semibold text-blue-800 hover:bg-blue-100 inline-flex items-center gap-1.5 self-start sm:self-auto whitespace-nowrap shrink-0"
-            >
-              <span>
-                {updatesPanelOpen ? 'Ẩn bảng cập nhật' : `Xem bảng thông báo (${recentUpdates.length})`}
-              </span>
-              {updatesPanelOpen ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
-            </button>
-          </div>
-
-          {updatesPanelOpen && (
-            <div className="border-t border-blue-200 bg-white">
-              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
-                <p className="text-xs sm:text-sm font-bold text-slate-900">
-                  Bảng thông báo bổ sung &amp; cập nhật mới Kho dữ liệu (Danh mục hàng &amp; Chính sách NCC)
-                </p>
-                <span className="text-xs text-slate-500 tabular-nums">
-                  {recentUpdates.length} mục gần nhất
-                </span>
-              </div>
-
-              {/* Desktop updates table */}
-              <div className="hidden md:block overflow-x-auto max-h-72">
-                <table className="w-full text-left border-collapse text-sm">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                      <th className="py-2.5 px-3">Loại</th>
-                      <th className="py-2.5 px-3">Phân hệ</th>
-                      <th className="py-2.5 px-3">Mã hàng / Tên NCC HT</th>
-                      <th className="py-2.5 px-3">Tên hàng / Sản phẩm</th>
-                      <th className="py-2.5 px-3">Chi tiết cập nhật</th>
-                      <th className="py-2.5 px-3">Người cập nhật</th>
-                      <th className="py-2.5 px-3">Thời gian</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {recentUpdates.map((u) => (
-                      <tr key={u.id} className="hover:bg-slate-50/70">
-                        <td className="py-2 px-3 whitespace-nowrap">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded border text-xs font-semibold ${
-                              u.isNew
-                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                                : 'bg-blue-50 border-blue-200 text-blue-700'
-                            }`}
-                          >
-                            {u.isNew ? 'Bổ sung mới' : 'Cập nhật'}
-                          </span>
-                        </td>
-                        <td className="py-2 px-3 text-xs font-medium text-slate-700 whitespace-nowrap">
-                          {u.source === 'catalog' ? 'Danh mục hàng' : 'Chính sách NCC'}
-                        </td>
-                        <td className="py-2 px-3 font-mono text-xs font-bold text-slate-900">
-                          {u.codeOrSystem}
-                        </td>
-                        <td className="py-2 px-3 text-slate-900 font-medium">{u.title}</td>
-                        <td className="py-2 px-3 text-xs text-slate-700">{u.detail}</td>
-                        <td className="py-2 px-3 text-xs text-slate-600 font-mono">
-                          {u.updatedBy || '—'}
-                        </td>
-                        <td className="py-2 px-3 text-xs text-slate-500 font-mono whitespace-nowrap tabular-nums">
-                          {formatDateTimeVi(u.updatedAt || u.createdAt)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Mobile portrait cards for warehouse updates */}
-              <div className="md:hidden divide-y divide-slate-100 max-h-80 overflow-y-auto">
-                {recentUpdates.map((u) => (
-                  <div key={u.id} className="p-3.5 space-y-1.5 text-sm">
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={`inline-block px-2 py-0.5 rounded border text-xs font-semibold ${
-                          u.isNew
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                            : 'bg-blue-50 border-blue-200 text-blue-700'
-                        }`}
-                      >
-                        {u.isNew ? 'Bổ sung mới' : 'Cập nhật'} ·{' '}
-                        {u.source === 'catalog' ? 'Danh mục hàng' : 'Chính sách NCC'}
-                      </span>
-                      <span className="text-xs text-slate-500 font-mono tabular-nums">
-                        {formatDateTimeVi(u.updatedAt || u.createdAt)}
-                      </span>
-                    </div>
-                    <p className="font-bold text-slate-900">
-                      {u.codeOrSystem} — {u.title}
-                    </p>
-                    <p className="text-xs text-slate-700">{u.detail}</p>
-                    <p className="text-xs text-slate-500 font-mono">
-                      Người cập nhật: {u.updatedBy || '—'}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
       {/* Sub-tabs */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="inline-flex p-1 bg-slate-100 rounded-lg border border-slate-200 self-start">
@@ -828,22 +849,15 @@ export function DataWarehouseTab({
           )}
 
           {canExport && (
-            <button
-              type="button"
-              onClick={async () => {
-                if (subTab === 'catalog') {
-                  const f = await exportCatalogToExcel(catalogRows);
-                  onNotify('success', `Đã xuất ${f}`);
-                } else {
-                  const f = await exportPoliciesToExcel(policyRows);
-                  onNotify('success', `Đã xuất ${f}`);
-                }
-              }}
-              className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
-              <span>Xuất Excel</span>
-            </button>
+            <ExportToolbar
+              orientation={exportOrientation}
+              onChangeOrientation={setExportOrientation}
+              onExportPng={() => void handleFullExport('png')}
+              onExportPdf={() => void handleFullExport('pdf')}
+              onExportExcel={() => void handleFullExport('excel')}
+              busy={exporting}
+              compact
+            />
           )}
 
           {canEdit && (
@@ -1006,7 +1020,9 @@ export function DataWarehouseTab({
                                 ? 'Đổi giá & NCC'
                                 : diff.priceChanged
                                   ? 'Đổi giá bán'
-                                  : 'Đổi NCC'}
+                                  : diff.supplierChanged
+                                    ? 'Đổi NCC'
+                                    : 'Cập nhật TT'}
                             </span>
                           </td>
                           <td className="py-2 px-3 font-mono text-xs font-bold text-slate-900">

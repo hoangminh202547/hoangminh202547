@@ -1,6 +1,10 @@
 import { readSheet } from 'read-excel-file/browser';
 import writeXlsxFile, { type Row } from 'write-excel-file/browser';
-import { extractNoticeMonthsFromPolicy } from './permissions';
+import type { ExportOrientation } from './media';
+import {
+  extractNoticeMonthsFromPolicy,
+  extractShortStaffName,
+} from './permissions';
 import type {
   AttendanceNoteEntry,
   AttendanceRecord,
@@ -16,7 +20,7 @@ import type {
   WorkSchedule,
 } from '../types';
 
-import { formatViDate } from './scheduleMeta';
+import { formatViDate, formatYmd } from './scheduleMeta';
 
 function formatDateTime(value: string | null | undefined): string {
   if (!value) return '';
@@ -36,6 +40,13 @@ const HEADER_STYLE = {
   backgroundColor: '#F1F5F9',
   color: '#0F172A',
 };
+
+function sheetOrientationProps(orientation: ExportOrientation) {
+  return {
+    stickyRowsCount: 1,
+    ...(orientation === 'landscape' ? { orientation: 'landscape' as const } : {}),
+  };
+}
 
 /**
  * Strips ONLY trailing "(B)" suffix from product name and sets hasBBadge flag.
@@ -58,8 +69,8 @@ export function parseTrailingBadgeB(rawName: string): {
 
 export function normalizeCellString(v: unknown): string {
   if (v === null || v === undefined) return '';
-  if (v instanceof Date) {
-    return v.toISOString().slice(0, 10);
+  if (v instanceof Date && !Number.isNaN(v.getTime())) {
+    return formatYmd(v);
   }
   return String(v).trim();
 }
@@ -95,12 +106,35 @@ export async function readExcelSheetRows(file: File): Promise<unknown[][]> {
   return rows.map((row) => row.map((cell) => (cell === null || cell === undefined ? '' : cell)));
 }
 
+/**
+ * Header-aware column resolver helper for Excel imports
+ */
+export function buildColumnIndexResolver(headerRow: unknown[]) {
+  const normalizedHeaders = headerRow.map((cell) =>
+    normalizeCellString(cell)
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
+
+  return (patterns: RegExp[], fallbackIndex: number): number => {
+    for (const pat of patterns) {
+      const idx = normalizedHeaders.findIndex((h) => pat.test(h));
+      if (idx !== -1) return idx;
+    }
+    return fallbackIndex;
+  };
+}
+
 // ============================================================================
-// Barcode & Schedule Exports (Preserved)
+// Barcode & Schedule Exports
 // ============================================================================
 export async function exportBarcodesToExcel(
   scans: BarcodeScan[],
-  sessionLabel = 'TatCa'
+  sessionLabel = 'TatCa',
+  orientation: ExportOrientation = 'landscape'
 ): Promise<string> {
   const detailHeader: Row = [
     { value: 'STT', ...HEADER_STYLE },
@@ -170,7 +204,7 @@ export async function exportBarcodesToExcel(
     { type: Number, value: item.entries },
   ]);
 
-  const dateStamp = new Date().toISOString().slice(0, 10);
+  const dateStamp = formatYmd(new Date());
   const safeSession =
     sessionLabel.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 24) || 'PhienQuet';
   const fileName = `MaVach_${safeSession}_${dateStamp}.xlsx`;
@@ -192,6 +226,7 @@ export async function exportBarcodesToExcel(
           { width: 10 },
           { width: 18 },
         ],
+        ...sheetOrientationProps(orientation),
       },
       {
         sheet: 'Tổng hợp mã vạch',
@@ -204,6 +239,7 @@ export async function exportBarcodesToExcel(
           { width: 16 },
           { width: 14 },
         ],
+        ...sheetOrientationProps(orientation),
       },
     ],
     { fontFamily: 'Roboto', fontSize: 11 }
@@ -228,7 +264,8 @@ const STATUS_LABELS: Record<ScheduleStatus, string> = {
 };
 
 export async function exportSchedulesToExcel(
-  schedules: WorkSchedule[]
+  schedules: WorkSchedule[],
+  orientation: ExportOrientation = 'landscape'
 ): Promise<string> {
   const header: Row = [
     { value: 'STT', ...HEADER_STYLE },
@@ -265,7 +302,7 @@ export async function exportSchedulesToExcel(
     },
   ]);
 
-  const dateStamp = new Date().toISOString().slice(0, 10);
+  const dateStamp = formatYmd(new Date());
   const fileName = `LichLamViec_${dateStamp}.xlsx`;
 
   await writeXlsxFile(
@@ -288,6 +325,7 @@ export async function exportSchedulesToExcel(
           { width: 28 },
           { width: 18 },
         ],
+        ...sheetOrientationProps(orientation),
       },
     ],
     { fontFamily: 'Roboto', fontSize: 11 }
@@ -315,7 +353,10 @@ const ATTENDANCE_NOTE_VI: Record<AttendanceNoteEntry['type'], string> = {
   note: 'Ghi chú',
 };
 
-export async function exportAttendanceToExcel(records: AttendanceRecord[]): Promise<string> {
+export async function exportAttendanceToExcel(
+  records: AttendanceRecord[],
+  orientation: ExportOrientation = 'landscape'
+): Promise<string> {
   const header: Row = [
     { value: 'STT', ...HEADER_STYLE },
     { value: 'Ngày làm việc', ...HEADER_STYLE },
@@ -347,9 +388,16 @@ export async function exportAttendanceToExcel(records: AttendanceRecord[]): Prom
     },
   ]);
 
-  const fileName = `ChamCong_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  const fileName = `ChamCong_${formatYmd(new Date())}.xlsx`;
   await writeXlsxFile(
-    [{ sheet: 'Chấm công', data: [header, ...rows], columns: Array(10).fill({ width: 20 }) }],
+    [
+      {
+        sheet: 'Chấm công',
+        data: [header, ...rows],
+        columns: Array(10).fill({ width: 20 }),
+        ...sheetOrientationProps(orientation),
+      },
+    ],
     { fontFamily: 'Roboto', fontSize: 11 }
   ).toFile(fileName);
   return fileName;
@@ -359,7 +407,8 @@ export async function exportAttendanceToExcel(records: AttendanceRecord[]): Prom
 // Customer Feedback Excel Export
 // ============================================================================
 export async function exportCustomerFeedbackToExcel(
-  items: CustomerFeedback[]
+  items: CustomerFeedback[],
+  orientation: ExportOrientation = 'landscape'
 ): Promise<string> {
   const header: Row = [
     { value: 'STT', ...HEADER_STYLE },
@@ -385,7 +434,7 @@ export async function exportCustomerFeedbackToExcel(
     { type: String, value: item.imagePath ? 'Có ảnh' : 'Không' },
   ]);
 
-  const fileName = `YKienKhachHang_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  const fileName = `YKienKhachHang_${formatYmd(new Date())}.xlsx`;
   await writeXlsxFile(
     [
       {
@@ -402,6 +451,7 @@ export async function exportCustomerFeedbackToExcel(
           { width: 48 },
           { width: 14 },
         ],
+        ...sheetOrientationProps(orientation),
       },
     ],
     { fontFamily: 'Roboto', fontSize: 11 }
@@ -433,13 +483,31 @@ export async function downloadCatalogTemplate(): Promise<string> {
   ];
   const fileName = 'Mau_DanhMucHang.xlsx';
   await writeXlsxFile(
-    [{ sheet: 'Danh mục hàng', data: [header, sample], columns: [{ width: 6 }, { width: 16 }, { width: 20 }, { width: 32 }, { width: 12 }, { width: 14 }, { width: 24 }] }],
+    [
+      {
+        sheet: 'Danh mục hàng',
+        data: [header, sample],
+        columns: [
+          { width: 6 },
+          { width: 16 },
+          { width: 20 },
+          { width: 32 },
+          { width: 12 },
+          { width: 14 },
+          { width: 24 },
+        ],
+        stickyRowsCount: 1,
+      },
+    ],
     { fontFamily: 'Roboto', fontSize: 11 }
   ).toFile(fileName);
   return fileName;
 }
 
-export async function exportCatalogToExcel(items: ProductCatalogItem[]): Promise<string> {
+export async function exportCatalogToExcel(
+  items: ProductCatalogItem[],
+  orientation: ExportOrientation = 'landscape'
+): Promise<string> {
   const header: Row = [
     { value: 'STT', ...HEADER_STYLE },
     { value: 'Mã hàng', ...HEADER_STYLE },
@@ -458,9 +526,24 @@ export async function exportCatalogToExcel(items: ProductCatalogItem[]): Promise
     { type: Number, value: item.price },
     { type: String, value: item.supplierName },
   ]);
-  const fileName = `DanhMucHang_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  const fileName = `DanhMucHang_${formatYmd(new Date())}.xlsx`;
   await writeXlsxFile(
-    [{ sheet: 'Danh mục hàng', data: [header, ...rows], columns: [{ width: 6 }, { width: 16 }, { width: 20 }, { width: 32 }, { width: 12 }, { width: 14 }, { width: 24 }] }],
+    [
+      {
+        sheet: 'Danh mục hàng',
+        data: [header, ...rows],
+        columns: [
+          { width: 6 },
+          { width: 16 },
+          { width: 20 },
+          { width: 32 },
+          { width: 12 },
+          { width: 14 },
+          { width: 24 },
+        ],
+        ...sheetOrientationProps(orientation),
+      },
+    ],
     { fontFamily: 'Roboto', fontSize: 11 }
   ).toFile(fileName);
   return fileName;
@@ -488,13 +571,30 @@ export async function downloadPolicyTemplate(): Promise<string> {
   ];
   const fileName = 'Mau_ChinhSachDoiTraNCC.xlsx';
   await writeXlsxFile(
-    [{ sheet: 'Chính sách NCC', data: [header, sample], columns: [{ width: 6 }, { width: 16 }, { width: 24 }, { width: 20 }, { width: 24 }, { width: 32 }] }],
+    [
+      {
+        sheet: 'Chính sách NCC',
+        data: [header, sample],
+        columns: [
+          { width: 6 },
+          { width: 16 },
+          { width: 24 },
+          { width: 20 },
+          { width: 24 },
+          { width: 32 },
+        ],
+        stickyRowsCount: 1,
+      },
+    ],
     { fontFamily: 'Roboto', fontSize: 11 }
   ).toFile(fileName);
   return fileName;
 }
 
-export async function exportPoliciesToExcel(items: SupplierPolicyItem[]): Promise<string> {
+export async function exportPoliciesToExcel(
+  items: SupplierPolicyItem[],
+  orientation: ExportOrientation = 'landscape'
+): Promise<string> {
   const header: Row = [
     { value: 'STT', ...HEADER_STYLE },
     { value: 'Ngành hàng', ...HEADER_STYLE },
@@ -511,53 +611,67 @@ export async function exportPoliciesToExcel(items: SupplierPolicyItem[]): Promis
     { type: String, value: item.productName },
     { type: String, value: item.returnPolicy },
   ]);
-  const fileName = `ChinhSachDoiTraNCC_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  const fileName = `ChinhSachDoiTraNCC_${formatYmd(new Date())}.xlsx`;
   await writeXlsxFile(
-    [{ sheet: 'Chính sách NCC', data: [header, ...rows], columns: Array(6).fill({ width: 22 }) }],
+    [
+      {
+        sheet: 'Chính sách NCC',
+        data: [header, ...rows],
+        columns: Array(6).fill({ width: 22 }),
+        ...sheetOrientationProps(orientation),
+      },
+    ],
     { fontFamily: 'Roboto', fontSize: 11 }
   ).toFile(fileName);
   return fileName;
 }
 
 // ============================================================================
-// Expiry Control: Template + Export
+// Expiry Control: Minimal Template (5 Columns) + Full Export
 // ============================================================================
-export async function downloadExpiryTemplate(): Promise<string> {
+export async function downloadExpiryTemplate(
+  shortStaffNames: string[] = []
+): Promise<string> {
   const header: Row = [
     { value: 'STT', ...HEADER_STYLE },
-    { value: 'Tên NCC HT', ...HEADER_STYLE },
     { value: 'Mã hàng', ...HEADER_STYLE },
-    { value: 'Mã vạch', ...HEADER_STYLE },
-    { value: 'Tên hàng', ...HEADER_STYLE },
-    { value: 'ĐVT', ...HEADER_STYLE },
-    { value: 'Ngày sản xuất', ...HEADER_STYLE },
-    { value: 'Hạn sử dụng', ...HEADER_STYLE },
-    { value: 'Đổi trả SP', ...HEADER_STYLE },
-    { value: 'Ghi chú & cảnh báo', ...HEADER_STYLE },
-    { value: 'PT', ...HEADER_STYLE },
+    { value: 'NSX', ...HEADER_STYLE },
+    { value: 'HSD', ...HEADER_STYLE },
+    { value: 'Người PT', ...HEADER_STYLE },
   ];
+  const sampleStaff = extractShortStaffName(shortStaffNames[0] || '') || 'Minh';
   const sample: Row = [
     { type: Number, value: 1 },
-    { type: String, value: 'NCC_DUOC_A' },
     { type: String, value: 'SP001' },
-    { type: String, value: '8935001234567' },
-    { type: String, value: 'Viên uống Vitamin C 500mg' },
-    { type: String, value: 'Hộp' },
     { type: String, value: '15/01/2025' },
     { type: String, value: '15/01/2027' },
-    { type: String, value: 'Đổi trả trước HSD 3 tháng' },
-    { type: String, value: 'Quầy kệ 1' },
-    { type: String, value: 'PT01' },
+    { type: String, value: sampleStaff },
   ];
   const fileName = 'Mau_KiemSoatHSD.xlsx';
   await writeXlsxFile(
-    [{ sheet: 'Kiểm soát HSD', data: [header, sample], columns: Array(11).fill({ width: 18 }) }],
+    [
+      {
+        sheet: 'Kiểm soát HSD',
+        data: [header, sample],
+        columns: [
+          { width: 8 },
+          { width: 18 },
+          { width: 16 },
+          { width: 16 },
+          { width: 18 },
+        ],
+        stickyRowsCount: 1,
+      },
+    ],
     { fontFamily: 'Roboto', fontSize: 11 }
   ).toFile(fileName);
   return fileName;
 }
 
-export async function exportExpiryToExcel(items: ExpiryTrackingItem[]): Promise<string> {
+export async function exportExpiryToExcel(
+  items: ExpiryTrackingItem[],
+  orientation: ExportOrientation = 'landscape'
+): Promise<string> {
   const header: Row = [
     { value: 'STT', ...HEADER_STYLE },
     { value: 'Tên NCC HT', ...HEADER_STYLE },
@@ -565,12 +679,14 @@ export async function exportExpiryToExcel(items: ExpiryTrackingItem[]): Promise<
     { value: 'Mã vạch', ...HEADER_STYLE },
     { value: 'Tên hàng', ...HEADER_STYLE },
     { value: 'ĐVT', ...HEADER_STYLE },
+    { value: 'Số lượng', ...HEADER_STYLE },
+    { value: 'Trạng thái mã hàng', ...HEADER_STYLE },
     { value: 'Ngày sản xuất', ...HEADER_STYLE },
     { value: 'Hạn sử dụng', ...HEADER_STYLE },
     { value: 'Đổi trả SP', ...HEADER_STYLE },
     { value: 'Cảnh báo đổi trả NCC', ...HEADER_STYLE },
     { value: 'Ghi chú', ...HEADER_STYLE },
-    { value: 'PT', ...HEADER_STYLE },
+    { value: 'Người PT', ...HEADER_STYLE },
   ];
   const todayMs = new Date().setHours(0, 0, 0, 0);
   const rows: Row[] = items.map((item, idx) => {
@@ -593,6 +709,8 @@ export async function exportExpiryToExcel(items: ExpiryTrackingItem[]): Promise<
               : `Còn ${daysToNotify} ngày báo NCC (Hạn ${deadlineStr})`;
       }
     }
+    const statusLabel =
+      item.quantity <= 0 || item.itemStatus === 'out_of_stock' ? 'Hết' : 'Đang KD';
     return [
       { type: Number, value: idx + 1 },
       { type: String, value: item.supplierSystemName },
@@ -600,17 +718,41 @@ export async function exportExpiryToExcel(items: ExpiryTrackingItem[]): Promise<
       { type: String, value: item.barcode },
       { type: String, value: item.productName },
       { type: String, value: item.unit },
+      { type: Number, value: item.quantity },
+      { type: String, value: statusLabel },
       { type: String, value: item.mfgDate ? formatViDate(item.mfgDate) : '' },
       { type: String, value: item.expDate ? formatViDate(item.expDate) : '' },
       { type: String, value: item.returnPolicy },
       { type: String, value: noticeStatus },
       { type: String, value: item.note },
-      { type: String, value: item.ptCode },
+      { type: String, value: extractShortStaffName(item.ptCode) },
     ];
   });
-  const fileName = `KiemSoatHSD_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  const fileName = `KiemSoatHSD_${formatYmd(new Date())}.xlsx`;
   await writeXlsxFile(
-    [{ sheet: 'Kiểm soát HSD', data: [header, ...rows], columns: Array(12).fill({ width: 20 }) }],
+    [
+      {
+        sheet: 'Kiểm soát HSD',
+        data: [header, ...rows],
+        columns: [
+          { width: 6 },
+          { width: 22 },
+          { width: 16 },
+          { width: 18 },
+          { width: 30 },
+          { width: 10 },
+          { width: 12 },
+          { width: 18 },
+          { width: 14 },
+          { width: 14 },
+          { width: 24 },
+          { width: 28 },
+          { width: 24 },
+          { width: 16 },
+        ],
+        ...sheetOrientationProps(orientation),
+      },
+    ],
     { fontFamily: 'Roboto', fontSize: 11 }
   ).toFile(fileName);
   return fileName;
@@ -619,10 +761,13 @@ export async function exportExpiryToExcel(items: ExpiryTrackingItem[]): Promise<
 // ============================================================================
 // Returns Export
 // ============================================================================
-export async function exportReturnsToExcel(items: ReturnRecordItem[]): Promise<string> {
+export async function exportReturnsToExcel(
+  items: ReturnRecordItem[],
+  orientation: ExportOrientation = 'landscape'
+): Promise<string> {
   const header: Row = [
     { value: 'STT', ...HEADER_STYLE },
-    { value: 'PT', ...HEADER_STYLE },
+    { value: 'Người PT', ...HEADER_STYLE },
     { value: 'Tên NCC HT', ...HEADER_STYLE },
     { value: 'Hàng đổi trả', ...HEADER_STYLE },
     { value: 'Hình thức', ...HEADER_STYLE },
@@ -633,7 +778,7 @@ export async function exportReturnsToExcel(items: ReturnRecordItem[]): Promise<s
   ];
   const rows: Row[] = items.map((item, idx) => [
     { type: Number, value: idx + 1 },
-    { type: String, value: item.ptCode },
+    { type: String, value: extractShortStaffName(item.ptCode) },
     { type: String, value: item.supplierSystemName },
     { type: String, value: item.productSummary },
     { type: String, value: item.returnMethod },
@@ -642,53 +787,70 @@ export async function exportReturnsToExcel(items: ReturnRecordItem[]): Promise<s
     { type: String, value: item.reportedDate ? formatViDate(item.reportedDate) : '' },
     { type: String, value: item.lastUpdateNote },
   ]);
-  const fileName = `DoiTraHangHoa_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  const fileName = `DoiTraHangHoa_${formatYmd(new Date())}.xlsx`;
   await writeXlsxFile(
-    [{ sheet: 'Đổi trả hàng hóa', data: [header, ...rows], columns: Array(9).fill({ width: 20 }) }],
+    [
+      {
+        sheet: 'Đổi trả hàng hóa',
+        data: [header, ...rows],
+        columns: Array(9).fill({ width: 20 }),
+        ...sheetOrientationProps(orientation),
+      },
+    ],
     { fontFamily: 'Roboto', fontSize: 11 }
   ).toFile(fileName);
   return fileName;
 }
 
 // ============================================================================
-// Promotions: Template + Export
+// Promotions: Minimal Essential Template + Export
 // ============================================================================
-export async function downloadPromotionTemplate(): Promise<string> {
+export async function downloadPromotionTemplate(
+  shortStaffNames: string[] = []
+): Promise<string> {
   const header: Row = [
     { value: 'STT', ...HEADER_STYLE },
     { value: 'Mã hàng', ...HEADER_STYLE },
-    { value: 'Mã vạch', ...HEADER_STYLE },
-    { value: 'Tên hàng', ...HEADER_STYLE },
-    { value: 'ĐVT', ...HEADER_STYLE },
     { value: 'HSD', ...HEADER_STYLE },
     { value: 'Số lượng', ...HEADER_STYLE },
     { value: 'Tỷ lệ KM (%)', ...HEADER_STYLE },
-    { value: 'Giá bán', ...HEADER_STYLE },
-    { value: 'PT', ...HEADER_STYLE },
-    { value: 'Trạng thái', ...HEADER_STYLE },
+    { value: 'Người PT', ...HEADER_STYLE },
   ];
+  const sampleStaff = extractShortStaffName(shortStaffNames[0] || '') || 'Minh';
   const sample: Row = [
     { type: Number, value: 1 },
     { type: String, value: 'SP001' },
-    { type: String, value: '8935001234567' },
-    { type: String, value: 'Viên uống Vitamin C 500mg (B)' },
-    { type: String, value: 'Hộp' },
     { type: String, value: '31/12/2026' },
     { type: Number, value: 12 },
     { type: Number, value: 20 },
-    { type: Number, value: 150000 },
-    { type: String, value: 'PT01' },
-    { type: String, value: 'active' },
+    { type: String, value: sampleStaff },
   ];
   const fileName = 'Mau_KhuyenMai.xlsx';
   await writeXlsxFile(
-    [{ sheet: 'Khuyến mãi', data: [header, sample], columns: Array(11).fill({ width: 18 }) }],
+    [
+      {
+        sheet: 'Khuyến mãi',
+        data: [header, sample],
+        columns: [
+          { width: 8 },
+          { width: 18 },
+          { width: 16 },
+          { width: 14 },
+          { width: 16 },
+          { width: 18 },
+        ],
+        stickyRowsCount: 1,
+      },
+    ],
     { fontFamily: 'Roboto', fontSize: 11 }
   ).toFile(fileName);
   return fileName;
 }
 
-export async function exportPromotionsToExcel(items: PromotionItem[]): Promise<string> {
+export async function exportPromotionsToExcel(
+  items: PromotionItem[],
+  orientation: ExportOrientation = 'landscape'
+): Promise<string> {
   const header: Row = [
     { value: 'STT', ...HEADER_STYLE },
     { value: 'Mã hàng', ...HEADER_STYLE },
@@ -701,6 +863,7 @@ export async function exportPromotionsToExcel(items: PromotionItem[]): Promise<s
     { value: 'Tỷ lệ KM (%)', ...HEADER_STYLE },
     { value: 'Giá bán', ...HEADER_STYLE },
     { value: 'Giá KM', ...HEADER_STYLE },
+    { value: 'Người PT', ...HEADER_STYLE },
     { value: 'Trạng thái', ...HEADER_STYLE },
   ];
   const rows: Row[] = items.map((item, idx) => [
@@ -715,6 +878,7 @@ export async function exportPromotionsToExcel(items: PromotionItem[]): Promise<s
     { type: Number, value: item.discountRate },
     { type: Number, value: item.regularPrice },
     { type: Number, value: item.promoPrice },
+    { type: String, value: extractShortStaffName(item.ptCode) },
     {
       type: String,
       value:
@@ -725,9 +889,30 @@ export async function exportPromotionsToExcel(items: PromotionItem[]): Promise<s
             : 'Đã kết thúc',
     },
   ]);
-  const fileName = `KhuyenMai_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  const fileName = `KhuyenMai_${formatYmd(new Date())}.xlsx`;
   await writeXlsxFile(
-    [{ sheet: 'Khuyến mãi', data: [header, ...rows], columns: Array(12).fill({ width: 16 }) }],
+    [
+      {
+        sheet: 'Khuyến mãi',
+        data: [header, ...rows],
+        columns: [
+          { width: 6 },
+          { width: 16 },
+          { width: 18 },
+          { width: 30 },
+          { width: 12 },
+          { width: 10 },
+          { width: 14 },
+          { width: 12 },
+          { width: 14 },
+          { width: 14 },
+          { width: 14 },
+          { width: 16 },
+          { width: 16 },
+        ],
+        ...sheetOrientationProps(orientation),
+      },
+    ],
     { fontFamily: 'Roboto', fontSize: 11 }
   ).toFile(fileName);
   return fileName;

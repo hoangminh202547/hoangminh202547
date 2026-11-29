@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
-import { KeyRound, MailCheck, ScanBarcode } from 'lucide-react';
+import { KeyRound, MailCheck } from 'lucide-react';
 import { signInWithGmail as signInWithFirebaseGmail } from '../lib/firebase';
 import {
   fetchSupabaseAuthSettings,
@@ -172,23 +172,61 @@ export function SignInScreen({
     }
   };
 
+  const bgUrl = '/assets/aistudio/F-OPS__V_n_h_nh_th_ng_minh__kinh_doanh_t_t_h_n_04d99155.png';
+  const badgeUrl = '/assets/aistudio/Huy_hi_u_F-OPS_v_n_h_nh_th_c_ph_m_xanh_c62069aa.png';
+
   return (
-    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
-      <div className="w-full max-w-sm bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 text-center space-y-6">
-        {/* Minimal Brand Mark + App Name */}
-        <div className="flex flex-col items-center gap-3">
-          <div className="h-14 w-14 rounded-2xl bg-blue-600 text-white flex items-center justify-center shadow-xs">
-            <ScanBarcode className="h-7 w-7" />
-          </div>
-          <div>
-            <h1 className="text-xl font-bold text-slate-900 tracking-tight">
-              Vận Hành TPCN
-            </h1>
-            <p className="mt-1 text-xs text-slate-500">
-              Hệ thống quản lý vận hành, hàng hóa &amp; dữ liệu nội bộ
-            </p>
-          </div>
+    <div className="relative min-h-screen w-full overflow-x-hidden bg-slate-900 flex flex-col lg:flex-row lg:items-center lg:justify-end p-4 sm:p-6 lg:px-12 xl:px-16">
+      {/* Responsive Full-Viewport Background Image */}
+      <div className="fixed inset-0 z-0 pointer-events-none select-none overflow-hidden bg-slate-900">
+        <img
+          src={bgUrl}
+          alt="F-OPS Food Operations — Vận hành thông minh, kinh doanh tốt hơn"
+          referrerPolicy="no-referrer"
+          className="h-full w-full object-cover object-center scale-105 lg:scale-100 blur-[4px] lg:blur-none brightness-[0.68] lg:brightness-[0.95] transition-transform duration-300"
+        />
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 bg-gradient-to-b from-slate-950/65 via-slate-950/40 to-slate-950/80 lg:bg-gradient-to-r lg:from-slate-950/10 lg:via-slate-950/25 lg:to-slate-950/70"
+        />
+      </div>
+
+      {/* Main Responsive Layout */}
+      <div className="relative z-10 w-full max-w-md lg:max-w-[400px] xl:max-w-[420px] mx-auto lg:mx-0 my-auto flex flex-col gap-3.5 sm:gap-4">
+        {/* Mobile & Tablet Uncropped Visual Banner so the 16:9 illustration stays completely visible */}
+        <div className="lg:hidden w-full aspect-video rounded-2xl overflow-hidden border border-white/30 shadow-lg bg-slate-900">
+          <img
+            src={bgUrl}
+            alt="F-OPS Food Operations — Vận hành thông minh, kinh doanh tốt hơn"
+            referrerPolicy="no-referrer"
+            className="h-full w-full object-cover object-center"
+          />
         </div>
+
+        {/* Sign-In Card */}
+        <div className="w-full bg-white/95 backdrop-blur-md border border-white/70 rounded-2xl p-5 sm:p-6 text-center space-y-5 shadow-2xl">
+          {/* App Badge Icon + Official App Name */}
+          <div className="flex flex-col items-center gap-3">
+            <div className="h-20 w-20 sm:h-24 sm:w-24 rounded-full bg-white p-1 shadow-md ring-2 ring-emerald-500/25 flex items-center justify-center overflow-hidden shrink-0">
+              <img
+                src={badgeUrl}
+                alt="Biểu tượng F-OPS Food Operations"
+                referrerPolicy="no-referrer"
+                className="h-full w-full rounded-full object-contain"
+              />
+            </div>
+            <div className="space-y-1">
+              <h1 className="text-2xl sm:text-[26px] font-bold text-slate-900 tracking-tight leading-tight">
+                F-OPS
+              </h1>
+              <p className="text-sm font-semibold text-emerald-700 tracking-wide">
+                Food Operations
+              </p>
+              <p className="text-xs text-slate-600 leading-relaxed max-w-xs mx-auto">
+                Vận hành thông minh, kinh doanh tốt hơn · Quản lý nhân sự, lịch làm việc &amp; kho hàng hóa
+              </p>
+            </div>
+          </div>
 
         {/* Google Login Primary Gate */}
         <div className="space-y-3">
@@ -356,6 +394,7 @@ export function SignInScreen({
             {info}
           </div>
         )}
+        </div>
       </div>
     </div>
   );

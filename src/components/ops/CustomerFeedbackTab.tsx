@@ -6,24 +6,30 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  FileSpreadsheet,
   MessageSquarePlus,
   Trash2,
   X,
 } from 'lucide-react';
 import { exportCustomerFeedbackToExcel } from '../../lib/excel';
-import { compressImageToWebP } from '../../lib/media';
+import {
+  compressImageToWebP,
+  exportTableToPdf,
+  exportTableToPng,
+  type ExportOrientation,
+} from '../../lib/media';
 import { formatViDate, formatViDateTime, formatYmd, getWeekBoundsYmd, parseYmd } from '../../lib/scheduleMeta';
 import {
   createCustomerFeedback,
   deleteCustomerFeedback,
   fetchAllFeedbackForExport,
   fetchFeedbackPage,
+  fetchMyTodayFeedbackCount,
   uploadMediaPairToStorage,
   useScopedRealtime,
 } from '../../lib/supabaseOps';
 import type { AuthenticatedUser, CustomerFeedback } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { ExportToolbar } from '../ExportToolbar';
 import { PaginationBar } from '../PaginationBar';
 import { SignedMediaThumb } from '../SignedMediaThumb';
 
@@ -52,11 +58,13 @@ export function CustomerFeedbackTab({
 }: CustomerFeedbackTabProps) {
   const todayStr = formatYmd(new Date());
   const [rows, setRows] = useState<CustomerFeedback[]>([]);
+  const [myTodayCount, setMyTodayCount] = useState(0);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
 
   // Filters
   const [dateScope, setDateScope] = useState<'day' | 'week' | 'month' | 'all'>('day');
@@ -93,21 +101,28 @@ export function CustomerFeedbackTab({
       return;
     }
     setLoading(true);
-    const res = await fetchFeedbackPage(client, {
-      page,
-      pageSize,
-      datePrefix,
-      dateFrom: dateScope === 'week' ? weekBounds.mon : undefined,
-      dateTo: dateScope === 'week' ? weekBounds.sun : undefined,
-      ownerFilter: selectedStaffEmail || undefined,
-      categoryFilter,
-    });
+    const [res, todayCnt] = await Promise.all([
+      fetchFeedbackPage(client, {
+        page,
+        pageSize,
+        datePrefix,
+        dateFrom: dateScope === 'week' ? weekBounds.mon : undefined,
+        dateTo: dateScope === 'week' ? weekBounds.sun : undefined,
+        ownerFilter: selectedStaffEmail || undefined,
+        categoryFilter,
+      }),
+      fetchMyTodayFeedbackCount(client, user.email, todayStr),
+    ]);
     if (res.error) {
       onNotify('error', res.error);
     } else {
       setRows(res.rows);
       setTotal(res.total);
+      if (res.clampedPage && res.clampedPage !== page) {
+        setPage(res.clampedPage);
+      }
     }
+    setMyTodayCount(todayCnt);
     setLoading(false);
   }, [
     client,
@@ -119,6 +134,8 @@ export function CustomerFeedbackTab({
     weekBounds.sun,
     selectedStaffEmail,
     categoryFilter,
+    user.email,
+    todayStr,
     onNotify,
   ]);
 
@@ -137,13 +154,6 @@ export function CustomerFeedbackTab({
     setPage(1);
   };
 
-  const myTodayCount = useMemo(() => {
-    return rows.filter(
-      (r) =>
-        r.feedbackDate === todayStr &&
-        r.ownerEmail.toLowerCase() === user.email.toLowerCase()
-    ).length;
-  }, [rows, todayStr, user.email]);
 
   // Group summary by employee on current loaded result
   const staffSummary = useMemo(() => {
@@ -248,7 +258,7 @@ export function CustomerFeedbackTab({
     setDeleteTarget(null);
   };
 
-  const handleExportExcel = async () => {
+  const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
     if (!canExport || !client) return;
     setExporting(true);
     try {
@@ -264,16 +274,61 @@ export function CustomerFeedbackTab({
         return;
       }
       if (res.rows.length === 0) {
-        onNotify('info', 'Không có dữ liệu phù hợp bộ lọc để xuất Excel.');
+        onNotify('info', 'Không có dữ liệu phù hợp bộ lọc để xuất.');
         return;
       }
-      const fileName = await exportCustomerFeedbackToExcel(res.rows);
-      onNotify('success', `Đã xuất tệp ${fileName} (${res.rows.length} dòng).`);
-      onLogActivity('export', fileName, `Xuất Excel ý kiến khách hàng (${res.rows.length} dòng)`);
+
+      const stamp = formatYmd(new Date());
+      const exportCols = [
+        { header: 'STT', width: 38, align: 'center' as const },
+        { header: 'Ngày', width: 82 },
+        { header: 'Nhân sự', width: 125 },
+        { header: 'Nhóm', width: 76 },
+        { header: 'Sản phẩm', width: 145 },
+        { header: 'Nội dung ý kiến', width: 290 },
+      ];
+      const exportVals = res.rows.map((item, idx) => [
+        idx + 1,
+        formatViDate(item.feedbackDate),
+        item.employeeName,
+        item.category === 'product' ? 'Sản phẩm' : 'Dịch vụ',
+        item.productName || '—',
+        item.content,
+      ]);
+
+      if (format === 'png') {
+        const fileName = `YKienKhachHang_${stamp}.png`;
+        await exportTableToPng(
+          'TỔNG HỢP Ý KIẾN KHÁCH HÀNG',
+          `Tổng ${res.rows.length} góp ý theo bộ lọc`,
+          exportCols,
+          exportVals,
+          fileName,
+          exportOrientation
+        );
+        onNotify('success', `Đã xuất ảnh ${fileName} (${res.rows.length} dòng).`);
+        onLogActivity('export', fileName, `Xuất ảnh ý kiến khách hàng (${res.rows.length} dòng)`);
+      } else if (format === 'pdf') {
+        const fileName = `YKienKhachHang_${stamp}.pdf`;
+        await exportTableToPdf(
+          'TỔNG HỢP Ý KIẾN KHÁCH HÀNG',
+          `Tổng ${res.rows.length} góp ý theo bộ lọc`,
+          exportCols,
+          exportVals,
+          fileName,
+          exportOrientation
+        );
+        onNotify('success', `Đã xuất PDF ${fileName} (${res.rows.length} dòng).`);
+        onLogActivity('export', fileName, `Xuất PDF ý kiến khách hàng (${res.rows.length} dòng)`);
+      } else {
+        const fileName = await exportCustomerFeedbackToExcel(res.rows, exportOrientation);
+        onNotify('success', `Đã xuất tệp ${fileName} (${res.rows.length} dòng).`);
+        onLogActivity('export', fileName, `Xuất Excel ý kiến khách hàng (${res.rows.length} dòng)`);
+      }
     } catch (err) {
       onNotify(
         'error',
-        err instanceof Error ? err.message : 'Không thể xuất file Excel ý kiến khách hàng.'
+        err instanceof Error ? err.message : 'Không thể xuất dữ liệu ý kiến khách hàng.'
       );
     } finally {
       setExporting(false);
@@ -534,15 +589,16 @@ export function CustomerFeedbackTab({
           </div>
 
           {canExport && (
-            <button
-              type="button"
-              onClick={() => void handleExportExcel()}
-              disabled={exporting || total === 0 || !client}
-              className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
-            >
-              <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
-              <span>{exporting ? 'Đang xuất...' : 'Xuất Excel'}</span>
-            </button>
+            <ExportToolbar
+              orientation={exportOrientation}
+              onChangeOrientation={setExportOrientation}
+              onExportPng={() => void handleFullExport('png')}
+              onExportPdf={() => void handleFullExport('pdf')}
+              onExportExcel={() => void handleFullExport('excel')}
+              busy={exporting}
+              disabled={total === 0 || !client}
+              compact
+            />
           )}
         </div>
 

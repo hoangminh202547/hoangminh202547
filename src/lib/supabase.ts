@@ -11,6 +11,7 @@ import migration004Sql from '../../supabase/migrations/004_sync_and_schema_harde
 import migration005Sql from '../../supabase/migrations/005_attendance_and_updates.sql?raw';
 import migration006Sql from '../../supabase/migrations/006_query_optimization_and_timeout_fix.sql?raw';
 import migration007Sql from '../../supabase/migrations/007_ops_enhancements_and_log_retention.sql?raw';
+import migration008Sql from '../../supabase/migrations/008_expiry_qty_status_and_sync.sql?raw';
 import type {
   ActivityAction,
   ActivityLog,
@@ -46,6 +47,7 @@ export const SUPABASE_MIGRATION_004_SQL = migration004Sql;
 export const SUPABASE_MIGRATION_005_SQL = migration005Sql;
 export const SUPABASE_MIGRATION_006_SQL = migration006Sql;
 export const SUPABASE_MIGRATION_007_SQL = migration007Sql;
+export const SUPABASE_MIGRATION_008_SQL = migration008Sql;
 
 export const BARCODE_SCAN_COLUMNS =
   'id,owner_id,owner_email,code,format,session_name,quantity,note,version,updated_by,scanned_at,updated_at';
@@ -62,13 +64,33 @@ export const USER_ACCESS_CORE_COLUMNS =
 export const ACTIVITY_LOG_COLUMNS =
   'id,actor_id,actor_email,actor_name,actor_role,module,action,target_id,summary,changes,created_at';
 
-export function isMissingColumnError(rawMessage: string | undefined): boolean {
+export function isMissingColumnError(
+  rawMessage: string | undefined,
+  code?: string
+): boolean {
   const msg = (rawMessage || '').trim();
+  const c = (code || '').trim();
+  if (c === 'PGRST204' || c === '42703') return true;
   if (!msg) return false;
   return (
     /could not find the ['"]?[a-z0-9_]+['"]? column/i.test(msg) ||
     /column .* does not exist/i.test(msg) ||
-    /\b42703\b/.test(msg)
+    /\b42703\b/.test(msg) ||
+    /\bpgrst204\b/i.test(msg)
+  );
+}
+
+export function isRangeNotSatisfiableError(
+  rawMessage: string | undefined,
+  code?: string
+): boolean {
+  const msg = (rawMessage || '').trim();
+  const c = (code || '').trim();
+  if (c === 'PGRST103' || c === '416') return true;
+  if (!msg) return false;
+  return (
+    /requested range not satisfiable/i.test(msg) ||
+    /\bpgrst103\b/i.test(msg)
   );
 }
 
@@ -1479,6 +1501,48 @@ export async function requireAuthenticatedSession(
   };
 }
 
+function resolveMigrationFileForMissingColumn(
+  tableName: string,
+  colName: string
+): string {
+  const table = tableName.toLowerCase();
+  const col = colName.toLowerCase();
+  if (table === 'expiry_tracking' && (col === 'quantity' || col === 'item_status')) {
+    return '008_expiry_qty_status_and_sync.sql';
+  }
+  if (table === 'return_records' && col === 'completed_date') {
+    return '007_ops_enhancements_and_log_retention.sql';
+  }
+  if (
+    (table === 'user_profiles' &&
+      (col === 'avatar_path' || col === 'birth_date' || col === 'gender' || col === 'phone')) ||
+    (table === 'attendance_logs' && col === 'notes_history')
+  ) {
+    return '005_attendance_and_updates.sql';
+  }
+  if (
+    table === 'barcode_scans' ||
+    table === 'work_schedules' ||
+    table === 'user_access'
+  ) {
+    return '004_sync_and_schema_hardening.sql';
+  }
+  if (
+    table === 'product_catalog' ||
+    table === 'supplier_policies' ||
+    table === 'expiry_tracking' ||
+    table === 'return_records' ||
+    table === 'promotions' ||
+    table === 'shift_definitions' ||
+    table === 'system_settings' ||
+    table === 'attendance_logs' ||
+    table === 'customer_feedbacks'
+  ) {
+    return '002_full_erp.sql';
+  }
+  return '004_sync_and_schema_hardening.sql';
+}
+
 export function formatSupabaseWriteError(
   rawMessage: string | undefined,
   tableName: string,
@@ -1489,8 +1553,13 @@ export function formatSupabaseWriteError(
   if (isStatementTimeoutError(msg)) {
     return `Thao tác trên bảng "${tableName}" bị quá thời gian xử lý (statement timeout). Hãy chia nhỏ dữ liệu hoặc chạy script SQL 006_query_optimization_and_timeout_fix.sql trong Quản lý Supabase để tối ưu chỉ mục & RLS.`;
   }
-  if (/could not find the ['"]?([a-z0-9_]+)['"]? column/i.test(msg)) {
-    return `Bảng "${tableName}" trên Supabase đang thiếu cột (${msg}). Hãy chạy script SQL 004_sync_and_schema_hardening.sql trong Supabase SQL Editor để bổ sung cột an toàn (không mất dữ liệu cũ).`;
+  const missingColMatch = /could not find the ['"]?([a-z0-9_]+)['"]? column/i.exec(msg);
+  if (missingColMatch) {
+    const scriptName = resolveMigrationFileForMissingColumn(
+      tableName,
+      missingColMatch[1] || ''
+    );
+    return `Bảng "${tableName}" trên Supabase đang thiếu cột (${msg}). Hãy chạy script SQL ${scriptName} trong Supabase SQL Editor để bổ sung cột an toàn (không mất dữ liệu cũ).`;
   }
   if (
     /row-level security policy/i.test(msg) ||
@@ -1597,7 +1666,7 @@ async function fetchPagedSyncRows(
   orderClauses: Array<{ column: string; ascending: boolean }>,
   maxRows: number,
   initialPageSize = 750
-): Promise<{ data: Record<string, unknown>[]; error: { message?: string } | null }> {
+): Promise<{ data: Record<string, unknown>[]; error: { message?: string; code?: string } | null }> {
   const runPaged = async (pageSize: number) => {
     const collected: Record<string, unknown>[] = [];
     for (let offset = 0; offset < maxRows; offset += pageSize) {
@@ -1608,6 +1677,14 @@ async function fetchPagedSyncRows(
       }
       const { data, error } = await q.range(offset, end);
       if (error) {
+        if (
+          isRangeNotSatisfiableError(
+            error.message,
+            (error as { code?: string }).code
+          )
+        ) {
+          break;
+        }
         return { data: collected, error };
       }
       const rows = (data || []) as unknown as Record<string, unknown>[];
@@ -1690,7 +1767,7 @@ export async function fetchAllSyncedData(
   let logError = logRes.error;
   let schemaWarning: string | undefined;
 
-  if (scanError && isMissingColumnError(scanError.message)) {
+  if (scanError && isMissingColumnError(scanError.message, scanError.code)) {
     const retryScans = await fetchPagedSyncRows(
       client,
       'barcode_scans',
@@ -1702,9 +1779,12 @@ export async function fetchAllSyncedData(
     if (!retryScans.error) {
       scanData = retryScans.data || [];
       scanError = null;
-      schemaWarning =
-        'Database Supabase chưa chạy script 004_sync_and_schema_hardening.sql (bảng barcode_scans đang thiếu cột version/updated_by). Vui lòng chạy script trong Quản lý Supabase để đồng bộ đầy đủ cấu trúc.';
-    } else if (isMissingColumnError(retryScans.error.message)) {
+      console.warn(
+        '[Supabase] barcode_scans fallback to core columns; run 004_sync_and_schema_hardening.sql to enable version/updated_by.'
+      );
+    } else if (
+      isMissingColumnError(retryScans.error.message, retryScans.error.code)
+    ) {
       const starScans = await fetchPagedSyncRows(
         client,
         'barcode_scans',
@@ -1716,8 +1796,9 @@ export async function fetchAllSyncedData(
       if (!starScans.error) {
         scanData = starScans.data || [];
         scanError = null;
-        schemaWarning =
-          'Database Supabase chưa chạy script 004_sync_and_schema_hardening.sql (bảng barcode_scans đang thiếu một số cột mở rộng). Vui lòng chạy script trong Quản lý Supabase.';
+        console.warn(
+          '[Supabase] barcode_scans fallback to wildcard columns; run 004_sync_and_schema_hardening.sql to sync schema.'
+        );
       } else {
         scanError = starScans.error;
       }
@@ -1726,7 +1807,7 @@ export async function fetchAllSyncedData(
     }
   }
 
-  if (schedError && isMissingColumnError(schedError.message)) {
+  if (schedError && isMissingColumnError(schedError.message, schedError.code)) {
     const retrySched = await fetchPagedSyncRows(
       client,
       'work_schedules',
@@ -1741,10 +1822,12 @@ export async function fetchAllSyncedData(
     if (!retrySched.error) {
       schedData = retrySched.data || [];
       schedError = null;
-      schemaWarning =
-        schemaWarning ||
-        'Database Supabase chưa chạy script 004_sync_and_schema_hardening.sql (thiếu một số cột mở rộng của lịch làm việc). Vui lòng chạy script trong Quản lý Supabase để bật đầy đủ cột.';
-    } else if (isMissingColumnError(retrySched.error.message)) {
+      console.warn(
+        '[Supabase] work_schedules fallback to core columns; run 004_sync_and_schema_hardening.sql to enable extended columns.'
+      );
+    } else if (
+      isMissingColumnError(retrySched.error.message, retrySched.error.code)
+    ) {
       const starSched = await fetchPagedSyncRows(
         client,
         'work_schedules',
@@ -1756,9 +1839,9 @@ export async function fetchAllSyncedData(
       if (!starSched.error) {
         schedData = starSched.data || [];
         schedError = null;
-        schemaWarning =
-          schemaWarning ||
-          'Database Supabase chưa chạy script 004_sync_and_schema_hardening.sql (thiếu một số cột lịch làm việc). Vui lòng chạy script trong Quản lý Supabase.';
+        console.warn(
+          '[Supabase] work_schedules fallback to wildcard columns; run 004_sync_and_schema_hardening.sql to sync schema.'
+        );
       } else {
         schedError = starSched.error;
       }
@@ -1767,7 +1850,7 @@ export async function fetchAllSyncedData(
     }
   }
 
-  if (accessError && isMissingColumnError(accessError.message)) {
+  if (accessError && isMissingColumnError(accessError.message, accessError.code)) {
     const retryAccess = await client
       .from('user_access')
       .select(USER_ACCESS_CORE_COLUMNS)
@@ -1776,10 +1859,15 @@ export async function fetchAllSyncedData(
     if (!retryAccess.error) {
       accessData = (retryAccess.data || []) as Record<string, unknown>[];
       accessError = null;
-      schemaWarning =
-        schemaWarning ||
-        'Database Supabase chưa chạy script 004_sync_and_schema_hardening.sql (thiếu cột module_perms).';
-    } else if (isMissingColumnError(retryAccess.error.message)) {
+      console.warn(
+        '[Supabase] user_access fallback to core columns; run 004_sync_and_schema_hardening.sql to enable module_perms.'
+      );
+    } else if (
+      isMissingColumnError(
+        retryAccess.error.message,
+        (retryAccess.error as { code?: string }).code
+      )
+    ) {
       const starAccess = await client
         .from('user_access')
         .select('*')
@@ -1787,9 +1875,9 @@ export async function fetchAllSyncedData(
       if (!starAccess.error) {
         accessData = (starAccess.data || []) as Record<string, unknown>[];
         accessError = null;
-        schemaWarning =
-          schemaWarning ||
-          'Database Supabase chưa chạy script 004_sync_and_schema_hardening.sql (thiếu một số cột phân quyền).';
+        console.warn(
+          '[Supabase] user_access fallback to wildcard columns; run 004_sync_and_schema_hardening.sql to sync schema.'
+        );
       } else {
         accessError = starAccess.error;
       }
@@ -1798,7 +1886,10 @@ export async function fetchAllSyncedData(
     }
   }
 
-  if (logError && isMissingColumnError(logError.message)) {
+  if (
+    logError &&
+    isMissingColumnError(logError.message, (logError as { code?: string }).code)
+  ) {
     const starLogs = await client
       .from('activity_logs')
       .select('*')

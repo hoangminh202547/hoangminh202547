@@ -25,6 +25,7 @@ import {
   SUPABASE_MIGRATION_005_SQL,
   SUPABASE_MIGRATION_006_SQL,
   SUPABASE_MIGRATION_007_SQL,
+  SUPABASE_MIGRATION_008_SQL,
   SUPABASE_SCHEMA_SQL,
   extractSupabaseProjectRef,
   fetchSupabaseAuthSettings,
@@ -59,6 +60,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { SyncStatusBadge } from './SyncStatusBadge';
 
 type SqlVersionKey =
+  | 'sync_008'
   | 'retention_007'
   | 'timeout_fix'
   | 'attendance_fix'
@@ -76,12 +78,20 @@ const SQL_VERSION_OPTIONS: Array<{
   badge: string;
 }> = [
   {
+    id: 'sync_008',
+    version: 'v008',
+    fileName: '008_expiry_qty_status_and_sync.sql',
+    title: 'Bổ sung Số lượng & Trạng thái mã hàng HSD + Index đồng bộ',
+    scope: 'Cột quantity & item_status cho Kiểm soát HSD, index bộ lọc Đổi trả',
+    badge: 'Mới nhất',
+  },
+  {
     id: 'retention_007',
     version: 'v007',
     fileName: '007_ops_enhancements_and_log_retention.sql',
     title: 'Lưu nhật ký 60 ngày & tối ưu kho dữ liệu',
     scope: 'Trigger dọn log > 60 ngày, tối ưu truy vấn kho dữ liệu',
-    badge: 'Mới nhất',
+    badge: 'Khuyến nghị',
   },
   {
     id: 'timeout_fix',
@@ -89,7 +99,7 @@ const SQL_VERSION_OPTIONS: Array<{
     fileName: '006_query_optimization_and_timeout_fix.sql',
     title: 'Tối ưu chỉ mục & khắc phục statement timeout',
     scope: 'Index tìm kiếm nhanh, tối ưu RLS chống nghẽn truy vấn',
-    badge: 'Khuyến nghị',
+    badge: 'Hiệu năng',
   },
   {
     id: 'attendance_fix',
@@ -230,7 +240,7 @@ export function SupabasePanel({
     useState<SupabaseConfig | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
   const [showSql, setShowSql] = useState(false);
-  const [sqlTab, setSqlTab] = useState<SqlVersionKey>('retention_007');
+  const [sqlTab, setSqlTab] = useState<SqlVersionKey>('sync_008');
 
   // In-app Supabase Auth activation state
   const [authMethod, setAuthMethod] = useState<'otp' | 'password' | 'google'>(
@@ -540,19 +550,21 @@ export function SupabasePanel({
   };
 
   const activeSqlScript =
-    sqlTab === 'retention_007'
-      ? SUPABASE_MIGRATION_007_SQL
-      : sqlTab === 'timeout_fix'
-        ? SUPABASE_MIGRATION_006_SQL
-        : sqlTab === 'attendance_fix'
-          ? SUPABASE_MIGRATION_005_SQL
-          : sqlTab === 'schema_sync'
-            ? SUPABASE_MIGRATION_004_SQL
-            : sqlTab === 'rls_fix'
-              ? SUPABASE_MIGRATION_003_SQL
-              : sqlTab === 'migration'
-                ? SUPABASE_MIGRATION_002_SQL
-                : SUPABASE_SCHEMA_SQL;
+    sqlTab === 'sync_008'
+      ? SUPABASE_MIGRATION_008_SQL
+      : sqlTab === 'retention_007'
+        ? SUPABASE_MIGRATION_007_SQL
+        : sqlTab === 'timeout_fix'
+          ? SUPABASE_MIGRATION_006_SQL
+          : sqlTab === 'attendance_fix'
+            ? SUPABASE_MIGRATION_005_SQL
+            : sqlTab === 'schema_sync'
+              ? SUPABASE_MIGRATION_004_SQL
+              : sqlTab === 'rls_fix'
+                ? SUPABASE_MIGRATION_003_SQL
+                : sqlTab === 'migration'
+                  ? SUPABASE_MIGRATION_002_SQL
+                  : SUPABASE_SCHEMA_SQL;
 
   const handleCopySql = async () => {
     try {
@@ -716,80 +728,82 @@ export function SupabasePanel({
         )}
 
         <form onSubmit={handleSave} className="mt-5 space-y-4">
-          <div>
-            <label
-              htmlFor="supabase-url"
-              className="block text-sm font-medium text-slate-700 mb-1.5"
-            >
-              Supabase Project URL
-            </label>
-            <input
-              id="supabase-url"
-              type="text"
-              inputMode="url"
-              autoComplete="off"
-              spellCheck={false}
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://your-project-ref.supabase.co"
-              className={`w-full min-h-[44px] px-3.5 py-2.5 text-sm font-mono bg-white border rounded-lg focus:outline-none focus:ring-2 ${
-                urlValidationError
-                  ? 'border-red-400 focus:ring-red-500 focus:border-red-500'
-                  : 'border-slate-300 focus:ring-blue-600 focus:border-blue-600'
-              }`}
-            />
-            {urlValidationError && (
-              <p className="mt-1.5 text-xs text-red-600 font-medium">
-                {urlValidationError}
-              </p>
-            )}
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div>
               <label
-                htmlFor="supabase-anon-key"
-                className="block text-sm font-medium text-slate-700"
+                htmlFor="supabase-url"
+                className="block text-sm font-medium text-slate-700 mb-1.5"
               >
-                Supabase Public / Anon Key
+                Supabase Project URL
               </label>
-              <span className="text-[11px] text-slate-500">
-                Chỉ dùng Publishable Key hoặc Anon Key (tuyệt đối không nhập Secret Key)
-              </span>
-            </div>
-            <div className="relative">
               <input
-                id="supabase-anon-key"
-                type={showKeyInput ? 'text' : 'password'}
+                id="supabase-url"
+                type="text"
+                inputMode="url"
                 autoComplete="off"
                 spellCheck={false}
-                value={anonKey}
-                onChange={(e) => setAnonKey(e.target.value)}
-                placeholder="sb_publishable_... hoặc eyJhbGciOiJIUzI1NiIs..."
-                className={`w-full min-h-[44px] pl-3.5 pr-11 py-2.5 text-sm font-mono bg-white border rounded-lg focus:outline-none focus:ring-2 ${
-                  keyValidationError
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="https://your-project-ref.supabase.co"
+                className={`w-full min-h-[44px] px-3.5 py-2.5 text-sm font-mono bg-white border rounded-lg focus:outline-none focus:ring-2 ${
+                  urlValidationError
                     ? 'border-red-400 focus:ring-red-500 focus:border-red-500'
                     : 'border-slate-300 focus:ring-blue-600 focus:border-blue-600'
                 }`}
               />
-              <button
-                type="button"
-                onClick={() => setShowKeyInput((v) => !v)}
-                aria-label={showKeyInput ? 'Ẩn khóa công khai' : 'Hiện khóa công khai'}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 rounded-md"
-              >
-                {showKeyInput ? (
-                  <EyeOff className="h-4 w-4" />
-                ) : (
-                  <Eye className="h-4 w-4" />
-                )}
-              </button>
+              {urlValidationError && (
+                <p className="mt-1.5 text-xs text-red-600 font-medium">
+                  {urlValidationError}
+                </p>
+              )}
             </div>
-            {keyValidationError && (
-              <p className="mt-1.5 text-xs text-red-600 font-medium">
-                {keyValidationError}
-              </p>
-            )}
+
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-1 mb-1.5">
+                <label
+                  htmlFor="supabase-anon-key"
+                  className="block text-sm font-medium text-slate-700"
+                >
+                  Supabase Public / Anon Key
+                </label>
+                <span className="text-[11px] text-slate-500">
+                  Publishable / Anon Key (không dùng Secret Key)
+                </span>
+              </div>
+              <div className="relative">
+                <input
+                  id="supabase-anon-key"
+                  type={showKeyInput ? 'text' : 'password'}
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={anonKey}
+                  onChange={(e) => setAnonKey(e.target.value)}
+                  placeholder="sb_publishable_... hoặc eyJhbGciOiJIUzI1NiIs..."
+                  className={`w-full min-h-[44px] pl-3.5 pr-11 py-2.5 text-sm font-mono bg-white border rounded-lg focus:outline-none focus:ring-2 ${
+                    keyValidationError
+                      ? 'border-red-400 focus:ring-red-500 focus:border-red-500'
+                      : 'border-slate-300 focus:ring-blue-600 focus:border-blue-600'
+                  }`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowKeyInput((v) => !v)}
+                  aria-label={showKeyInput ? 'Ẩn khóa công khai' : 'Hiện khóa công khai'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 rounded-md"
+                >
+                  {showKeyInput ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+              {keyValidationError && (
+                <p className="mt-1.5 text-xs text-red-600 font-medium">
+                  {keyValidationError}
+                </p>
+              )}
+            </div>
           </div>
 
           {callbackUrl && (
@@ -1406,6 +1420,7 @@ export function SupabasePanel({
                             e.stopPropagation();
                             setSqlTab(opt.id);
                             const scriptMap: Record<SqlVersionKey, string> = {
+                              sync_008: SUPABASE_MIGRATION_008_SQL,
                               retention_007: SUPABASE_MIGRATION_007_SQL,
                               timeout_fix: SUPABASE_MIGRATION_006_SQL,
                               attendance_fix: SUPABASE_MIGRATION_005_SQL,
@@ -1481,6 +1496,7 @@ export function SupabasePanel({
                         e.stopPropagation();
                         setSqlTab(opt.id);
                         const scriptMap: Record<SqlVersionKey, string> = {
+                          sync_008: SUPABASE_MIGRATION_008_SQL,
                           retention_007: SUPABASE_MIGRATION_007_SQL,
                           timeout_fix: SUPABASE_MIGRATION_006_SQL,
                           attendance_fix: SUPABASE_MIGRATION_005_SQL,

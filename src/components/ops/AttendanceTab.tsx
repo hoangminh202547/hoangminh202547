@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Clock,
   Eraser,
-  FileSpreadsheet,
   History,
   LogOut as CheckOutIcon,
   Pencil,
@@ -15,12 +14,16 @@ import {
 } from 'lucide-react';
 import { useDebouncedValue } from '../../lib/cache';
 import { exportAttendanceToExcel } from '../../lib/excel';
+import { exportTableToPdf, exportTableToPng, type ExportOrientation } from '../../lib/media';
+import { normalizeEmail } from '../../lib/permissions';
 import { formatViDate, formatViDateTime, formatYmd } from '../../lib/scheduleMeta';
 import {
   appendAttendanceNoteOrCheckout,
   createAttendanceCheckIn,
   deleteAttendanceRecord,
+  fetchAllAttendanceForExport,
   fetchAttendancePage,
+  fetchMyTodayAttendance,
   updateAttendanceRecord,
   useScopedRealtime,
 } from '../../lib/supabaseOps';
@@ -32,6 +35,7 @@ import type {
   WorkSchedule,
 } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { ExportToolbar } from '../ExportToolbar';
 import { PaginationBar } from '../PaginationBar';
 
 interface AttendanceTabProps {
@@ -126,6 +130,7 @@ export function AttendanceTab({
   }, []);
 
   const [rows, setRows] = useState<AttendanceRecord[]>([]);
+  const [myTodayRecords, setMyTodayRecords] = useState<AttendanceRecord[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
@@ -172,6 +177,8 @@ export function AttendanceTab({
 
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<AttendanceRecord | null>(null);
+  const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
+  const [exporting, setExporting] = useState(false);
 
   const datePrefix = useMemo(() => {
     if (filterMode === 'all') return '';
@@ -186,20 +193,27 @@ export function AttendanceTab({
       return;
     }
     setLoading(true);
-    const res = await fetchAttendancePage(client, {
-      page,
-      pageSize,
-      search: debouncedSearch,
-      datePrefix,
-    });
+    const [res, ownToday] = await Promise.all([
+      fetchAttendancePage(client, {
+        page,
+        pageSize,
+        search: debouncedSearch,
+        datePrefix,
+      }),
+      fetchMyTodayAttendance(client, user.email, todayStr),
+    ]);
     if (res.error) {
       onNotify('error', res.error);
     } else {
       setRows(res.rows);
       setTotal(res.total);
+      if (res.clampedPage && res.clampedPage !== page) {
+        setPage(res.clampedPage);
+      }
     }
+    setMyTodayRecords(ownToday);
     setLoading(false);
-  }, [client, page, pageSize, debouncedSearch, datePrefix, onNotify]);
+  }, [client, page, pageSize, debouncedSearch, datePrefix, user.email, todayStr, onNotify]);
 
   useEffect(() => {
     void loadRows();
@@ -524,11 +538,81 @@ export function AttendanceTab({
     };
   }, [rows, total]);
 
-  const handleExport = async () => {
-    if (!canExport) return;
-    const fileName = await exportAttendanceToExcel(rows);
-    onNotify('success', `Đã xuất tệp ${fileName}`);
-    onLogActivity('export', fileName, `Xuất Excel chấm công (${rows.length} dòng)`);
+  const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
+    if (!canExport || !client) return;
+    setExporting(true);
+    try {
+      const res = await fetchAllAttendanceForExport(client, {
+        search: debouncedSearch,
+        datePrefix,
+      });
+      if (res.error) {
+        onNotify('error', res.error);
+        return;
+      }
+      if (res.rows.length === 0) {
+        onNotify('info', 'Không có bản ghi chấm công nào khớp bộ lọc để xuất.');
+        return;
+      }
+
+      const stamp = formatYmd(new Date());
+      const exportCols = [
+        { header: 'STT', width: 38, align: 'center' as const },
+        { header: 'Ngày', width: 82 },
+        { header: 'Nhân sự', width: 135 },
+        { header: 'Ca làm', width: 155 },
+        { header: 'Xác nhận ca', width: 92 },
+        { header: 'Giờ ra/ĐC', width: 92 },
+        { header: 'Trạng thái', width: 95 },
+        { header: 'Ghi chú', width: 210 },
+      ];
+      const exportVals = res.rows.map((r, idx) => [
+        idx + 1,
+        formatViDate(r.workDate),
+        r.employeeName,
+        r.shiftName,
+        formatTimeHms(r.checkInAt),
+        formatTimeHms(r.checkOutAt),
+        STATUS_BADGE[r.status]?.label || r.status,
+        r.notesHistory
+          .map((n) => `[${NOTE_TYPE_LABELS[n.type] || n.type}] ${n.content}`)
+          .join(' | ') || '—',
+      ]);
+
+      if (format === 'png') {
+        const fileName = `ChamCong_${stamp}.png`;
+        await exportTableToPng(
+          'BẢNG CHẤM CÔNG NHÂN SỰ',
+          `Tổng ${res.rows.length} lượt chấm công theo bộ lọc`,
+          exportCols,
+          exportVals,
+          fileName,
+          exportOrientation
+        );
+        onNotify('success', `Đã xuất ảnh ${fileName} (${res.rows.length} dòng)`);
+        onLogActivity('export', fileName, `Xuất ảnh chấm công (${res.rows.length} dòng)`);
+      } else if (format === 'pdf') {
+        const fileName = `ChamCong_${stamp}.pdf`;
+        await exportTableToPdf(
+          'BẢNG CHẤM CÔNG NHÂN SỰ',
+          `Tổng ${res.rows.length} lượt chấm công theo bộ lọc`,
+          exportCols,
+          exportVals,
+          fileName,
+          exportOrientation
+        );
+        onNotify('success', `Đã xuất PDF ${fileName} (${res.rows.length} dòng)`);
+        onLogActivity('export', fileName, `Xuất PDF chấm công (${res.rows.length} dòng)`);
+      } else {
+        const fileName = await exportAttendanceToExcel(res.rows, exportOrientation);
+        onNotify('success', `Đã xuất tệp ${fileName} (${res.rows.length} dòng)`);
+        onLogActivity('export', fileName, `Xuất Excel chấm công (${res.rows.length} dòng)`);
+      }
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Lỗi xuất dữ liệu chấm công.');
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
@@ -561,13 +645,22 @@ export function AttendanceTab({
         {myTodaySchedules.length > 0 && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {myTodaySchedules.map((s) => {
-              const existingRecord = rows.find(
-                (r) =>
-                  r.scheduleId === s.id ||
-                  (r.workDate === s.workDate &&
-                    r.ownerEmail === user.email.toLowerCase() &&
-                    r.shiftName.includes(s.title))
-              );
+              const myEmailClean = normalizeEmail(user.email);
+              const existingRecord =
+                myTodayRecords.find(
+                  (r) =>
+                    r.scheduleId === s.id ||
+                    (r.workDate === s.workDate &&
+                      normalizeEmail(r.ownerEmail) === myEmailClean &&
+                      r.shiftName.includes(s.title))
+                ) ||
+                rows.find(
+                  (r) =>
+                    r.scheduleId === s.id ||
+                    (r.workDate === s.workDate &&
+                      normalizeEmail(r.ownerEmail) === myEmailClean &&
+                      r.shiftName.includes(s.title))
+                );
 
               return (
                 <div
@@ -888,15 +981,16 @@ export function AttendanceTab({
           </div>
 
           {canExport && (
-            <button
-              type="button"
-              onClick={() => void handleExport()}
-              disabled={rows.length === 0}
-              className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-2 whitespace-nowrap shrink-0"
-            >
-              <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
-              <span>Xuất Excel</span>
-            </button>
+            <ExportToolbar
+              orientation={exportOrientation}
+              onChangeOrientation={setExportOrientation}
+              onExportPng={() => void handleFullExport('png')}
+              onExportPdf={() => void handleFullExport('pdf')}
+              onExportExcel={() => void handleFullExport('excel')}
+              busy={exporting}
+              disabled={total === 0 || !client}
+              compact
+            />
           )}
         </div>
 

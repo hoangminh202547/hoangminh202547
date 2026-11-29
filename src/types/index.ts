@@ -359,6 +359,8 @@ export interface ExpiryTrackingItem {
   barcode: string;
   productName: string;
   unit: string;
+  quantity: number;
+  itemStatus: 'active' | 'out_of_stock';
   supplierSystemName: string;
   returnPolicy: string;
   warnMonthsBefore: number;

@@ -5,6 +5,8 @@ import { extractShortStaffName, normalizeEmail } from './permissions';
 import {
   formatSupabaseReadError,
   formatSupabaseWriteError,
+  isMissingColumnError,
+  isRangeNotSatisfiableError,
   isStatementTimeoutError,
   requireAuthenticatedSession,
 } from './supabase';
@@ -47,52 +49,120 @@ export function subscribeClientDbOps(fn: (count: number) => void): () => void {
 
 async function runPagedQueryWithTimeoutFallback<Row extends Record<string, unknown>>(
   buildQuery: (
-    countMode: 'exact' | 'estimated' | undefined
+    countMode: 'exact' | 'estimated' | undefined,
+    from: number,
+    to: number
   ) => PromiseLike<{
     data: unknown[] | null;
     count: number | null;
-    error: { message?: string } | null;
+    error: { message?: string; code?: string } | null;
   }>,
   page: number,
   pageSize: number,
   contextLabel: string
-): Promise<{ rows: Row[]; total: number; error?: string }> {
-  const from = (page - 1) * pageSize;
-  let { data, count, error } = await buildQuery('exact');
+): Promise<{ rows: Row[]; total: number; clampedPage?: number; error?: string }> {
+  const safePageSize = Math.max(1, Math.floor(pageSize || 25));
+  const safePage = Math.max(1, Math.floor(page || 1));
 
-  if (error && isStatementTimeoutError(error.message)) {
-    recordClientDbOp();
-    const est = await buildQuery('estimated');
-    data = est.data;
-    count = est.count;
-    error = est.error;
+  const execRange = async (fromOffset: number, toOffset: number) => {
+    let res = await buildQuery('exact', fromOffset, toOffset);
+    let estimatedTotal: number | null = res.count ?? null;
 
-    if (error && isStatementTimeoutError(error.message)) {
+    if (res.error && isStatementTimeoutError(res.error.message)) {
       recordClientDbOp();
-      const plain = await buildQuery(undefined);
-      data = plain.data;
-      error = plain.error;
-      if (!error) {
-        const list = (data || []) as Row[];
-        return {
-          rows: list,
-          total: list.length < pageSize ? from + list.length : from + list.length + pageSize,
-        };
+      res = await buildQuery('estimated', fromOffset, toOffset);
+      estimatedTotal = res.count ?? null;
+
+      if (res.error && isStatementTimeoutError(res.error.message)) {
+        recordClientDbOp();
+        res = await buildQuery(undefined, fromOffset, toOffset);
+        if (!res.error) {
+          const list = (res.data || []) as Row[];
+          estimatedTotal =
+            list.length < safePageSize
+              ? fromOffset + list.length
+              : fromOffset + list.length + safePageSize;
+        }
       }
     }
+
+    return {
+      rows: (res.data || []) as Row[],
+      total: estimatedTotal ?? (res.data?.length ?? 0),
+      error: res.error,
+    };
+  };
+
+  const from = (safePage - 1) * safePageSize;
+  const to = from + safePageSize - 1;
+  const initial = await execRange(from, to);
+
+  if (!initial.error) {
+    return {
+      rows: initial.rows,
+      total: initial.total,
+    };
   }
 
-  if (error) {
+  if (!isRangeNotSatisfiableError(initial.error.message, initial.error.code)) {
     return {
       rows: [],
       total: 0,
-      error: formatSupabaseReadError(error.message, contextLabel),
+      error: formatSupabaseReadError(initial.error.message, contextLabel),
+    };
+  }
+
+  // PostgREST returns 416 (PGRST103) when offset >= totalRows; clamp safely without error
+  if (safePage <= 1) {
+    return { rows: [], total: 0 };
+  }
+
+  recordClientDbOp();
+  const pageOne = await execRange(0, safePageSize - 1);
+  if (pageOne.error) {
+    if (isRangeNotSatisfiableError(pageOne.error.message, pageOne.error.code)) {
+      return { rows: [], total: 0, clampedPage: 1 };
+    }
+    return {
+      rows: [],
+      total: 0,
+      error: formatSupabaseReadError(pageOne.error.message, contextLabel),
+    };
+  }
+
+  if (pageOne.total <= safePageSize) {
+    return {
+      rows: pageOne.rows,
+      total: pageOne.total,
+      clampedPage: 1,
+    };
+  }
+
+  const lastPage = Math.max(1, Math.ceil(pageOne.total / safePageSize));
+  if (lastPage <= 1) {
+    return {
+      rows: pageOne.rows,
+      total: pageOne.total,
+      clampedPage: 1,
+    };
+  }
+
+  recordClientDbOp();
+  const lastFrom = (lastPage - 1) * safePageSize;
+  const lastTo = lastFrom + safePageSize - 1;
+  const clamped = await execRange(lastFrom, lastTo);
+  if (!clamped.error) {
+    return {
+      rows: clamped.rows,
+      total: clamped.total,
+      clampedPage: lastPage,
     };
   }
 
   return {
-    rows: (data || []) as Row[],
-    total: count ?? 0,
+    rows: pageOne.rows,
+    total: pageOne.total,
+    clampedPage: 1,
   };
 }
 
@@ -100,10 +170,10 @@ async function fetchAllRowsInChunks<Row extends Record<string, unknown>>(
   fetchRange: (
     from: number,
     to: number
-  ) => PromiseLike<{ data: unknown[] | null; error: { message?: string } | null }>,
+  ) => PromiseLike<{ data: unknown[] | null; error: { message?: string; code?: string } | null }>,
   maxRows = 5000,
   initialChunkSize = 1000
-): Promise<{ rows: Row[]; error?: { message?: string } | null }> {
+): Promise<{ rows: Row[]; error?: { message?: string; code?: string } | null }> {
   const collected: Row[] = [];
   let chunkSize = initialChunkSize;
   let offset = 0;
@@ -112,6 +182,9 @@ async function fetchAllRowsInChunks<Row extends Record<string, unknown>>(
     const end = Math.min(maxRows - 1, offset + chunkSize - 1);
     const { data, error } = await fetchRange(offset, end);
     if (error) {
+      if (isRangeNotSatisfiableError(error.message, error.code)) {
+        break;
+      }
       if (isStatementTimeoutError(error.message) && chunkSize > 250) {
         chunkSize = 250;
         recordClientDbOp();
@@ -143,6 +216,36 @@ async function runCountHeadWithFallback(
     if (!est.error) return est.count ?? 0;
   }
   return 0;
+}
+
+function expandCodeCaseVariants(codes: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of codes) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    for (const variant of [trimmed, trimmed.toLowerCase(), trimmed.toUpperCase()]) {
+      if (!seen.has(variant)) {
+        seen.add(variant);
+        out.push(variant);
+      }
+    }
+  }
+  return out;
+}
+
+async function runInConcurrencyBatches<T, R>(
+  items: T[],
+  batchSize: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    const slice = items.slice(i, i + batchSize);
+    const chunkResults = await Promise.all(slice.map((item) => worker(item)));
+    results.push(...chunkResults);
+  }
+  return results;
 }
 
 // ============================================================================
@@ -451,7 +554,7 @@ export async function fetchOverviewSummary(
   ).padStart(2, '0')}`;
 
   recordClientDbOp(7);
-  const [schedRes, attRes, myFbCount, teamFbCount, expCount, retCount, promoCount] =
+  const [schedResInitial, attRes, myFbCount, teamFbCount, expCount, retCount, promoCount] =
     await Promise.all([
       client
         .from('work_schedules')
@@ -501,6 +604,29 @@ export async function fetchOverviewSummary(
       ),
     ]);
 
+  let schedRes = schedResInitial;
+  if (
+    schedRes.error &&
+    isMissingColumnError(
+      schedRes.error.message,
+      (schedRes.error as { code?: string }).code
+    )
+  ) {
+    const fallbackSched = await client
+      .from('work_schedules')
+      .select('id,title,start_time,end_time,status')
+      .eq('work_date', todayStr)
+      .ilike('owner_email', cleanEmail)
+      .neq('status', 'cancelled')
+      .limit(50);
+    if (!fallbackSched.error && fallbackSched.data) {
+      schedRes = {
+        ...fallbackSched,
+        data: fallbackSched.data.map((r) => ({ ...r, is_day_off: false })),
+      } as typeof schedResInitial;
+    }
+  }
+
   const summary: OverviewSummary = {
     todayDate: todayStr,
     myTodaySchedules: (schedRes.data || []).map((r) => ({
@@ -542,11 +668,24 @@ export async function fetchUserProfiles(
   }
 
   recordClientDbOp();
-  const { data, error } = await client
+  let { data, error } = await client
     .from('user_profiles')
     .select('id,email,display_name,avatar_url,avatar_path,birth_date,gender,phone,updated_at')
     .order('display_name', { ascending: true })
     .limit(500);
+
+  if (
+    error &&
+    isMissingColumnError(error.message, (error as { code?: string }).code)
+  ) {
+    const fallback = await client
+      .from('user_profiles')
+      .select('id,email,display_name,avatar_url,updated_at')
+      .order('display_name', { ascending: true })
+      .limit(500);
+    data = fallback.data as typeof data;
+    error = fallback.error;
+  }
 
   if (error || !data) return [];
   const mapped = data.map((r) => ({
@@ -664,7 +803,23 @@ export async function updateMyProfileDetails(
   if (updates.avatarPath !== undefined) payload.avatar_path = updates.avatarPath;
   if (updates.avatarUrl !== undefined) payload.avatar_url = updates.avatarUrl;
 
-  const { error } = await client.from('user_profiles').upsert(payload, { onConflict: 'id' });
+  let { error } = await client.from('user_profiles').upsert(payload, { onConflict: 'id' });
+  if (
+    error &&
+    isMissingColumnError(error.message, (error as { code?: string }).code)
+  ) {
+    const corePayload: Record<string, unknown> = {
+      id: authCheck.userId,
+      email: actorEmail,
+      display_name: updates.displayName.trim().slice(0, 120),
+      updated_at: new Date().toISOString(),
+    };
+    if (updates.avatarUrl !== undefined) corePayload.avatar_url = updates.avatarUrl;
+    const retry = await client
+      .from('user_profiles')
+      .upsert(corePayload, { onConflict: 'id' });
+    error = retry.error;
+  }
   if (error) {
     return {
       error: formatSupabaseWriteError(
@@ -718,14 +873,12 @@ export async function fetchAttendancePage(
     search: string;
     datePrefix: string; // YYYY-MM-DD or YYYY-MM or YYYY or ''
   }
-): Promise<{ rows: AttendanceRecord[]; total: number; error?: string }> {
+): Promise<{ rows: AttendanceRecord[]; total: number; clampedPage?: number; error?: string }> {
   recordClientDbOp();
-  const from = (params.page - 1) * params.pageSize;
-  const to = from + params.pageSize - 1;
   const search = params.search.trim();
 
   const res = await runPagedQueryWithTimeoutFallback(
-    (countMode) => {
+    (countMode, from, to) => {
       let q = client
         .from('attendance_logs')
         .select(
@@ -755,7 +908,72 @@ export async function fetchAttendancePage(
   return {
     rows: res.rows.map((r) => mapAttendance(r)),
     total: res.total,
+    clampedPage: res.clampedPage,
   };
+}
+
+export async function fetchAllAttendanceForExport(
+  client: SupabaseClient,
+  params: {
+    search: string;
+    datePrefix: string;
+  }
+): Promise<{ rows: AttendanceRecord[]; error?: string }> {
+  recordClientDbOp();
+  const search = params.search.trim();
+  const res = await fetchAllRowsInChunks(
+    (from, to) => {
+      let q = client
+        .from('attendance_logs')
+        .select(
+          'id,schedule_id,owner_id,owner_email,employee_name,shift_name,work_date,check_in_at,check_out_at,is_unscheduled,status,notes_history,created_at,updated_at'
+        )
+        .order('work_date', { ascending: false })
+        .order('check_in_at', { ascending: false })
+        .range(from, to);
+
+      if (params.datePrefix) {
+        q = q.like('work_date', `${params.datePrefix}%`);
+      }
+      if (search) {
+        q = q.or(
+          `employee_name.ilike.%${search}%,owner_email.ilike.%${search}%,shift_name.ilike.%${search}%`
+        );
+      }
+      return q;
+    },
+    5000,
+    500
+  );
+
+  if (res.error) {
+    return {
+      rows: [],
+      error: formatSupabaseReadError(res.error.message, 'xuất dữ liệu Chấm công'),
+    };
+  }
+  return { rows: res.rows.map((r) => mapAttendance(r)) };
+}
+
+export async function fetchMyTodayAttendance(
+  client: SupabaseClient,
+  email: string,
+  workDate: string
+): Promise<AttendanceRecord[]> {
+  const cleanEmail = normalizeEmail(email);
+  if (!cleanEmail || !workDate) return [];
+  recordClientDbOp();
+  const { data, error } = await client
+    .from('attendance_logs')
+    .select(
+      'id,schedule_id,owner_id,owner_email,employee_name,shift_name,work_date,check_in_at,check_out_at,is_unscheduled,status,notes_history,created_at,updated_at'
+    )
+    .eq('work_date', workDate)
+    .ilike('owner_email', cleanEmail)
+    .limit(50);
+
+  if (error || !data) return [];
+  return (data as Record<string, unknown>[]).map((r) => mapAttendance(r));
 }
 
 export async function createAttendanceCheckIn(
@@ -1070,13 +1288,11 @@ export async function fetchFeedbackPage(
     ownerFilter?: string;
     categoryFilter?: 'ALL' | 'product' | 'service';
   }
-): Promise<{ rows: CustomerFeedback[]; total: number; error?: string }> {
+): Promise<{ rows: CustomerFeedback[]; total: number; clampedPage?: number; error?: string }> {
   recordClientDbOp();
-  const from = (params.page - 1) * params.pageSize;
-  const to = from + params.pageSize - 1;
 
   const res = await runPagedQueryWithTimeoutFallback(
-    (countMode) => {
+    (countMode, from, to) => {
       let q = client
         .from('customer_feedbacks')
         .select(
@@ -1108,6 +1324,7 @@ export async function fetchFeedbackPage(
   return {
     rows: res.rows.map((r) => mapFeedback(r)),
     total: res.total,
+    clampedPage: res.clampedPage,
   };
 }
 
@@ -1158,6 +1375,23 @@ export async function fetchAllFeedbackForExport(
   return {
     rows: res.rows.map((r) => mapFeedback(r)),
   };
+}
+
+export async function fetchMyTodayFeedbackCount(
+  client: SupabaseClient,
+  email: string,
+  feedbackDate: string
+): Promise<number> {
+  const cleanEmail = normalizeEmail(email);
+  if (!cleanEmail || !feedbackDate) return 0;
+  recordClientDbOp();
+  return runCountHeadWithFallback((countMode) =>
+    client
+      .from('customer_feedbacks')
+      .select('id', { count: countMode, head: true })
+      .eq('feedback_date', feedbackDate)
+      .ilike('owner_email', cleanEmail)
+  );
 }
 
 export async function createCustomerFeedback(
@@ -1251,14 +1485,12 @@ function mapCatalog(r: Record<string, unknown>): ProductCatalogItem {
 export async function fetchCatalogPage(
   client: SupabaseClient,
   params: { page: number; pageSize: number; search: string }
-): Promise<{ rows: ProductCatalogItem[]; total: number; error?: string }> {
+): Promise<{ rows: ProductCatalogItem[]; total: number; clampedPage?: number; error?: string }> {
   recordClientDbOp();
-  const from = (params.page - 1) * params.pageSize;
-  const to = from + params.pageSize - 1;
   const search = params.search.trim();
 
   const res = await runPagedQueryWithTimeoutFallback(
-    (countMode) => {
+    (countMode, from, to) => {
       let q = client
         .from('product_catalog')
         .select(
@@ -1284,6 +1516,7 @@ export async function fetchCatalogPage(
   return {
     rows: res.rows.map((r) => mapCatalog(r)),
     total: res.total,
+    clampedPage: res.clampedPage,
   };
 }
 
@@ -1309,6 +1542,42 @@ export async function fetchAllCatalogForCache(
   const mapped = res.rows.map((r) => mapCatalog(r));
   appCache.set('catalog:all', mapped, 180_000);
   return mapped;
+}
+
+export async function fetchAllCatalogForExport(
+  client: SupabaseClient,
+  params: { search: string }
+): Promise<{ rows: ProductCatalogItem[]; error?: string }> {
+  recordClientDbOp();
+  const search = params.search.trim();
+  const res = await fetchAllRowsInChunks(
+    (from, to) => {
+      let q = client
+        .from('product_catalog')
+        .select(
+          'id,product_code,barcode,name,unit,price,supplier_name,updated_by,created_at,updated_at'
+        )
+        .order('product_code', { ascending: true })
+        .range(from, to);
+
+      if (search) {
+        q = q.or(
+          `product_code.ilike.%${search}%,barcode.ilike.%${search}%,name.ilike.%${search}%,supplier_name.ilike.%${search}%`
+        );
+      }
+      return q;
+    },
+    10000,
+    1000
+  );
+
+  if (res.error) {
+    return {
+      rows: [],
+      error: formatSupabaseReadError(res.error.message, 'xuất Danh mục hàng'),
+    };
+  }
+  return { rows: res.rows.map((r) => mapCatalog(r)) };
 }
 
 export async function upsertCatalogItem(
@@ -1344,7 +1613,77 @@ export async function upsertCatalogItem(
     };
   }
   appCache.invalidatePrefix('catalog:');
+  appCache.invalidatePrefix('overview:');
   return {};
+}
+
+export async function batchUpsertCatalogItems(
+  client: SupabaseClient,
+  items: Array<Omit<ProductCatalogItem, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }>
+): Promise<{ saved: number; error?: string }> {
+  if (items.length === 0) return { saved: 0 };
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) return { saved: 0, error: authCheck.error };
+
+  const actorEmail = authCheck.email;
+  const nowIso = new Date().toISOString();
+  // Deduplicate by product_code (keep last occurrence) to prevent Postgres ON CONFLICT affecting same row twice
+  const dedupedMap = new Map<string, Record<string, unknown>>();
+  for (const item of items) {
+    const code = item.productCode.trim();
+    if (!code) continue;
+    const id = item.id || `cat-${code.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    dedupedMap.set(code.toLowerCase(), {
+      id,
+      product_code: code,
+      barcode: item.barcode.trim(),
+      name: item.name.trim(),
+      unit: item.unit.trim(),
+      price: item.price,
+      supplier_name: item.supplierName.trim(),
+      updated_by: actorEmail || normalizeEmail(item.updatedBy),
+      updated_at: nowIso,
+    });
+  }
+
+  const payloads = Array.from(dedupedMap.values());
+  let saved = 0;
+  let chunkSize = 150;
+  let idx = 0;
+
+  while (idx < payloads.length) {
+    const chunk = payloads.slice(idx, idx + chunkSize);
+    recordClientDbOp();
+    const { error } = await client
+      .from('product_catalog')
+      .upsert(chunk, { onConflict: 'product_code' });
+
+    if (error) {
+      if (isStatementTimeoutError(error.message) && chunkSize > 25) {
+        chunkSize = Math.max(25, Math.floor(chunkSize / 3));
+        continue;
+      }
+      if (saved > 0) {
+        appCache.invalidatePrefix('catalog:');
+        appCache.invalidatePrefix('overview:');
+      }
+      return {
+        saved,
+        error: formatSupabaseWriteError(
+          error.message,
+          'product_catalog',
+          'Không thể cập nhật hàng loạt danh mục hàng.'
+        ),
+      };
+    }
+
+    saved += chunk.length;
+    idx += chunk.length;
+  }
+
+  appCache.invalidatePrefix('catalog:');
+  appCache.invalidatePrefix('overview:');
+  return { saved };
 }
 
 export async function batchDeleteCatalogWithCheck(
@@ -1357,23 +1696,30 @@ export async function batchDeleteCatalogWithCheck(
 
   const codes = items.map((i) => i.productCode);
 
-  const inUseSet = new Set<string>();
-  for (let i = 0; i < codes.length; i += 100) {
-    const codeChunk = codes.slice(i, i + 100);
+  const inUseLowerSet = new Set<string>();
+  for (let i = 0; i < codes.length; i += 60) {
+    const codeChunk = expandCodeCaseVariants(codes.slice(i, i + 60));
+    if (codeChunk.length === 0) continue;
     recordClientDbOp(2);
     const [expRef, promoRef] = await Promise.all([
       client.from('expiry_tracking').select('product_code').in('product_code', codeChunk),
       client.from('promotions').select('product_code').in('product_code', codeChunk),
     ]);
-    for (const r of expRef.data || []) inUseSet.add(String(r.product_code));
-    for (const r of promoRef.data || []) inUseSet.add(String(r.product_code));
+    for (const r of expRef.data || []) {
+      const code = String(r.product_code || '').trim().toLowerCase();
+      if (code) inUseLowerSet.add(code);
+    }
+    for (const r of promoRef.data || []) {
+      const code = String(r.product_code || '').trim().toLowerCase();
+      if (code) inUseLowerSet.add(code);
+    }
   }
 
   const deletableIds = items
-    .filter((i) => !inUseSet.has(i.productCode))
+    .filter((i) => !inUseLowerSet.has(i.productCode.trim().toLowerCase()))
     .map((i) => i.id);
   const blockedCodes = items
-    .filter((i) => inUseSet.has(i.productCode))
+    .filter((i) => inUseLowerSet.has(i.productCode.trim().toLowerCase()))
     .map((i) => i.productCode);
 
   if (deletableIds.length > 0) {
@@ -1419,6 +1765,14 @@ export async function deleteAllCatalogWithCheck(
       .range(offset, offset + pageSize - 1);
 
     if (error) {
+      if (
+        isRangeNotSatisfiableError(
+          error.message,
+          (error as { code?: string }).code
+        )
+      ) {
+        break;
+      }
       if (isStatementTimeoutError(error.message) && pageSize > 100) {
         pageSize = Math.max(100, Math.floor(pageSize / 4));
         continue;
@@ -1450,14 +1804,19 @@ export async function deleteAllCatalogWithCheck(
   }
 
   const uniqueCodes = Array.from(
-    new Set(allItems.map((i) => i.productCode).filter(Boolean))
+    new Set(allItems.map((i) => i.productCode.trim()).filter(Boolean))
   );
-  const inUseSet = new Set<string>();
-  let refChunkSize = 100;
+  const inUseLowerSet = new Set<string>();
+  let refChunkSize = 60;
   let refIdx = 0;
 
   while (refIdx < uniqueCodes.length) {
-    const codeChunk = uniqueCodes.slice(refIdx, refIdx + refChunkSize);
+    const rawChunk = uniqueCodes.slice(refIdx, refIdx + refChunkSize);
+    const codeChunk = expandCodeCaseVariants(rawChunk);
+    if (codeChunk.length === 0) {
+      refIdx += rawChunk.length;
+      continue;
+    }
     recordClientDbOp(2);
     const [expRef, promoRef] = await Promise.all([
       client.from('expiry_tracking').select('product_code').in('product_code', codeChunk),
@@ -1466,8 +1825,8 @@ export async function deleteAllCatalogWithCheck(
 
     const refError = expRef.error || promoRef.error;
     if (refError) {
-      if (isStatementTimeoutError(refError.message) && refChunkSize > 25) {
-        refChunkSize = 25;
+      if (isStatementTimeoutError(refError.message) && refChunkSize > 20) {
+        refChunkSize = 20;
         continue;
       }
       return {
@@ -1477,18 +1836,24 @@ export async function deleteAllCatalogWithCheck(
       };
     }
 
-    for (const r of expRef.data || []) inUseSet.add(String(r.product_code));
-    for (const r of promoRef.data || []) inUseSet.add(String(r.product_code));
-    refIdx += codeChunk.length;
+    for (const r of expRef.data || []) {
+      const code = String(r.product_code || '').trim().toLowerCase();
+      if (code) inUseLowerSet.add(code);
+    }
+    for (const r of promoRef.data || []) {
+      const code = String(r.product_code || '').trim().toLowerCase();
+      if (code) inUseLowerSet.add(code);
+    }
+    refIdx += rawChunk.length;
   }
 
   const deletableIds = allItems
-    .filter((i) => !inUseSet.has(i.productCode))
+    .filter((i) => !inUseLowerSet.has(i.productCode.trim().toLowerCase()))
     .map((i) => i.id);
   const blockedCodes = Array.from(
     new Set(
       allItems
-        .filter((i) => inUseSet.has(i.productCode))
+        .filter((i) => inUseLowerSet.has(i.productCode.trim().toLowerCase()))
         .map((i) => i.productCode)
         .filter(Boolean)
     )
@@ -1550,14 +1915,12 @@ function mapPolicy(r: Record<string, unknown>): SupplierPolicyItem {
 export async function fetchPoliciesPage(
   client: SupabaseClient,
   params: { page: number; pageSize: number; search: string }
-): Promise<{ rows: SupplierPolicyItem[]; total: number; error?: string }> {
+): Promise<{ rows: SupplierPolicyItem[]; total: number; clampedPage?: number; error?: string }> {
   recordClientDbOp();
-  const from = (params.page - 1) * params.pageSize;
-  const to = from + params.pageSize - 1;
   const search = params.search.trim();
 
   const res = await runPagedQueryWithTimeoutFallback(
-    (countMode) => {
+    (countMode, from, to) => {
       let q = client
         .from('supplier_policies')
         .select(
@@ -1583,6 +1946,7 @@ export async function fetchPoliciesPage(
   return {
     rows: res.rows.map((r) => mapPolicy(r)),
     total: res.total,
+    clampedPage: res.clampedPage,
   };
 }
 
@@ -1610,6 +1974,42 @@ export async function fetchAllPoliciesForCache(
   const mapped = res.rows.map((r) => mapPolicy(r));
   appCache.set('policies:all', mapped, 180_000);
   return mapped;
+}
+
+export async function fetchAllPoliciesForExport(
+  client: SupabaseClient,
+  params: { search: string }
+): Promise<{ rows: SupplierPolicyItem[]; error?: string }> {
+  recordClientDbOp();
+  const search = params.search.trim();
+  const res = await fetchAllRowsInChunks(
+    (from, to) => {
+      let q = client
+        .from('supplier_policies')
+        .select(
+          'id,category,supplier_name,supplier_system_name,product_name,return_policy,warn_months_before,updated_by,created_at,updated_at'
+        )
+        .order('supplier_system_name', { ascending: true })
+        .range(from, to);
+
+      if (search) {
+        q = q.or(
+          `supplier_system_name.ilike.%${search}%,supplier_name.ilike.%${search}%,product_name.ilike.%${search}%,category.ilike.%${search}%`
+        );
+      }
+      return q;
+    },
+    10000,
+    1000
+  );
+
+  if (res.error) {
+    return {
+      rows: [],
+      error: formatSupabaseReadError(res.error.message, 'xuất Chính sách đổi trả NCC'),
+    };
+  }
+  return { rows: res.rows.map((r) => mapPolicy(r)) };
 }
 
 export async function upsertPolicyItem(
@@ -1648,6 +2048,292 @@ export async function upsertPolicyItem(
   }
   appCache.invalidatePrefix('policies:');
   return {};
+}
+
+export async function batchUpsertPolicyItems(
+  client: SupabaseClient,
+  items: Array<Omit<SupplierPolicyItem, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }>
+): Promise<{ saved: number; error?: string }> {
+  if (items.length === 0) return { saved: 0 };
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) return { saved: 0, error: authCheck.error };
+
+  const actorEmail = authCheck.email;
+  const nowIso = new Date().toISOString();
+  const payloads = items.map((item, idx) => ({
+    id:
+      item.id ||
+      `pol-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+    category: item.category.trim(),
+    supplier_name: item.supplierName.trim(),
+    supplier_system_name: item.supplierSystemName.trim(),
+    product_name: item.productName.trim() || 'Tất cả',
+    return_policy: item.returnPolicy.trim(),
+    warn_months_before: Math.max(0, Math.round(item.warnMonthsBefore || 0)),
+    updated_by: actorEmail || normalizeEmail(item.updatedBy),
+    updated_at: nowIso,
+  }));
+
+  let saved = 0;
+  let chunkSize = 150;
+  let idx = 0;
+
+  while (idx < payloads.length) {
+    const chunk = payloads.slice(idx, idx + chunkSize);
+    recordClientDbOp();
+    const { error } = await client
+      .from('supplier_policies')
+      .upsert(chunk, { onConflict: 'id' });
+
+    if (error) {
+      if (isStatementTimeoutError(error.message) && chunkSize > 25) {
+        chunkSize = Math.max(25, Math.floor(chunkSize / 3));
+        continue;
+      }
+      if (saved > 0) {
+        appCache.invalidatePrefix('policies:');
+      }
+      return {
+        saved,
+        error: formatSupabaseWriteError(
+          error.message,
+          'supplier_policies',
+          'Không thể cập nhật hàng loạt chính sách đổi trả NCC.'
+        ),
+      };
+    }
+
+    saved += chunk.length;
+    idx += chunk.length;
+  }
+
+  appCache.invalidatePrefix('policies:');
+  return { saved };
+}
+
+export async function syncModulesFromWarehouseUpdates(
+  client: SupabaseClient,
+  params: {
+    catalogItems?: Array<Pick<ProductCatalogItem, 'productCode' | 'barcode' | 'name' | 'unit' | 'price' | 'supplierName'>>;
+    policies?: Array<Pick<SupplierPolicyItem, 'supplierSystemName' | 'supplierName' | 'returnPolicy' | 'warnMonthsBefore'>>;
+  }
+): Promise<{
+  expirySynced: number;
+  promotionsSynced: number;
+  returnsSynced: number;
+}> {
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) {
+    return { expirySynced: 0, promotionsSynced: 0, returnsSynced: 0 };
+  }
+
+  let expirySynced = 0;
+  let promotionsSynced = 0;
+  let returnsSynced = 0;
+  const nowIso = new Date().toISOString();
+
+  // 1. Sync catalog master fields -> expiry_tracking & promotions
+  const catalogItems = params.catalogItems || [];
+  if (catalogItems.length > 0) {
+    const allPolicies = await fetchAllPoliciesForCache(client);
+    const policyBySys = new Map<string, SupplierPolicyItem>();
+    const policyByName = new Map<string, SupplierPolicyItem>();
+    for (const p of allPolicies) {
+      if (p.supplierSystemName) policyBySys.set(p.supplierSystemName.toLowerCase(), p);
+      if (p.supplierName) policyByName.set(p.supplierName.toLowerCase(), p);
+    }
+
+    const catByCode = new Map<string, (typeof catalogItems)[number]>();
+    for (const c of catalogItems) {
+      const code = c.productCode.trim();
+      if (code) catByCode.set(code.toLowerCase(), c);
+    }
+
+    const codes = Array.from(
+      new Set(catalogItems.map((c) => c.productCode.trim()).filter(Boolean))
+    );
+
+    for (let i = 0; i < codes.length; i += 60) {
+      const rawChunk = codes.slice(i, i + 60);
+      const chunk = expandCodeCaseVariants(rawChunk);
+      if (chunk.length === 0) continue;
+      recordClientDbOp(2);
+      const [expRes, promoRes] = await Promise.all([
+        client
+          .from('expiry_tracking')
+          .select('id,product_code,barcode,product_name,unit,supplier_system_name,return_policy,warn_months_before')
+          .in('product_code', chunk),
+        client
+          .from('promotions')
+          .select('id,product_code,barcode,product_name,has_b_badge,unit,regular_price')
+          .in('product_code', chunk),
+      ]);
+
+      const expUpdateTasks: Array<() => Promise<boolean>> = [];
+      for (const row of (expRes.data || []) as Record<string, unknown>[]) {
+        const code = String(row.product_code || '');
+        const cat = catByCode.get(code.toLowerCase());
+        if (!cat) continue;
+        const matchedPol = cat.supplierName
+          ? policyBySys.get(cat.supplierName.trim().toLowerCase()) ||
+            policyByName.get(cat.supplierName.trim().toLowerCase())
+          : undefined;
+        const nextSys =
+          matchedPol?.supplierSystemName ||
+          String(row.supplier_system_name || '') ||
+          cat.supplierName.trim();
+        const nextPol = matchedPol?.returnPolicy || String(row.return_policy || '');
+        const nextWarn =
+          matchedPol?.warnMonthsBefore ?? Number(row.warn_months_before || 0);
+
+        const changed =
+          String(row.barcode || '') !== cat.barcode.trim() ||
+          String(row.product_name || '') !== cat.name.trim() ||
+          String(row.unit || '') !== cat.unit.trim() ||
+          String(row.supplier_system_name || '') !== nextSys ||
+          String(row.return_policy || '') !== nextPol ||
+          Number(row.warn_months_before || 0) !== nextWarn;
+
+        if (!changed) continue;
+        const rowId = String(row.id);
+        expUpdateTasks.push(async () => {
+          recordClientDbOp();
+          const { error: uErr } = await client
+            .from('expiry_tracking')
+            .update({
+              barcode: cat.barcode.trim(),
+              product_name: cat.name.trim(),
+              unit: cat.unit.trim(),
+              supplier_system_name: nextSys,
+              return_policy: nextPol,
+              warn_months_before: nextWarn,
+              updated_at: nowIso,
+            })
+            .eq('id', rowId);
+          return !uErr;
+        });
+      }
+      if (expUpdateTasks.length > 0) {
+        const expOk = await runInConcurrencyBatches(expUpdateTasks, 12, (fn) => fn());
+        expirySynced += expOk.filter(Boolean).length;
+      }
+
+      const promoUpdateTasks: Array<() => Promise<boolean>> = [];
+      for (const row of (promoRes.data || []) as Record<string, unknown>[]) {
+        const code = String(row.product_code || '');
+        const cat = catByCode.get(code.toLowerCase());
+        if (!cat) continue;
+        const badgeMatch = /\s*\(B\)\s*$/i.exec(cat.name.trim());
+        const cleanName = badgeMatch
+          ? cat.name.trim().slice(0, badgeMatch.index).trim()
+          : cat.name.trim();
+        const hasB = Boolean(badgeMatch) || Boolean(row.has_b_badge);
+        const nextPrice = cat.price > 0 ? cat.price : Number(row.regular_price || 0);
+
+        const changed =
+          String(row.barcode || '') !== cat.barcode.trim() ||
+          String(row.product_name || '') !== cleanName ||
+          Boolean(row.has_b_badge) !== hasB ||
+          String(row.unit || '') !== cat.unit.trim() ||
+          Number(row.regular_price || 0) !== nextPrice;
+
+        if (!changed) continue;
+        const rowId = String(row.id);
+        promoUpdateTasks.push(async () => {
+          recordClientDbOp();
+          const { error: uErr } = await client
+            .from('promotions')
+            .update({
+              barcode: cat.barcode.trim(),
+              product_name: cleanName,
+              has_b_badge: hasB,
+              unit: cat.unit.trim(),
+              regular_price: nextPrice,
+              updated_at: nowIso,
+            })
+            .eq('id', rowId);
+          return !uErr;
+        });
+      }
+      if (promoUpdateTasks.length > 0) {
+        const promoOk = await runInConcurrencyBatches(promoUpdateTasks, 12, (fn) => fn());
+        promotionsSynced += promoOk.filter(Boolean).length;
+      }
+    }
+  }
+
+  // 2. Sync supplier policies -> expiry_tracking & return_records
+  const policies = params.policies || [];
+  if (policies.length > 0) {
+    for (const pol of policies) {
+      const sysName = pol.supplierSystemName.trim();
+      if (!sysName) continue;
+      recordClientDbOp(2);
+      const [expRes, retRes] = await Promise.all([
+        client
+          .from('expiry_tracking')
+          .select('id,return_policy,warn_months_before,supplier_system_name')
+          .ilike('supplier_system_name', sysName),
+        client
+          .from('return_records')
+          .select('id,supplier_system_name')
+          .ilike('supplier_system_name', sysName),
+      ]);
+
+      const expPolTasks: Array<() => Promise<boolean>> = [];
+      for (const row of (expRes.data || []) as Record<string, unknown>[]) {
+        const changed =
+          String(row.return_policy || '') !== pol.returnPolicy.trim() ||
+          Number(row.warn_months_before || 0) !== pol.warnMonthsBefore ||
+          String(row.supplier_system_name || '') !== sysName;
+        if (!changed) continue;
+        const rowId = String(row.id);
+        expPolTasks.push(async () => {
+          recordClientDbOp();
+          const { error: uErr } = await client
+            .from('expiry_tracking')
+            .update({
+              supplier_system_name: sysName,
+              return_policy: pol.returnPolicy.trim(),
+              warn_months_before: Math.max(0, Math.round(pol.warnMonthsBefore || 0)),
+              updated_at: nowIso,
+            })
+            .eq('id', rowId);
+          return !uErr;
+        });
+      }
+      if (expPolTasks.length > 0) {
+        const expOk = await runInConcurrencyBatches(expPolTasks, 12, (fn) => fn());
+        expirySynced += expOk.filter(Boolean).length;
+      }
+
+      const retPolTasks: Array<() => Promise<boolean>> = [];
+      for (const row of (retRes.data || []) as Record<string, unknown>[]) {
+        if (String(row.supplier_system_name || '') === sysName) continue;
+        const rowId = String(row.id);
+        retPolTasks.push(async () => {
+          recordClientDbOp();
+          const { error: uErr } = await client
+            .from('return_records')
+            .update({
+              supplier_system_name: sysName,
+              updated_at: nowIso,
+            })
+            .eq('id', rowId);
+          return !uErr;
+        });
+      }
+      if (retPolTasks.length > 0) {
+        const retOk = await runInConcurrencyBatches(retPolTasks, 12, (fn) => fn());
+        returnsSynced += retOk.filter(Boolean).length;
+      }
+    }
+  }
+
+  if (expirySynced > 0 || promotionsSynced > 0 || returnsSynced > 0) {
+    appCache.invalidatePrefix('overview:');
+  }
+  return { expirySynced, promotionsSynced, returnsSynced };
 }
 
 export async function deletePoliciesBatch(
@@ -1698,6 +2384,14 @@ export async function deleteAllSupplierPolicies(
       .range(offset, offset + pageSize - 1);
 
     if (error) {
+      if (
+        isRangeNotSatisfiableError(
+          error.message,
+          (error as { code?: string }).code
+        )
+      ) {
+        break;
+      }
       if (isStatementTimeoutError(error.message) && pageSize > 100) {
         pageSize = Math.max(100, Math.floor(pageSize / 4));
         continue;
@@ -1838,13 +2532,24 @@ export async function fetchRecentWarehouseUpdates(
 // ============================================================================
 // Expiry Tracking (Kiểm soát hạn sử dụng)
 // ============================================================================
+const EXPIRY_COLUMNS_V2 =
+  'id,product_code,barcode,product_name,unit,quantity,item_status,supplier_system_name,return_policy,warn_months_before,mfg_date,exp_date,pt_code,note,updated_by,created_at,updated_at';
+const EXPIRY_COLUMNS_LEGACY =
+  'id,product_code,barcode,product_name,unit,supplier_system_name,return_policy,warn_months_before,mfg_date,exp_date,pt_code,note,updated_by,created_at,updated_at';
+
 function mapExpiry(r: Record<string, unknown>): ExpiryTrackingItem {
+  const qty = r.quantity !== undefined && r.quantity !== null ? Math.max(0, Number(r.quantity)) : 1;
+  const rawStatus = String(r.item_status || 'active');
+  const itemStatus: ExpiryTrackingItem['itemStatus'] =
+    qty <= 0 ? 'out_of_stock' : rawStatus === 'out_of_stock' ? 'out_of_stock' : 'active';
   return {
     id: String(r.id),
     productCode: String(r.product_code),
     barcode: String(r.barcode || ''),
     productName: String(r.product_name || ''),
     unit: String(r.unit || ''),
+    quantity: Number.isFinite(qty) ? qty : 1,
+    itemStatus,
     supplierSystemName: String(r.supplier_system_name || ''),
     returnPolicy: String(r.return_policy || ''),
     warnMonthsBefore: Number(r.warn_months_before || 0),
@@ -1866,49 +2571,114 @@ export async function fetchExpiryPage(
     search: string;
     ptFilter: string;
     supplierFilter: string;
+    itemStatusFilter?: 'ALL' | 'active' | 'out_of_stock';
   }
-): Promise<{ rows: ExpiryTrackingItem[]; total: number; error?: string }> {
+): Promise<{ rows: ExpiryTrackingItem[]; total: number; clampedPage?: number; error?: string }> {
   recordClientDbOp();
-  const from = (params.page - 1) * params.pageSize;
-  const to = from + params.pageSize - 1;
   const ptFilter = params.ptFilter.trim();
   const supplierFilter = params.supplierFilter.trim();
   const search = params.search.trim();
+  const itemStatusFilter = params.itemStatusFilter || 'ALL';
 
-  const res = await runPagedQueryWithTimeoutFallback(
-    (countMode) => {
-      let q = client
-        .from('expiry_tracking')
-        .select(
-          'id,product_code,barcode,product_name,unit,supplier_system_name,return_policy,warn_months_before,mfg_date,exp_date,pt_code,note,updated_by,created_at,updated_at',
-          countMode ? { count: countMode } : undefined
-        )
-        .order('exp_date', { ascending: true })
-        .range(from, to);
+  const runWithColumns = (columns: string, withStatusFilter: boolean) =>
+    runPagedQueryWithTimeoutFallback(
+      (countMode, from, to) => {
+        let q = client
+          .from('expiry_tracking')
+          .select(columns, countMode ? { count: countMode } : undefined)
+          .order('exp_date', { ascending: true })
+          .range(from, to);
 
-      if (ptFilter) {
-        q = q.ilike('pt_code', `%${ptFilter}%`);
-      }
-      if (supplierFilter) {
-        q = q.ilike('supplier_system_name', `%${supplierFilter}%`);
-      }
-      if (search) {
-        q = q.or(
-          `product_code.ilike.%${search}%,barcode.ilike.%${search}%,product_name.ilike.%${search}%,supplier_system_name.ilike.%${search}%,pt_code.ilike.%${search}%`
-        );
-      }
-      return q;
-    },
-    params.page,
-    params.pageSize,
-    'Kiểm soát HSD'
-  );
+        if (ptFilter) {
+          q = q.ilike('pt_code', `%${ptFilter}%`);
+        }
+        if (supplierFilter) {
+          q = q.ilike('supplier_system_name', `%${supplierFilter}%`);
+        }
+        if (withStatusFilter && itemStatusFilter !== 'ALL') {
+          q = q.eq('item_status', itemStatusFilter);
+        }
+        if (search) {
+          q = q.or(
+            `product_code.ilike.%${search}%,barcode.ilike.%${search}%,product_name.ilike.%${search}%,supplier_system_name.ilike.%${search}%,pt_code.ilike.%${search}%`
+          );
+        }
+        return q;
+      },
+      params.page,
+      params.pageSize,
+      'Kiểm soát HSD'
+    );
+
+  let res = await runWithColumns(EXPIRY_COLUMNS_V2, true);
+  if (res.error && isMissingColumnError(res.error)) {
+    res = await runWithColumns(EXPIRY_COLUMNS_LEGACY, false);
+  }
 
   if (res.error) return { rows: [], total: 0, error: res.error };
   return {
     rows: res.rows.map((r) => mapExpiry(r)),
     total: res.total,
+    clampedPage: res.clampedPage,
   };
+}
+
+export async function fetchAllExpiryForExport(
+  client: SupabaseClient,
+  params: {
+    search: string;
+    ptFilter: string;
+    supplierFilter: string;
+    itemStatusFilter?: 'ALL' | 'active' | 'out_of_stock';
+  }
+): Promise<{ rows: ExpiryTrackingItem[]; error?: string }> {
+  recordClientDbOp();
+  const ptFilter = params.ptFilter.trim();
+  const supplierFilter = params.supplierFilter.trim();
+  const search = params.search.trim();
+  const itemStatusFilter = params.itemStatusFilter || 'ALL';
+
+  const runChunked = (columns: string, withStatusFilter: boolean) =>
+    fetchAllRowsInChunks(
+      (from, to) => {
+        let q = client
+          .from('expiry_tracking')
+          .select(columns)
+          .order('exp_date', { ascending: true })
+          .range(from, to);
+
+        if (ptFilter) {
+          q = q.ilike('pt_code', `%${ptFilter}%`);
+        }
+        if (supplierFilter) {
+          q = q.ilike('supplier_system_name', `%${supplierFilter}%`);
+        }
+        if (withStatusFilter && itemStatusFilter !== 'ALL') {
+          q = q.eq('item_status', itemStatusFilter);
+        }
+        if (search) {
+          q = q.or(
+            `product_code.ilike.%${search}%,barcode.ilike.%${search}%,product_name.ilike.%${search}%,supplier_system_name.ilike.%${search}%,pt_code.ilike.%${search}%`
+          );
+        }
+        return q;
+      },
+      10000,
+      500
+    );
+
+  let res = await runChunked(EXPIRY_COLUMNS_V2, true);
+  if (res.error && isMissingColumnError(res.error.message, res.error.code)) {
+    res = await runChunked(EXPIRY_COLUMNS_LEGACY, false);
+  }
+
+  if (res.error) {
+    return {
+      rows: [],
+      error: formatSupabaseReadError(res.error.message, 'xuất Kiểm soát HSD'),
+    };
+  }
+  return { rows: res.rows.map((r) => mapExpiry(r)) };
 }
 
 export async function upsertExpiryItem(
@@ -1920,25 +2690,42 @@ export async function upsertExpiryItem(
 
   recordClientDbOp();
   const id = item.id || `exp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const { error } = await client.from('expiry_tracking').upsert(
+  const qty = Math.max(0, Math.round(Number(item.quantity ?? 1)));
+  const itemStatus: ExpiryTrackingItem['itemStatus'] =
+    qty <= 0 ? 'out_of_stock' : item.itemStatus === 'out_of_stock' ? 'out_of_stock' : 'active';
+  const basePayload = {
+    id,
+    product_code: item.productCode.trim(),
+    barcode: item.barcode.trim(),
+    product_name: item.productName.trim(),
+    unit: item.unit.trim(),
+    supplier_system_name: item.supplierSystemName.trim(),
+    return_policy: item.returnPolicy.trim(),
+    warn_months_before: item.warnMonthsBefore || 0,
+    mfg_date: item.mfgDate.trim(),
+    exp_date: item.expDate.trim(),
+    pt_code: item.ptCode.trim(),
+    note: item.note.trim(),
+    updated_by: authCheck.email || normalizeEmail(item.updatedBy),
+    updated_at: new Date().toISOString(),
+  };
+
+  let { error } = await client.from('expiry_tracking').upsert(
     {
-      id,
-      product_code: item.productCode.trim(),
-      barcode: item.barcode.trim(),
-      product_name: item.productName.trim(),
-      unit: item.unit.trim(),
-      supplier_system_name: item.supplierSystemName.trim(),
-      return_policy: item.returnPolicy.trim(),
-      warn_months_before: item.warnMonthsBefore || 0,
-      mfg_date: item.mfgDate.trim(),
-      exp_date: item.expDate.trim(),
-      pt_code: item.ptCode.trim(),
-      note: item.note.trim(),
-      updated_by: authCheck.email || normalizeEmail(item.updatedBy),
-      updated_at: new Date().toISOString(),
+      ...basePayload,
+      quantity: qty,
+      item_status: itemStatus,
     },
     { onConflict: 'id' }
   );
+
+  if (error && isMissingColumnError(error.message, (error as { code?: string }).code)) {
+    const retry = await client
+      .from('expiry_tracking')
+      .upsert(basePayload, { onConflict: 'id' });
+    error = retry.error;
+  }
+
   if (error) {
     return {
       error: formatSupabaseWriteError(
@@ -1948,7 +2735,84 @@ export async function upsertExpiryItem(
       ),
     };
   }
+  appCache.invalidatePrefix('overview:');
   return {};
+}
+
+export async function batchUpsertExpiryItems(
+  client: SupabaseClient,
+  items: Array<Omit<ExpiryTrackingItem, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }>
+): Promise<{ saved: number; error?: string }> {
+  if (items.length === 0) return { saved: 0 };
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) return { saved: 0, error: authCheck.error };
+
+  const actorEmail = authCheck.email;
+  const nowIso = new Date().toISOString();
+  const buildPayloads = (includeV2: boolean) =>
+    items.map((item, idx) => {
+      const qty = Math.max(0, Math.round(Number(item.quantity ?? 1)));
+      const itemStatus: ExpiryTrackingItem['itemStatus'] =
+        qty <= 0 ? 'out_of_stock' : item.itemStatus === 'out_of_stock' ? 'out_of_stock' : 'active';
+      const base = {
+        id:
+          item.id ||
+          `exp-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        product_code: item.productCode.trim(),
+        barcode: item.barcode.trim(),
+        product_name: item.productName.trim(),
+        unit: item.unit.trim(),
+        supplier_system_name: item.supplierSystemName.trim(),
+        return_policy: item.returnPolicy.trim(),
+        warn_months_before: item.warnMonthsBefore || 0,
+        mfg_date: item.mfgDate.trim(),
+        exp_date: item.expDate.trim(),
+        pt_code: item.ptCode.trim(),
+        note: item.note.trim(),
+        updated_by: actorEmail || normalizeEmail(item.updatedBy),
+        updated_at: nowIso,
+      };
+      return includeV2 ? { ...base, quantity: qty, item_status: itemStatus } : base;
+    });
+
+  let useV2 = true;
+  let saved = 0;
+  let chunkSize = 100;
+  let idx = 0;
+
+  while (idx < items.length) {
+    const slice = buildPayloads(useV2).slice(idx, idx + chunkSize);
+    recordClientDbOp();
+    const { error } = await client
+      .from('expiry_tracking')
+      .upsert(slice, { onConflict: 'id' });
+
+    if (error) {
+      if (useV2 && isMissingColumnError(error.message, (error as { code?: string }).code)) {
+        useV2 = false;
+        continue;
+      }
+      if (isStatementTimeoutError(error.message) && chunkSize > 25) {
+        chunkSize = 25;
+        continue;
+      }
+      if (saved > 0) appCache.invalidatePrefix('overview:');
+      return {
+        saved,
+        error: formatSupabaseWriteError(
+          error.message,
+          'expiry_tracking',
+          'Không thể lưu hàng loạt dữ liệu hạn sử dụng.'
+        ),
+      };
+    }
+
+    saved += slice.length;
+    idx += slice.length;
+  }
+
+  appCache.invalidatePrefix('overview:');
+  return { saved };
 }
 
 export async function deleteExpiryBatch(
@@ -1975,12 +2839,101 @@ export async function deleteExpiryBatch(
       };
     }
   }
+  appCache.invalidatePrefix('overview:');
   return {};
+}
+
+export async function deleteAllExpiryRecords(
+  client: SupabaseClient
+): Promise<{ deleted: number; error?: string }> {
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) return { deleted: 0, error: authCheck.error };
+
+  const allIds: string[] = [];
+  const seenIds = new Set<string>();
+  let pageSize = 1000;
+  let offset = 0;
+
+  while (true) {
+    recordClientDbOp();
+    const { data, error } = await client
+      .from('expiry_tracking')
+      .select('id')
+      .order('id', { ascending: true })
+      .range(offset, offset + pageSize - 1);
+
+    if (error) {
+      if (
+        isRangeNotSatisfiableError(
+          error.message,
+          (error as { code?: string }).code
+        )
+      ) {
+        break;
+      }
+      if (isStatementTimeoutError(error.message) && pageSize > 100) {
+        pageSize = Math.max(100, Math.floor(pageSize / 4));
+        continue;
+      }
+      return {
+        deleted: 0,
+        error: formatSupabaseReadError(error.message, 'Kiểm soát HSD'),
+      };
+    }
+
+    const batch = (data || []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      const id = String(row.id || '');
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+      allIds.push(id);
+    }
+
+    if (batch.length < pageSize) break;
+    offset += batch.length;
+  }
+
+  if (allIds.length === 0) return { deleted: 0 };
+
+  let deleted = 0;
+  let delChunkSize = 100;
+  let delIdx = 0;
+
+  while (delIdx < allIds.length) {
+    const idChunk = allIds.slice(delIdx, delIdx + delChunkSize);
+    recordClientDbOp();
+    const { error } = await client.from('expiry_tracking').delete().in('id', idChunk);
+    if (error) {
+      if (isStatementTimeoutError(error.message) && delChunkSize > 25) {
+        delChunkSize = 25;
+        continue;
+      }
+      if (deleted > 0) appCache.invalidatePrefix('overview:');
+      return {
+        deleted,
+        error: formatSupabaseWriteError(
+          error.message,
+          'expiry_tracking',
+          'Không thể xóa toàn bộ dữ liệu kiểm soát HSD.'
+        ),
+      };
+    }
+    deleted += idChunk.length;
+    delIdx += idChunk.length;
+  }
+
+  if (deleted > 0) appCache.invalidatePrefix('overview:');
+  return { deleted };
 }
 
 // ============================================================================
 // Goods Return Records (Đổi trả hàng hóa)
 // ============================================================================
+const RETURN_COLUMNS_V2 =
+  'id,pt_code,supplier_system_name,product_summary,return_method,progress,reported_date,completed_date,last_update_note,updated_by,created_at,updated_at';
+const RETURN_COLUMNS_LEGACY =
+  'id,pt_code,supplier_system_name,product_summary,return_method,progress,reported_date,last_update_note,updated_by,created_at,updated_at';
+
 function mapReturnRecord(r: Record<string, unknown>): ReturnRecordItem {
   return {
     id: String(r.id),
@@ -2008,49 +2961,152 @@ export async function fetchReturnsPage(
     methodFilter: string;
     ptFilter: string;
   }
-): Promise<{ rows: ReturnRecordItem[]; total: number; error?: string }> {
+): Promise<{ rows: ReturnRecordItem[]; total: number; clampedPage?: number; error?: string }> {
   recordClientDbOp();
-  const from = (params.page - 1) * params.pageSize;
-  const to = from + params.pageSize - 1;
   const supplierFilter = params.supplierFilter.trim();
   const itemFilter = params.itemFilter.trim();
   const methodFilter = params.methodFilter.trim();
   const ptFilter = params.ptFilter.trim();
 
-  const res = await runPagedQueryWithTimeoutFallback(
-    (countMode) => {
-      let q = client
-        .from('return_records')
-        .select(
-          'id,pt_code,supplier_system_name,product_summary,return_method,progress,reported_date,completed_date,last_update_note,updated_by,created_at,updated_at',
-          countMode ? { count: countMode } : undefined
-        )
-        .order('updated_at', { ascending: false })
-        .range(from, to);
+  const runWithColumns = (columns: string) =>
+    runPagedQueryWithTimeoutFallback(
+      (countMode, from, to) => {
+        let q = client
+          .from('return_records')
+          .select(columns, countMode ? { count: countMode } : undefined)
+          .order('updated_at', { ascending: false })
+          .range(from, to);
 
-      if (supplierFilter) {
-        q = q.ilike('supplier_system_name', `%${supplierFilter}%`);
-      }
-      if (itemFilter) {
-        q = q.ilike('product_summary', `%${itemFilter}%`);
-      }
-      if (methodFilter) {
-        q = q.ilike('return_method', `%${methodFilter}%`);
-      }
-      if (ptFilter) {
-        q = q.ilike('pt_code', `%${ptFilter}%`);
-      }
-      return q;
-    },
-    params.page,
-    params.pageSize,
-    'Đổi trả hàng hóa'
-  );
+        if (supplierFilter) {
+          q = q.ilike('supplier_system_name', `%${supplierFilter}%`);
+        }
+        if (itemFilter) {
+          q = q.ilike('product_summary', `%${itemFilter}%`);
+        }
+        if (methodFilter) {
+          q = q.ilike('return_method', `%${methodFilter}%`);
+        }
+        if (ptFilter) {
+          q = q.ilike('pt_code', `%${ptFilter}%`);
+        }
+        return q;
+      },
+      params.page,
+      params.pageSize,
+      'Đổi trả hàng hóa'
+    );
+
+  let res = await runWithColumns(RETURN_COLUMNS_V2);
+  if (res.error && isMissingColumnError(res.error)) {
+    res = await runWithColumns(RETURN_COLUMNS_LEGACY);
+  }
 
   if (res.error) return { rows: [], total: 0, error: res.error };
   return {
     rows: res.rows.map((r) => mapReturnRecord(r)),
     total: res.total,
+    clampedPage: res.clampedPage,
+  };
+}
+
+export async function fetchAllReturnsForExport(
+  client: SupabaseClient,
+  params: {
+    supplierFilter: string;
+    itemFilter: string;
+    methodFilter: string;
+    ptFilter: string;
+  }
+): Promise<{ rows: ReturnRecordItem[]; error?: string }> {
+  recordClientDbOp();
+  const supplierFilter = params.supplierFilter.trim();
+  const itemFilter = params.itemFilter.trim();
+  const methodFilter = params.methodFilter.trim();
+  const ptFilter = params.ptFilter.trim();
+
+  const runChunked = (columns: string) =>
+    fetchAllRowsInChunks(
+      (from, to) => {
+        let q = client
+          .from('return_records')
+          .select(columns)
+          .order('updated_at', { ascending: false })
+          .range(from, to);
+
+        if (supplierFilter) {
+          q = q.ilike('supplier_system_name', `%${supplierFilter}%`);
+        }
+        if (itemFilter) {
+          q = q.ilike('product_summary', `%${itemFilter}%`);
+        }
+        if (methodFilter) {
+          q = q.ilike('return_method', `%${methodFilter}%`);
+        }
+        if (ptFilter) {
+          q = q.ilike('pt_code', `%${ptFilter}%`);
+        }
+        return q;
+      },
+      10000,
+      500
+    );
+
+  let res = await runChunked(RETURN_COLUMNS_V2);
+  if (res.error && isMissingColumnError(res.error.message, res.error.code)) {
+    res = await runChunked(RETURN_COLUMNS_LEGACY);
+  }
+
+  if (res.error) {
+    return {
+      rows: [],
+      error: formatSupabaseReadError(res.error.message, 'xuất Đổi trả hàng hóa'),
+    };
+  }
+  return { rows: res.rows.map((r) => mapReturnRecord(r)) };
+}
+
+export async function fetchReturnFilterOptions(
+  client: SupabaseClient
+): Promise<{ suppliers: string[]; methods: string[]; ptCodes: string[] }> {
+  recordClientDbOp();
+  const res = await fetchAllRowsInChunks(
+    (from, to) =>
+      client
+        .from('return_records')
+        .select('supplier_system_name,return_method,pt_code')
+        .range(from, to),
+    5000,
+    1000
+  );
+
+  if (res.error) {
+    return { suppliers: [], methods: [], ptCodes: [] };
+  }
+
+  const supplierMap = new Map<string, string>();
+  const methodMap = new Map<string, string>();
+  const ptMap = new Map<string, string>();
+
+  for (const r of res.rows) {
+    const sup = String(r.supplier_system_name || '').trim();
+    if (sup && !supplierMap.has(sup.toLowerCase())) {
+      supplierMap.set(sup.toLowerCase(), sup);
+    }
+    const met = String(r.return_method || '').trim();
+    if (met && !methodMap.has(met.toLowerCase())) {
+      methodMap.set(met.toLowerCase(), met);
+    }
+    const pt = extractShortStaffName(String(r.pt_code || ''));
+    if (pt && !ptMap.has(pt.toLowerCase())) {
+      ptMap.set(pt.toLowerCase(), pt);
+    }
+  }
+
+  const sortVi = (a: string, b: string) => a.localeCompare(b, 'vi');
+  return {
+    suppliers: Array.from(supplierMap.values()).sort(sortVi),
+    methods: Array.from(methodMap.values()).sort(sortVi),
+    ptCodes: Array.from(ptMap.values()).sort(sortVi),
   };
 }
 
@@ -2063,22 +3119,34 @@ export async function upsertReturnRecord(
 
   recordClientDbOp();
   const id = item.id || `ret-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const { error } = await client.from('return_records').upsert(
+  const basePayload = {
+    id,
+    pt_code: item.ptCode.trim(),
+    supplier_system_name: item.supplierSystemName.trim(),
+    product_summary: item.productSummary.trim(),
+    return_method: item.returnMethod.trim(),
+    progress: item.progress,
+    reported_date: item.reportedDate.trim(),
+    last_update_note: item.lastUpdateNote.trim(),
+    updated_by: authCheck.email || normalizeEmail(item.updatedBy),
+    updated_at: new Date().toISOString(),
+  };
+
+  let { error } = await client.from('return_records').upsert(
     {
-      id,
-      pt_code: item.ptCode.trim(),
-      supplier_system_name: item.supplierSystemName.trim(),
-      product_summary: item.productSummary.trim(),
-      return_method: item.returnMethod.trim(),
-      progress: item.progress,
-      reported_date: item.reportedDate.trim(),
+      ...basePayload,
       completed_date: item.progress === 'completed' ? item.completedDate.trim() : '',
-      last_update_note: item.lastUpdateNote.trim(),
-      updated_by: authCheck.email || normalizeEmail(item.updatedBy),
-      updated_at: new Date().toISOString(),
     },
     { onConflict: 'id' }
   );
+
+  if (error && isMissingColumnError(error.message, (error as { code?: string }).code)) {
+    const retry = await client
+      .from('return_records')
+      .upsert(basePayload, { onConflict: 'id' });
+    error = retry.error;
+  }
+
   if (error) {
     return {
       error: formatSupabaseWriteError(
@@ -2088,6 +3156,7 @@ export async function upsertReturnRecord(
       ),
     };
   }
+  appCache.invalidatePrefix('overview:');
   return {};
 }
 
@@ -2115,6 +3184,7 @@ export async function deleteReturnRecords(
       };
     }
   }
+  appCache.invalidatePrefix('overview:');
   return {};
 }
 
@@ -2154,14 +3224,12 @@ export async function fetchPromotionsPage(
     statusFilter: 'ALL' | 'active' | 'scheduled' | 'ended';
     onlyBBadge: 'ALL' | 'YES' | 'NO';
   }
-): Promise<{ rows: PromotionItem[]; total: number; error?: string }> {
+): Promise<{ rows: PromotionItem[]; total: number; clampedPage?: number; error?: string }> {
   recordClientDbOp();
-  const from = (params.page - 1) * params.pageSize;
-  const to = from + params.pageSize - 1;
   const search = params.search.trim();
 
   const res = await runPagedQueryWithTimeoutFallback(
-    (countMode) => {
+    (countMode, from, to) => {
       let q = client
         .from('promotions')
         .select(
@@ -2195,7 +3263,67 @@ export async function fetchPromotionsPage(
   return {
     rows: res.rows.map((r) => mapPromotion(r)),
     total: res.total,
+    clampedPage: res.clampedPage,
   };
+}
+
+export async function fetchAllPromotionsForExport(
+  client: SupabaseClient,
+  params: {
+    search: string;
+    statusFilter: 'ALL' | 'active' | 'scheduled' | 'ended';
+    onlyBBadge: 'ALL' | 'YES' | 'NO';
+  }
+): Promise<{ rows: PromotionItem[]; error?: string }> {
+  recordClientDbOp();
+  const search = params.search.trim();
+
+  const res = await fetchAllRowsInChunks(
+    (from, to) => {
+      let q = client
+        .from('promotions')
+        .select(
+          'id,product_code,barcode,product_name,has_b_badge,unit,exp_date,quantity,discount_rate,regular_price,promo_price,pt_code,status,updated_by,created_at,updated_at'
+        )
+        .order('exp_date', { ascending: true })
+        .range(from, to);
+
+      if (params.statusFilter !== 'ALL') {
+        q = q.eq('status', params.statusFilter);
+      }
+      if (params.onlyBBadge === 'YES') {
+        q = q.eq('has_b_badge', true);
+      } else if (params.onlyBBadge === 'NO') {
+        q = q.eq('has_b_badge', false);
+      }
+      if (search) {
+        q = q.or(
+          `product_code.ilike.%${search}%,barcode.ilike.%${search}%,product_name.ilike.%${search}%,pt_code.ilike.%${search}%`
+        );
+      }
+      return q;
+    },
+    10000,
+    500
+  );
+
+  if (res.error) {
+    return {
+      rows: [],
+      error: formatSupabaseReadError(res.error.message, 'xuất Chương trình khuyến mãi'),
+    };
+  }
+  return { rows: res.rows.map((r) => mapPromotion(r)) };
+}
+
+export async function fetchAllPromotionsForSync(
+  client: SupabaseClient
+): Promise<{ rows: PromotionItem[]; error?: string }> {
+  return fetchAllPromotionsForExport(client, {
+    search: '',
+    statusFilter: 'ALL',
+    onlyBBadge: 'ALL',
+  });
 }
 
 export async function upsertPromotionItem(
@@ -2235,7 +3363,114 @@ export async function upsertPromotionItem(
       ),
     };
   }
+  appCache.invalidatePrefix('overview:');
   return {};
+}
+
+export async function batchSyncActivePromotions(
+  client: SupabaseClient,
+  params: {
+    toInsert: Array<Omit<PromotionItem, 'id' | 'promoPrice' | 'createdAt' | 'updatedAt'>>;
+    toUpdate: Array<{ id: string; discountRate: number; quantity?: number; ptCode?: string; regularPrice?: number }>;
+  }
+): Promise<{ inserted: number; updated: number; error?: string }> {
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) return { inserted: 0, updated: 0, error: authCheck.error };
+
+  const actorEmail = authCheck.email;
+  const nowIso = new Date().toISOString();
+  let inserted = 0;
+  let updated = 0;
+
+  // 1. Batch insert new active promotion rows
+  if (params.toInsert.length > 0) {
+    const insertPayloads = params.toInsert.map((item, idx) => ({
+      id: `promo-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      product_code: item.productCode.trim(),
+      barcode: item.barcode.trim(),
+      product_name: item.productName.trim(),
+      has_b_badge: item.hasBBadge,
+      unit: item.unit.trim(),
+      exp_date: item.expDate.trim(),
+      quantity: Math.max(0, Math.round(item.quantity)),
+      discount_rate: Math.max(0, Math.min(100, Number(item.discountRate))),
+      regular_price: Math.max(0, Number(item.regularPrice)),
+      pt_code: item.ptCode.trim(),
+      status: 'active',
+      updated_by: actorEmail || normalizeEmail(item.updatedBy),
+      updated_at: nowIso,
+    }));
+
+    for (let i = 0; i < insertPayloads.length; i += 80) {
+      const chunk = insertPayloads.slice(i, i + 80);
+      recordClientDbOp();
+      const { error } = await client
+        .from('promotions')
+        .upsert(chunk, { onConflict: 'id' });
+      if (error) {
+        return {
+          inserted,
+          updated,
+          error: formatSupabaseWriteError(
+            error.message,
+            'promotions',
+            'Không thể thêm hàng loạt chương trình khuyến mãi.'
+          ),
+        };
+      }
+      inserted += chunk.length;
+    }
+  }
+
+  // 2. Update discount rate & active status for matching productCode + expDate in bounded parallel batches
+  if (params.toUpdate.length > 0) {
+    const updateResults = await runInConcurrencyBatches(
+      params.toUpdate,
+      12,
+      async (upd) => {
+        recordClientDbOp();
+        const patch: Record<string, unknown> = {
+          discount_rate: Math.max(0, Math.min(100, Number(upd.discountRate))),
+          status: 'active',
+          updated_by: actorEmail,
+          updated_at: nowIso,
+        };
+        if (upd.quantity !== undefined) {
+          patch.quantity = Math.max(0, Math.round(upd.quantity));
+        }
+        if (upd.ptCode !== undefined && upd.ptCode.trim()) {
+          patch.pt_code = upd.ptCode.trim();
+        }
+        if (upd.regularPrice !== undefined && upd.regularPrice > 0) {
+          patch.regular_price = upd.regularPrice;
+        }
+
+        const { error } = await client
+          .from('promotions')
+          .update(patch)
+          .eq('id', upd.id);
+        return error ? error.message : null;
+      }
+    );
+
+    const firstError = updateResults.find((msg): msg is string => Boolean(msg));
+    updated = updateResults.filter((msg) => msg === null).length;
+    if (firstError) {
+      appCache.invalidatePrefix('overview:');
+      return {
+        inserted,
+        updated,
+        error: formatSupabaseWriteError(
+          firstError,
+          'promotions',
+          'Không thể cập nhật tỷ lệ khuyến mãi.'
+        ),
+      };
+    }
+  }
+
+  appCache.invalidatePrefix('overview:');
+  return { inserted, updated };
 }
 
 export async function deletePromotionsBatch(
@@ -2262,7 +3497,91 @@ export async function deletePromotionsBatch(
       };
     }
   }
+  appCache.invalidatePrefix('overview:');
   return {};
+}
+
+export async function deleteAllPromotions(
+  client: SupabaseClient
+): Promise<{ deleted: number; error?: string }> {
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) return { deleted: 0, error: authCheck.error };
+
+  const allIds: string[] = [];
+  const seenIds = new Set<string>();
+  let pageSize = 1000;
+  let offset = 0;
+
+  while (true) {
+    recordClientDbOp();
+    const { data, error } = await client
+      .from('promotions')
+      .select('id')
+      .order('id', { ascending: true })
+      .range(offset, offset + pageSize - 1);
+
+    if (error) {
+      if (
+        isRangeNotSatisfiableError(
+          error.message,
+          (error as { code?: string }).code
+        )
+      ) {
+        break;
+      }
+      if (isStatementTimeoutError(error.message) && pageSize > 100) {
+        pageSize = Math.max(100, Math.floor(pageSize / 4));
+        continue;
+      }
+      return {
+        deleted: 0,
+        error: formatSupabaseReadError(error.message, 'Chương trình khuyến mãi'),
+      };
+    }
+
+    const batch = (data || []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      const id = String(row.id || '');
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+      allIds.push(id);
+    }
+
+    if (batch.length < pageSize) break;
+    offset += batch.length;
+  }
+
+  if (allIds.length === 0) return { deleted: 0 };
+
+  let deleted = 0;
+  let delChunkSize = 100;
+  let delIdx = 0;
+
+  while (delIdx < allIds.length) {
+    const idChunk = allIds.slice(delIdx, delIdx + delChunkSize);
+    recordClientDbOp();
+    const { error } = await client.from('promotions').delete().in('id', idChunk);
+    if (error) {
+      if (isStatementTimeoutError(error.message) && delChunkSize > 25) {
+        delChunkSize = 25;
+        continue;
+      }
+      if (deleted > 0) appCache.invalidatePrefix('overview:');
+      return {
+        deleted,
+        error: formatSupabaseWriteError(
+          error.message,
+          'promotions',
+          'Không thể xóa toàn bộ chương trình khuyến mãi.'
+        ),
+      };
+    }
+    deleted += idChunk.length;
+    delIdx += idChunk.length;
+  }
+
+  if (deleted > 0) appCache.invalidatePrefix('overview:');
+  return { deleted };
 }
 
 // ============================================================================

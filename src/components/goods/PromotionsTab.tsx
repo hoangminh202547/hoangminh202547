@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  CheckCircle2,
   Download,
-  FileSpreadsheet,
-  FileText,
-  ImageDown,
+  Pencil,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { useDebouncedValue } from '../../lib/cache';
 import {
+  buildColumnIndexResolver,
   downloadPromotionTemplate,
   exportPromotionsToExcel,
   normalizeCellNumber,
@@ -20,12 +22,16 @@ import {
   parseTrailingBadgeB,
   readExcelSheetRows,
 } from '../../lib/excel';
-import { exportTableToPdf, exportTableToPng } from '../../lib/media';
-import { formatViDate } from '../../lib/scheduleMeta';
+import { exportTableToPdf, exportTableToPng, type ExportOrientation } from '../../lib/media';
 import { extractShortStaffName } from '../../lib/permissions';
+import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
 import {
+  batchSyncActivePromotions,
+  deleteAllPromotions,
   deletePromotionsBatch,
   fetchAllCatalogForCache,
+  fetchAllPromotionsForExport,
+  fetchAllPromotionsForSync,
   fetchAuthorizedStaffOptions,
   fetchPromotionsPage,
   upsertPromotionItem,
@@ -39,6 +45,7 @@ import type {
   PromotionItem,
 } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { ExportToolbar } from '../ExportToolbar';
 import { PaginationBar } from '../PaginationBar';
 
 interface PromotionsTabProps {
@@ -56,6 +63,26 @@ interface PromotionsTabProps {
     targetId: string,
     summary: string
   ) => void;
+}
+
+interface PromoSyncUpdateItem {
+  id: string;
+  productCode: string;
+  productName: string;
+  expDate: string;
+  oldDiscountRate: number;
+  discountRate: number;
+  quantity: number;
+  ptCode: string;
+  regularPrice: number;
+}
+
+interface PromoSyncPreview {
+  fileName: string;
+  totalRows: number;
+  toInsert: Array<Omit<PromotionItem, 'id' | 'promoPrice' | 'createdAt' | 'updatedAt'>>;
+  toUpdate: PromoSyncUpdateItem[];
+  skippedCount: number;
 }
 
 export function PromotionsTab({
@@ -86,7 +113,11 @@ export function PromotionsTab({
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'active' | 'scheduled' | 'ended'>('ALL');
   const [bBadgeFilter, setBBadgeFilter] = useState<'ALL' | 'YES' | 'NO'>('ALL');
 
+  const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
+  const [exporting, setExporting] = useState(false);
+
   const [formOpen, setFormOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [catalogCache, setCatalogCache] = useState<ProductCatalogItem[]>([]);
   const [staffOptions, setStaffOptions] = useState<AuthorizedStaffOption[]>([]);
   const [form, setForm] = useState({
@@ -102,8 +133,13 @@ export function PromotionsTab({
     status: 'active' as PromotionItem['status'],
   });
 
+  const [promoSyncPreview, setPromoSyncPreview] = useState<PromoSyncPreview | null>(null);
+  const [syncingPromo, setSyncingPromo] = useState(false);
+
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [deletingAll, setDeletingAll] = useState(false);
 
   // Idle auto-reset filters ONLY when user is NOT actively typing/interacting
   const lastInteractionRef = useRef<number>(Date.now());
@@ -139,6 +175,25 @@ export function PromotionsTab({
     });
   }, [client, authorizedMembers]);
 
+  const catalogMaps = useMemo(() => {
+    const byCode = new Map<string, ProductCatalogItem>();
+    const byBarcode = new Map<string, ProductCatalogItem>();
+    for (const c of catalogCache) {
+      if (c.productCode) byCode.set(c.productCode.trim().toLowerCase(), c);
+      if (c.barcode) byBarcode.set(c.barcode.trim(), c);
+    }
+    return { byCode, byBarcode };
+  }, [catalogCache]);
+
+  const staffNameOptions = useMemo(() => {
+    const uniq = new Set<string>();
+    if (defaultShortPt) uniq.add(defaultShortPt);
+    for (const s of staffOptions) {
+      if (s.shortName) uniq.add(s.shortName);
+    }
+    return Array.from(uniq).sort((a, b) => a.localeCompare(b, 'vi'));
+  }, [staffOptions, defaultShortPt]);
+
   const loadRows = useCallback(async () => {
     if (!client) {
       setLoading(false);
@@ -156,6 +211,9 @@ export function PromotionsTab({
     else {
       setRows(res.rows);
       setTotal(res.total);
+      if (res.clampedPage && res.clampedPage !== page) {
+        setPage(res.clampedPage);
+      }
     }
     setLoading(false);
   }, [client, page, pageSize, debouncedSearch, statusFilter, bBadgeFilter, onNotify]);
@@ -168,58 +226,8 @@ export function PromotionsTab({
     void loadRows();
   });
 
-  const handleCodeLookup = (codeVal: string) => {
-    setForm((p) => ({ ...p, productCode: codeVal }));
-    const cat = catalogCache.find(
-      (c) =>
-        c.productCode.toLowerCase() === codeVal.trim().toLowerCase() ||
-        c.barcode === codeVal.trim()
-    );
-    if (cat) {
-      setForm((p) => ({
-        ...p,
-        productCode: cat.productCode,
-        barcode: cat.barcode,
-        rawName: cat.name,
-        unit: cat.unit,
-        regularPrice: cat.price,
-      }));
-    }
-  };
-
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!client) return;
-    if (!form.productCode.trim() || !form.rawName.trim()) {
-      onNotify('error', 'Nhập Mã hàng và Tên hàng.');
-      return;
-    }
-    const parsed = parseTrailingBadgeB(form.rawName);
-    const res = await upsertPromotionItem(client, {
-      productCode: form.productCode,
-      barcode: form.barcode,
-      productName: parsed.cleanName,
-      hasBBadge: parsed.hasBBadge,
-      unit: form.unit,
-      expDate: form.expDate,
-      quantity: form.quantity,
-      discountRate: form.discountRate,
-      regularPrice: form.regularPrice,
-      ptCode: form.ptCode,
-      status: form.status,
-      updatedBy: user.email,
-    });
-    if (res.error) {
-      onNotify('error', res.error);
-      return;
-    }
-    onNotify('success', `Đã lưu khuyến mãi cho mã ${form.productCode}`);
-    onLogActivity(
-      'create',
-      form.productCode,
-      `Thêm KM ${form.productCode} (-${form.discountRate}%)`
-    );
-    setFormOpen(false);
+  const resetForm = () => {
+    setEditingId(null);
     setForm({
       productCode: '',
       barcode: '',
@@ -232,72 +240,319 @@ export function PromotionsTab({
       ptCode: defaultShortPt,
       status: 'active',
     });
+  };
+
+  const handleCodeLookup = (codeVal: string) => {
+    setForm((p) => ({ ...p, productCode: codeVal }));
+    const cat =
+      catalogMaps.byCode.get(codeVal.trim().toLowerCase()) ||
+      catalogMaps.byBarcode.get(codeVal.trim());
+    if (cat) {
+      setForm((p) => ({
+        ...p,
+        productCode: cat.productCode,
+        barcode: cat.barcode,
+        rawName: cat.name,
+        unit: cat.unit || p.unit,
+        regularPrice: cat.price > 0 ? cat.price : p.regularPrice,
+      }));
+    }
+  };
+
+  const startEditItem = (item: PromotionItem) => {
+    setEditingId(item.id);
+    setForm({
+      productCode: item.productCode,
+      barcode: item.barcode,
+      rawName: item.hasBBadge ? `${item.productName} (B)` : item.productName,
+      unit: item.unit || 'Hộp',
+      expDate: item.expDate,
+      quantity: item.quantity,
+      discountRate: item.discountRate,
+      regularPrice: item.regularPrice,
+      ptCode: extractShortStaffName(item.ptCode) || defaultShortPt,
+      status: item.status,
+    });
+    setFormOpen(true);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client) return;
+    if (!form.productCode.trim() || !form.rawName.trim()) {
+      onNotify('error', 'Nhập Mã hàng và Tên hàng.');
+      return;
+    }
+    const parsed = parseTrailingBadgeB(form.rawName);
+    const shortPt = extractShortStaffName(form.ptCode) || defaultShortPt;
+    const res = await upsertPromotionItem(client, {
+      id: editingId || undefined,
+      productCode: form.productCode,
+      barcode: form.barcode,
+      productName: parsed.cleanName,
+      hasBBadge: parsed.hasBBadge,
+      unit: form.unit,
+      expDate: form.expDate,
+      quantity: form.quantity,
+      discountRate: form.discountRate,
+      regularPrice: form.regularPrice,
+      ptCode: shortPt,
+      status: form.status,
+      updatedBy: user.email,
+    });
+    if (res.error) {
+      onNotify('error', res.error);
+      return;
+    }
+    onNotify(
+      'success',
+      editingId
+        ? `Đã cập nhật khuyến mãi mã ${form.productCode}`
+        : `Đã lưu khuyến mãi cho mã ${form.productCode}`
+    );
+    onLogActivity(
+      editingId ? 'update' : 'create',
+      form.productCode,
+      `${editingId ? 'Sửa' : 'Thêm'} KM ${form.productCode} (-${form.discountRate}%)`
+    );
+    setFormOpen(false);
+    resetForm();
     void loadRows();
   };
 
-  const handleImportExcel = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleInlineStatusChange = async (
+    item: PromotionItem,
+    nextStatus: PromotionItem['status']
+  ) => {
+    if (!client || !canEdit || item.status === nextStatus) return;
+    setRows((prev) =>
+      prev.map((row) => (row.id === item.id ? { ...row, status: nextStatus } : row))
+    );
+    const res = await upsertPromotionItem(client, {
+      ...item,
+      status: nextStatus,
+      updatedBy: user.email,
+    });
+    if (res.error) {
+      onNotify('error', res.error);
+      void loadRows();
+      return;
+    }
+    const label =
+      nextStatus === 'active'
+        ? 'Đang áp dụng'
+        : nextStatus === 'ended'
+          ? 'Đã kết thúc'
+          : 'Sắp diễn ra';
+    onNotify('success', `Đã chuyển trạng thái mã ${item.productCode} sang "${label}".`);
+    onLogActivity('update', item.id, `Đổi trạng thái KM ${item.productCode} -> ${label}`);
+    void loadRows();
+  };
+
+  const handlePromoSyncUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file || !client) return;
+
+    setSyncingPromo(true);
     try {
       const sheet = await readExcelSheetRows(file);
-      if (sheet.length <= 1) return;
-      let added = 0;
-      let skippedDup = 0;
+      if (sheet.length <= 1) {
+        onNotify('error', 'File Excel không có dòng dữ liệu nào.');
+        return;
+      }
+
+      const resolve = buildColumnIndexResolver(sheet[0]);
+      const codeCol = resolve([/^ma hang$/, /product.?code|sku/], 1);
+      const barcodeCol = resolve([/^ma vach$/, /barcode/], -1);
+      const nameCol = resolve([/^ten hang/, /ten sp|product.?name/], -1);
+      const badgeCol = resolve([/bieu tuong|badge/], -1);
+      const unitCol = resolve([/^dvt$/, /don vi|^unit$/], -1);
+      const expCol = resolve([/^hsd$/, /han su dung|exp/], 2);
+      const qtyCol = resolve([/^so luong$/, /^sl$/, /quantity|qty/], 3);
+      const rateCol = resolve([/ty le km|khuyen mai|% km|discount/], 4);
+      const priceCol = resolve([/gia ban|gia goc|regular.?price/], -1);
+      const ptCol = resolve([/nguoi pt|phu trach|pt/], 5);
+
+      const syncRes = await fetchAllPromotionsForSync(client);
+      if (syncRes.error) {
+        onNotify('error', syncRes.error);
+        return;
+      }
+
+      const existingByCode = new Map<string, PromotionItem[]>();
+      for (const p of syncRes.rows) {
+        const key = p.productCode.trim().toLowerCase();
+        const list = existingByCode.get(key) || [];
+        list.push(p);
+        existingByCode.set(key, list);
+      }
+
+      const toInsert: PromoSyncPreview['toInsert'] = [];
+      const toUpdate: PromoSyncPreview['toUpdate'] = [];
+      const queuedInsertKeys = new Set<string>();
+      const queuedUpdateIds = new Set<string>();
+      let skippedCount = 0;
+      let totalRows = 0;
 
       for (const r of sheet.slice(1)) {
-        const code = normalizeCellString(r[1]);
-        const barcode = normalizeCellString(r[2]);
-        const rawName = normalizeCellString(r[3]);
-        const unit = normalizeCellString(r[4]) || 'Hộp';
-        const expDate = normalizeExcelDate(r[5]);
-        const quantity = Math.max(0, Math.round(normalizeCellNumber(r[6], 1)));
-        const discountRate = normalizeCellNumber(r[7], 0);
-        const regularPrice = normalizeCellNumber(r[8], 0);
-        const ptCode = normalizeCellString(r[9]) || defaultShortPt;
-        const rawStatus = normalizeCellString(r[10]).toLowerCase();
-        const status: PromotionItem['status'] =
-          rawStatus === 'scheduled' || rawStatus === 'ended' ? rawStatus : 'active';
+        const rawCode = normalizeCellString(r[codeCol]);
+        if (!rawCode) continue;
+        totalRows += 1;
 
-        if (!code || !rawName) continue;
+        const cat =
+          catalogMaps.byCode.get(rawCode.toLowerCase()) ||
+          catalogMaps.byBarcode.get(rawCode);
+        const code = cat?.productCode || rawCode;
 
-        const dup = rows.some(
-          (p) =>
-            p.productCode.toLowerCase() === code.toLowerCase() &&
-            p.expDate === expDate &&
-            p.discountRate === discountRate
+        const excelBarcode = barcodeCol >= 0 ? normalizeCellString(r[barcodeCol]) : '';
+        const excelRawName = nameCol >= 0 ? normalizeCellString(r[nameCol]) : '';
+        const excelBadge = badgeCol >= 0 ? normalizeCellString(r[badgeCol]) : '';
+        const excelUnit = unitCol >= 0 ? normalizeCellString(r[unitCol]) : '';
+        const expDate = normalizeExcelDate(r[expCol]);
+        const quantity = Math.max(0, Math.round(normalizeCellNumber(r[qtyCol], 1)));
+        const discountRate = Math.max(
+          0,
+          Math.min(100, normalizeCellNumber(r[rateCol], 0))
         );
-        if (dup) {
-          skippedDup += 1;
+        const excelPrice = priceCol >= 0 ? normalizeCellNumber(r[priceCol], 0) : 0;
+        const rawPt = ptCol >= 0 ? normalizeCellString(r[ptCol]) : '';
+        const ptCode = extractShortStaffName(rawPt) || defaultShortPt;
+
+        const combinedRawName = excelRawName || cat?.name || code;
+        const parsed = parseTrailingBadgeB(combinedRawName);
+        const hasBBadge =
+          parsed.hasBBadge || excelBadge.trim().toUpperCase() === 'B';
+        const barcode = excelBarcode || cat?.barcode || '';
+        const unit = excelUnit || cat?.unit || 'Hộp';
+        const regularPrice = excelPrice > 0 ? excelPrice : cat?.price || 0;
+
+        const sameCodeRows = existingByCode.get(code.toLowerCase()) || [];
+        if (sameCodeRows.length === 0) {
+          // New product code not yet in Promotions -> add as Đang áp dụng
+          const insKey = `${code.toLowerCase()}|${expDate}|${discountRate}`;
+          if (!queuedInsertKeys.has(insKey)) {
+            queuedInsertKeys.add(insKey);
+            toInsert.push({
+              productCode: code,
+              barcode,
+              productName: parsed.cleanName,
+              hasBBadge,
+              unit,
+              expDate,
+              quantity,
+              discountRate,
+              regularPrice,
+              ptCode,
+              status: 'active',
+              updatedBy: user.email,
+            });
+          } else {
+            skippedCount += 1;
+          }
           continue;
         }
 
-        const parsed = parseTrailingBadgeB(rawName);
-        const res = await upsertPromotionItem(client, {
-          productCode: code,
-          barcode,
-          productName: parsed.cleanName,
-          hasBBadge: parsed.hasBBadge,
-          unit,
-          expDate,
-          quantity,
-          discountRate,
-          regularPrice,
-          ptCode,
-          status,
-          updatedBy: user.email,
-        });
-        if (!res.error) added += 1;
+        const sameExpRow = sameCodeRows.find((p) => p.expDate === expDate);
+        if (!sameExpRow) {
+          // Product code exists, but with a DIFFERENT HSD -> insert as new active row
+          const insKey = `${code.toLowerCase()}|${expDate}|${discountRate}`;
+          if (!queuedInsertKeys.has(insKey)) {
+            queuedInsertKeys.add(insKey);
+            toInsert.push({
+              productCode: code,
+              barcode,
+              productName: parsed.cleanName,
+              hasBBadge,
+              unit,
+              expDate,
+              quantity,
+              discountRate,
+              regularPrice: regularPrice || sameCodeRows[0].regularPrice || 0,
+              ptCode,
+              status: 'active',
+              updatedBy: user.email,
+            });
+          } else {
+            skippedCount += 1;
+          }
+          continue;
+        }
+
+        // Same product code + same HSD: update discountRate if changed (guard unique key collision)
+        if (sameExpRow.discountRate !== discountRate) {
+          const collides = sameCodeRows.some(
+            (other) =>
+              other.id !== sameExpRow.id &&
+              other.expDate === expDate &&
+              other.discountRate === discountRate
+          );
+          if (!collides && !queuedUpdateIds.has(sameExpRow.id)) {
+            queuedUpdateIds.add(sameExpRow.id);
+            toUpdate.push({
+              id: sameExpRow.id,
+              productCode: sameExpRow.productCode,
+              productName: sameExpRow.productName || parsed.cleanName,
+              expDate,
+              oldDiscountRate: sameExpRow.discountRate,
+              discountRate,
+              quantity,
+              ptCode,
+              regularPrice: regularPrice || sameExpRow.regularPrice,
+            });
+          } else {
+            skippedCount += 1;
+          }
+        } else {
+          skippedCount += 1;
+        }
       }
-      onNotify(
-        'success',
-        `Import KM hoàn tất: Đã lưu ${added} dòng, bỏ qua ${skippedDup} dòng trùng (Mã + HSD + % KM).`
-      );
-      onLogActivity('update', 'promo_import', `Import Excel KM (${added} dòng)`);
-      void loadRows();
+
+      setPromoSyncPreview({
+        fileName: file.name,
+        totalRows,
+        toInsert,
+        toUpdate,
+        skippedCount,
+      });
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Lỗi đọc file Excel KM.');
+      onNotify('error', err instanceof Error ? err.message : 'Lỗi đọc file Excel CTKM.');
+    } finally {
+      setSyncingPromo(false);
     }
+  };
+
+  const handleConfirmPromoSync = async () => {
+    if (!client || !promoSyncPreview) return;
+    setSyncingPromo(true);
+    const res = await batchSyncActivePromotions(client, {
+      toInsert: promoSyncPreview.toInsert,
+      toUpdate: promoSyncPreview.toUpdate.map((u) => ({
+        id: u.id,
+        discountRate: u.discountRate,
+        quantity: u.quantity,
+        ptCode: u.ptCode,
+        regularPrice: u.regularPrice,
+      })),
+    });
+    setSyncingPromo(false);
+
+    if (res.error) {
+      onNotify('error', res.error);
+      return;
+    }
+
+    onNotify(
+      'success',
+      `Đã cập nhật CTKM (Đang áp dụng): Thêm mới ${res.inserted} dòng, cập nhật tỷ lệ KM ${res.updated} dòng, bỏ qua ${promoSyncPreview.skippedCount} dòng không đổi.`
+    );
+    onLogActivity(
+      'update',
+      'promo_smart_sync',
+      `Cập nhật CTKM (+${res.inserted} mới, ~${res.updated} đổi tỷ lệ KM)`
+    );
+    setPromoSyncPreview(null);
+    void loadRows();
   };
 
   const previewPromoPrice = Math.round(
@@ -305,30 +560,92 @@ export function PromotionsTab({
   );
 
   const exportColumns = [
-    { header: 'STT', width: 40, align: 'center' as const },
-    { header: 'Mã hàng', width: 85 },
-    { header: 'Tên hàng', width: 205 },
-    { header: 'ĐVT', width: 52 },
-    { header: 'HSD', width: 82 },
-    { header: 'SL', width: 45, align: 'right' as const },
-    { header: 'KM %', width: 56, align: 'right' as const },
-    { header: 'Giá bán', width: 85, align: 'right' as const },
-    { header: 'Giá KM', width: 85, align: 'right' as const },
+    { header: 'STT', width: 38, align: 'center' as const },
+    { header: 'Mã hàng', width: 82 },
+    { header: 'Tên hàng', width: 195 },
+    { header: 'ĐVT', width: 48 },
+    { header: 'HSD', width: 78 },
+    { header: 'SL', width: 42, align: 'right' as const },
+    { header: 'KM %', width: 52, align: 'right' as const },
+    { header: 'Giá bán', width: 82, align: 'right' as const },
+    { header: 'Giá KM', width: 82, align: 'right' as const },
+    { header: 'Người PT', width: 72 },
     { header: 'Trạng thái', width: 85 },
   ];
 
-  const exportValues = rows.map((r, idx) => [
-    idx + 1,
-    r.productCode,
-    r.hasBBadge ? `${r.productName} [B]` : r.productName,
-    r.unit,
-    formatViDate(r.expDate),
-    r.quantity,
-    `${r.discountRate}%`,
-    r.regularPrice.toLocaleString('vi-VN'),
-    r.promoPrice.toLocaleString('vi-VN'),
-    r.status === 'active' ? 'Đang chạy' : r.status === 'scheduled' ? 'Sắp chạy' : 'Đã kết thúc',
-  ]);
+  const buildExportValues = (items: PromotionItem[]) =>
+    items.map((r, idx) => [
+      idx + 1,
+      r.productCode,
+      r.hasBBadge ? `${r.productName} [B]` : r.productName,
+      r.unit,
+      formatViDate(r.expDate),
+      r.quantity,
+      `${r.discountRate}%`,
+      r.regularPrice.toLocaleString('vi-VN'),
+      r.promoPrice.toLocaleString('vi-VN'),
+      extractShortStaffName(r.ptCode) || '—',
+      r.status === 'active'
+        ? 'Đang áp dụng'
+        : r.status === 'scheduled'
+          ? 'Sắp diễn ra'
+          : 'Đã kết thúc',
+    ]);
+
+  const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
+    if (!client) return;
+    setExporting(true);
+    try {
+      const res = await fetchAllPromotionsForExport(client, {
+        search: debouncedSearch,
+        statusFilter,
+        onlyBBadge: bBadgeFilter,
+      });
+      if (res.error) {
+        onNotify('error', res.error);
+        return;
+      }
+      if (res.rows.length === 0) {
+        onNotify('info', 'Không có dòng khuyến mãi nào khớp bộ lọc để xuất.');
+        return;
+      }
+
+      const stamp = formatYmd(new Date());
+      if (format === 'png') {
+        const f = `KhuyenMai_${stamp}.png`;
+        await exportTableToPng(
+          'CHƯƠNG TRÌNH KHUYẾN MÃI',
+          `Giá KM = Giá bán × (1 - %/100) · Tổng ${res.rows.length} dòng theo bộ lọc`,
+          exportColumns,
+          buildExportValues(res.rows),
+          f,
+          exportOrientation
+        );
+        onNotify('success', `Đã xuất ảnh ${f} (${res.rows.length} dòng)`);
+        onLogActivity('export', f, `Xuất ảnh Khuyến mãi (${res.rows.length} dòng)`);
+      } else if (format === 'pdf') {
+        const f = `KhuyenMai_${stamp}.pdf`;
+        await exportTableToPdf(
+          'CHƯƠNG TRÌNH KHUYẾN MÃI',
+          `Giá KM = Giá bán × (1 - %/100) · Tổng ${res.rows.length} dòng theo bộ lọc`,
+          exportColumns,
+          buildExportValues(res.rows),
+          f,
+          exportOrientation
+        );
+        onNotify('success', `Đã xuất PDF ${f} (${res.rows.length} dòng)`);
+        onLogActivity('export', f, `Xuất PDF Khuyến mãi (${res.rows.length} dòng)`);
+      } else {
+        const f = await exportPromotionsToExcel(res.rows, exportOrientation);
+        onNotify('success', `Đã xuất ${f} (${res.rows.length} dòng)`);
+        onLogActivity('export', f, `Xuất Excel Khuyến mãi (${res.rows.length} dòng)`);
+      }
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Lỗi xuất dữ liệu khuyến mãi.');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <div className="space-y-4" onMouseMove={markInteraction} onKeyDown={markInteraction}>
@@ -340,80 +657,67 @@ export function PromotionsTab({
               <>
                 <button
                   type="button"
-                  onClick={() => setFormOpen((v) => !v)}
+                  onClick={() => {
+                    if (formOpen && editingId) {
+                      resetForm();
+                    } else {
+                      resetForm();
+                      setFormOpen((v) => !v);
+                    }
+                  }}
                   className="min-h-[40px] px-3.5 py-2 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 inline-flex items-center gap-1.5"
                 >
                   <Plus className="h-4 w-4" />
                   <span>Thêm KM mới</span>
                 </button>
-                <label className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 cursor-pointer">
+                <label className="min-h-[40px] px-3 py-2 rounded-lg border border-blue-200 bg-blue-50 text-xs sm:text-sm font-medium text-blue-800 hover:bg-blue-100 inline-flex items-center gap-1.5 cursor-pointer">
                   <Upload className="h-3.5 w-3.5 text-blue-600" />
-                  <span>Import Excel</span>
-                  <input type="file" accept=".xlsx" onChange={handleImportExcel} className="hidden" />
+                  <span>{syncingPromo ? 'Đang lọc...' : 'Cập nhật CTKM (Đang áp dụng)'}</span>
+                  <input
+                    type="file"
+                    accept=".xlsx"
+                    disabled={syncingPromo}
+                    onChange={handlePromoSyncUpload}
+                    className="hidden"
+                  />
                 </label>
               </>
             )}
 
             <button
               type="button"
-              onClick={() => void downloadPromotionTemplate()}
+              onClick={() =>
+                void downloadPromotionTemplate(staffNameOptions)
+              }
               className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
             >
               <Download className="h-3.5 w-3.5" />
               <span>Mẫu Excel</span>
             </button>
+
+            {canDelete && total > 0 && (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteAll(true)}
+                className="min-h-[40px] px-3 py-2 rounded-lg border border-red-200 bg-red-50 text-xs sm:text-sm font-medium text-red-700 hover:bg-red-100 inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Xóa toàn bộ</span>
+              </button>
+            )}
           </div>
 
           {canExport && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={async () => {
-                  const f = `KhuyenMai_${new Date().toISOString().slice(0, 10)}.png`;
-                  await exportTableToPng(
-                    'CHƯƠNG TRÌNH KHUYẾN MÃI',
-                    `Giá KM = Giá bán × (1 - %/100) · Tổng ${rows.length} dòng`,
-                    exportColumns,
-                    exportValues,
-                    f
-                  );
-                  onNotify('success', `Đã xuất ảnh ${f}`);
-                }}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
-              >
-                <ImageDown className="h-4 w-4 text-blue-600" />
-                <span>Ảnh</span>
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const f = `KhuyenMai_${new Date().toISOString().slice(0, 10)}.pdf`;
-                  await exportTableToPdf(
-                    'CHƯƠNG TRÌNH KHUYẾN MÃI',
-                    `Giá KM = Giá bán × (1 - %/100) · Tổng ${rows.length} dòng`,
-                    exportColumns,
-                    exportValues,
-                    f
-                  );
-                  onNotify('success', `Đã xuất PDF ${f}`);
-                }}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
-              >
-                <FileText className="h-4 w-4 text-red-600" />
-                <span>PDF</span>
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const f = await exportPromotionsToExcel(rows);
-                  onNotify('success', `Đã xuất ${f}`);
-                }}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
-              >
-                <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
-                <span>Excel</span>
-              </button>
-            </div>
+            <ExportToolbar
+              orientation={exportOrientation}
+              onChangeOrientation={setExportOrientation}
+              onExportPng={() => void handleFullExport('png')}
+              onExportPdf={() => void handleFullExport('pdf')}
+              onExportExcel={() => void handleFullExport('excel')}
+              busy={exporting}
+              disabled={total === 0}
+              compact
+            />
           )}
         </div>
 
@@ -464,7 +768,161 @@ export function PromotionsTab({
           </select>
         </div>
 
-        {/* Structured "Thêm khuyến mãi mới" Form */}
+        {/* Smart Active Promotion Diff Preview */}
+        {promoSyncPreview && (
+          <div className="pt-4 border-t border-blue-200 bg-blue-50/70 -mx-4 px-4 pb-3 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2">
+                <Sparkles className="h-5 w-5 text-blue-600 shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Kết quả lọc thông minh CTKM (Trạng thái: Đang áp dụng) — {promoSyncPreview.fileName}
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Tổng {promoSyncPreview.totalRows} dòng đọc được: thêm mới{' '}
+                    <strong className="text-emerald-700">{promoSyncPreview.toInsert.length}</strong>{' '}
+                    mã/HSD mới · cập nhật tỷ lệ KM{' '}
+                    <strong className="text-blue-700">{promoSyncPreview.toUpdate.length}</strong>{' '}
+                    dòng · bỏ qua{' '}
+                    <strong className="text-slate-700">{promoSyncPreview.skippedCount}</strong>{' '}
+                    dòng không thay đổi.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPromoSyncPreview(null)}
+                className="p-1 text-slate-500 hover:text-slate-800"
+                aria-label="Đóng xem trước"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {(promoSyncPreview.toInsert.length > 0 || promoSyncPreview.toUpdate.length > 0) && (
+              <>
+                <div className="hidden md:block max-h-60 overflow-y-auto bg-white border border-slate-200 rounded-lg">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                        <th className="py-2 px-3">Thao tác</th>
+                        <th className="py-2 px-3">Mã hàng</th>
+                        <th className="py-2 px-3">Tên hàng</th>
+                        <th className="py-2 px-3">HSD</th>
+                        <th className="py-2 px-3 text-right">Tỷ lệ KM</th>
+                        <th className="py-2 px-3 text-right">SL</th>
+                        <th className="py-2 px-3">Người PT</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {promoSyncPreview.toInsert.slice(0, 60).map((ins, i) => (
+                        <tr key={`ins-${i}`}>
+                          <td className="py-2 px-3 font-semibold text-emerald-700 whitespace-nowrap">
+                            + Thêm mới (Đang áp dụng)
+                          </td>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-900">
+                            {ins.productCode}
+                          </td>
+                          <td className="py-2 px-3 text-slate-800">{ins.productName}</td>
+                          <td className="py-2 px-3 font-mono tabular-nums">
+                            {formatViDate(ins.expDate)}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono font-bold text-emerald-700">
+                            {ins.discountRate}%
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                            {ins.quantity}
+                          </td>
+                          <td className="py-2 px-3">{ins.ptCode}</td>
+                        </tr>
+                      ))}
+                      {promoSyncPreview.toUpdate.slice(0, 60).map((upd) => (
+                        <tr key={`upd-${upd.id}`}>
+                          <td className="py-2 px-3 font-semibold text-blue-700 whitespace-nowrap">
+                            ~ Cập nhật % KM
+                          </td>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-900">
+                            {upd.productCode}
+                          </td>
+                          <td className="py-2 px-3 text-slate-800">{upd.productName}</td>
+                          <td className="py-2 px-3 font-mono tabular-nums">
+                            {formatViDate(upd.expDate)}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono">
+                            <span className="text-slate-400 line-through mr-1">
+                              {upd.oldDiscountRate}%
+                            </span>
+                            <span className="font-bold text-blue-700">{upd.discountRate}%</span>
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                            {upd.quantity}
+                          </td>
+                          <td className="py-2 px-3">{upd.ptCode}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="md:hidden space-y-2 max-h-60 overflow-y-auto">
+                  {promoSyncPreview.toInsert.slice(0, 20).map((ins, i) => (
+                    <div key={`m-ins-${i}`} className="bg-white border border-slate-200 rounded-lg p-3 text-xs space-y-1">
+                      <div className="flex justify-between font-bold">
+                        <span className="text-emerald-700">+ Thêm mới</span>
+                        <span className="font-mono">{ins.productCode}</span>
+                      </div>
+                      <p className="text-slate-800 font-medium">{ins.productName}</p>
+                      <p className="font-mono text-slate-600">
+                        HSD: {formatViDate(ins.expDate)} · KM: {ins.discountRate}% · PT: {ins.ptCode}
+                      </p>
+                    </div>
+                  ))}
+                  {promoSyncPreview.toUpdate.slice(0, 20).map((upd) => (
+                    <div key={`m-upd-${upd.id}`} className="bg-white border border-slate-200 rounded-lg p-3 text-xs space-y-1">
+                      <div className="flex justify-between font-bold">
+                        <span className="text-blue-700">~ Đổi tỷ lệ KM</span>
+                        <span className="font-mono">{upd.productCode}</span>
+                      </div>
+                      <p className="text-slate-800 font-medium">{upd.productName}</p>
+                      <p className="font-mono text-slate-600">
+                        HSD: {formatViDate(upd.expDate)} · {upd.oldDiscountRate}% → {upd.discountRate}%
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPromoSyncPreview(null)}
+                className="min-h-[38px] px-4 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm text-slate-700"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={
+                  syncingPromo ||
+                  (promoSyncPreview.toInsert.length === 0 &&
+                    promoSyncPreview.toUpdate.length === 0)
+                }
+                onClick={() => void handleConfirmPromoSync()}
+                className="min-h-[38px] px-4 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                <span>
+                  {syncingPromo
+                    ? 'Đang cập nhật...'
+                    : `Xác nhận cập nhật (${promoSyncPreview.toInsert.length + promoSyncPreview.toUpdate.length} dòng)`}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Structured "Thêm / Điều chỉnh khuyến mãi" Form */}
         {formOpen && canEdit && (
           <form
             onSubmit={handleSave}
@@ -472,11 +930,16 @@ export function PromotionsTab({
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-900">
-                Thông tin sản phẩm khuyến mãi mới
+                {editingId
+                  ? `Điều chỉnh chương trình khuyến mãi (${form.productCode})`
+                  : 'Thông tin sản phẩm khuyến mãi mới'}
               </h3>
               <button
                 type="button"
-                onClick={() => setFormOpen(false)}
+                onClick={() => {
+                  setFormOpen(false);
+                  resetForm();
+                }}
                 className="text-xs font-medium text-slate-500 hover:text-slate-800"
               >
                 Thu gọn
@@ -602,16 +1065,16 @@ export function PromotionsTab({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Người PT</label>
-                {staffOptions.length > 0 ? (
+                {staffNameOptions.length > 0 ? (
                   <select
                     value={form.ptCode}
                     onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
                     className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
                   >
                     <option value="">-- Chọn PT --</option>
-                    {staffOptions.map((opt) => (
-                      <option key={opt.email || opt.shortName} value={opt.shortName}>
-                        {opt.shortName}
+                    {staffNameOptions.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
                       </option>
                     ))}
                   </select>
@@ -620,7 +1083,7 @@ export function PromotionsTab({
                     type="text"
                     value={form.ptCode}
                     onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
-                    placeholder="Người PT"
+                    placeholder="Tên Người PT"
                     className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
                   />
                 )}
@@ -636,7 +1099,9 @@ export function PromotionsTab({
                   className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
                 >
                   <option value="active">Đang áp dụng</option>
-                  <option value="scheduled">Sắp diễn ra</option>
+                  {form.status === 'scheduled' && (
+                    <option value="scheduled">Sắp diễn ra</option>
+                  )}
                   <option value="ended">Đã kết thúc</option>
                 </select>
               </div>
@@ -644,7 +1109,10 @@ export function PromotionsTab({
               <div className="sm:col-span-2 lg:col-span-3 flex items-end justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setFormOpen(false)}
+                  onClick={() => {
+                    setFormOpen(false);
+                    resetForm();
+                  }}
                   className="min-h-[42px] px-4 rounded-lg border border-slate-300 bg-white text-sm text-slate-700 hover:bg-slate-50"
                 >
                   Đóng
@@ -653,7 +1121,7 @@ export function PromotionsTab({
                   type="submit"
                   className="min-h-[42px] px-5 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 whitespace-nowrap"
                 >
-                  Lưu khuyến mãi
+                  {editingId ? 'Lưu điều chỉnh' : 'Lưu khuyến mãi'}
                 </button>
               </div>
             </div>
@@ -695,19 +1163,27 @@ export function PromotionsTab({
                 <th className="py-3 px-3 text-right">Tỷ lệ KM</th>
                 <th className="py-3 px-3 text-right">Giá bán</th>
                 <th className="py-3 px-3 text-right">Giá KM</th>
+                <th className="py-3 px-3">Người PT</th>
                 <th className="py-3 px-3">Trạng thái</th>
+                {canEdit && <th className="py-3 px-3 text-right">Sửa</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={canDelete ? 12 : 11} className="py-8 text-center text-slate-500">
+                  <td
+                    colSpan={11 + (canDelete ? 1 : 0) + (canEdit ? 1 : 0) + 1}
+                    className="py-8 text-center text-slate-500"
+                  >
                     Đang tải chương trình khuyến mãi...
                   </td>
                 </tr>
               ) : rows.length === 0 ? (
                 <tr>
-                  <td colSpan={canDelete ? 12 : 11} className="py-10 text-center text-slate-500">
+                  <td
+                    colSpan={11 + (canDelete ? 1 : 0) + (canEdit ? 1 : 0) + 1}
+                    className="py-10 text-center text-slate-500"
+                  >
                     Chưa có sản phẩm khuyến mãi nào.
                   </td>
                 </tr>
@@ -767,15 +1243,47 @@ export function PromotionsTab({
                     <td className="py-3 px-3 font-mono text-xs text-right tabular-nums font-bold text-emerald-700">
                       {item.promoPrice.toLocaleString('vi-VN')}
                     </td>
-                    <td className="py-3 px-3 text-xs font-semibold whitespace-nowrap">
-                      {item.status === 'active' ? (
-                        <span className="text-emerald-700">Đang áp dụng</span>
-                      ) : item.status === 'scheduled' ? (
-                        <span className="text-blue-700">Sắp diễn ra</span>
-                      ) : (
-                        <span className="text-slate-500">Đã kết thúc</span>
-                      )}
+                    <td className="py-3 px-3 text-xs font-semibold text-slate-800 whitespace-nowrap">
+                      {extractShortStaffName(item.ptCode) || '—'}
                     </td>
+                    <td className="py-3 px-3 whitespace-nowrap">
+                      <select
+                        value={item.status}
+                        disabled={!canEdit}
+                        onChange={(e) =>
+                          void handleInlineStatusChange(
+                            item,
+                            e.target.value as PromotionItem['status']
+                          )
+                        }
+                        aria-label={`Trạng thái ${item.productCode}`}
+                        className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer disabled:cursor-default ${
+                          item.status === 'active'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : item.status === 'scheduled'
+                              ? 'bg-blue-50 border-blue-200 text-blue-800'
+                              : 'bg-slate-100 border-slate-200 text-slate-600'
+                        }`}
+                      >
+                        <option value="active">Đang áp dụng</option>
+                        {item.status === 'scheduled' && (
+                          <option value="scheduled">Sắp diễn ra</option>
+                        )}
+                        <option value="ended">Đã kết thúc</option>
+                      </select>
+                    </td>
+                    {canEdit && (
+                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => startEditItem(item)}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-blue-200 bg-blue-50 text-xs font-medium text-blue-700 hover:bg-blue-100 inline-flex items-center gap-1"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          <span>Sửa</span>
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 ))
               )}
@@ -820,21 +1328,30 @@ export function PromotionsTab({
                       {item.productCode}
                     </span>
                   </div>
-                  <span
-                    className={`text-xs font-bold shrink-0 ${
+
+                  <select
+                    value={item.status}
+                    disabled={!canEdit}
+                    onChange={(e) =>
+                      void handleInlineStatusChange(
+                        item,
+                        e.target.value as PromotionItem['status']
+                      )
+                    }
+                    className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-bold shrink-0 ${
                       item.status === 'active'
-                        ? 'text-emerald-700'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                         : item.status === 'scheduled'
-                          ? 'text-blue-700'
-                          : 'text-slate-500'
+                          ? 'bg-blue-50 border-blue-200 text-blue-800'
+                          : 'bg-slate-100 border-slate-200 text-slate-600'
                     }`}
                   >
-                    {item.status === 'active'
-                      ? 'Đang áp dụng'
-                      : item.status === 'scheduled'
-                        ? 'Sắp diễn ra'
-                        : 'Đã kết thúc'}
-                  </span>
+                    <option value="active">Đang áp dụng</option>
+                    {item.status === 'scheduled' && (
+                      <option value="scheduled">Sắp diễn ra</option>
+                    )}
+                    <option value="ended">Đã kết thúc</option>
+                  </select>
                 </div>
 
                 <p className="font-bold text-slate-900 leading-snug">
@@ -872,9 +1389,24 @@ export function PromotionsTab({
                   </div>
                   <div className="text-right">
                     <span className="text-xs text-slate-500 block">Người PT</span>
-                    <span className="font-semibold text-slate-800">{item.ptCode || '—'}</span>
+                    <span className="font-semibold text-slate-800">
+                      {extractShortStaffName(item.ptCode) || '—'}
+                    </span>
                   </div>
                 </div>
+
+                {canEdit && (
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={() => startEditItem(item)}
+                      className="min-h-[38px] px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-xs font-medium text-blue-700 inline-flex items-center gap-1"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span>Điều chỉnh</span>
+                    </button>
+                  </div>
+                )}
               </div>
             ))
           )}
@@ -912,6 +1444,41 @@ export function PromotionsTab({
         }}
         onCancel={() => setConfirmDelete(false)}
       />
+
+      <ConfirmDialog
+        open={confirmDeleteAll}
+        title="Xóa toàn bộ Chương trình khuyến mãi"
+        description={`Thao tác này sẽ xóa toàn bộ ${total} dòng khuyến mãi hiện có trên hệ thống. Không thể hoàn tác. Bạn chắc chắn muốn tiếp tục?`}
+        confirmLabel={deletingAll ? 'Đang xóa...' : 'Xóa toàn bộ'}
+        variant="danger"
+        onConfirm={async () => {
+          if (!client || deletingAll) return;
+          setDeletingAll(true);
+          const res = await deleteAllPromotions(client);
+          setDeletingAll(false);
+          if (res.error) {
+            onNotify('error', res.error);
+          } else {
+            onNotify(
+              'success',
+              `Đã xóa toàn bộ ${res.deleted} dòng Chương trình khuyến mãi.`
+            );
+            onLogActivity(
+              'delete',
+              'promotions_all',
+              `Xóa toàn bộ CTKM (${res.deleted} dòng)`
+            );
+            setSelectedIds(new Set());
+            setPage(1);
+            void loadRows();
+          }
+          setConfirmDeleteAll(false);
+        }}
+        onCancel={() => {
+          if (!deletingAll) setConfirmDeleteAll(false);
+        }}
+      />
     </div>
   );
 }
+

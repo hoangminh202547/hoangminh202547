@@ -10,7 +10,7 @@ import {
   RotateCcw,
   Tag,
 } from 'lucide-react';
-import { formatViDate } from '../../lib/scheduleMeta';
+import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
 import {
   fetchOverviewSummary,
   useScopedRealtime,
@@ -77,7 +77,7 @@ export function OverviewTab({
     }
   );
 
-  const todayFallback = new Date().toISOString().slice(0, 10);
+  const todayFallback = formatYmd(new Date());
 
   return (
     <div className="space-y-6">

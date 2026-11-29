@@ -1,5 +1,7 @@
 import { jsPDF } from 'jspdf';
 
+export type ExportOrientation = 'landscape' | 'portrait';
+
 export interface CompressedImageBundle {
   mainBlob: Blob;
   thumbBlob: Blob;
@@ -81,7 +83,6 @@ export async function compressImageToWebP(
   const baseQuality = options?.quality ?? 0.78;
 
   let main = await renderScaledWebP(img, maxDim, baseQuality);
-  // Step down quality slightly if still large (>280KB)
   if (main.blob.size > 280 * 1024) {
     main = await renderScaledWebP(img, 1024, 0.68);
   }
@@ -151,7 +152,6 @@ function wrapCanvasText(
         if (ctx.measureText(word).width <= effectiveMax) {
           currentLine = word;
         } else {
-          // Break very long continuous token (e.g. long barcode/product code)
           let chunk = '';
           for (const ch of word) {
             if (ctx.measureText(chunk + ch).width > effectiveMax && chunk) {
@@ -170,21 +170,21 @@ function wrapCanvasText(
   return lines.length > 0 ? lines : ['—'];
 }
 
-function buildTablePageCanvases(
+function buildLandscapePageCanvases(
   title: string,
   subtitle: string,
   columns: CanvasTableColumn[],
   rows: Array<Array<string | number>>,
-  rowsPerPage = 24
+  maxPageHeight: number
 ): HTMLCanvasElement[] {
   const paddingX = 28;
   const paddingTop = 26;
-  const paddingBottom = 26;
+  const paddingBottom = 32;
   const lineH = 17;
   const cellPadX = 10;
   const cellPadY = 9;
   const totalTableW = columns.reduce((acc, c) => acc + c.width, 0);
-  const canvasW = Math.max(1040, totalTableW + paddingX * 2);
+  const canvasW = Math.max(1120, totalTableW + paddingX * 2);
   const tableW = canvasW - paddingX * 2;
   const scaleX = tableW / totalTableW;
   const scale = 2;
@@ -193,7 +193,6 @@ function buildTablePageCanvases(
   const mCtx = measureCanvas.getContext('2d');
   if (!mCtx) throw new Error('Không thể khởi tạo canvas xuất tệp.');
 
-  // Wrap title & subtitle cleanly
   mCtx.font = 'bold 20px Roboto, Arial, sans-serif';
   const titleLines = wrapCanvasText(mCtx, title, tableW - 8);
   mCtx.font = '13px Roboto, Arial, sans-serif';
@@ -201,7 +200,6 @@ function buildTablePageCanvases(
   const headerBlockH =
     titleLines.length * 25 + subtitleLines.length * 18 + 18;
 
-  // Wrap table header labels
   mCtx.font = 'bold 12px Roboto, Arial, sans-serif';
   const wrappedHeaders = columns.map((col) =>
     wrapCanvasText(mCtx, col.header, col.width * scaleX - cellPadX * 2)
@@ -209,35 +207,47 @@ function buildTablePageCanvases(
   const maxHeaderLines = Math.max(1, ...wrappedHeaders.map((l) => l.length));
   const tableHeaderH = Math.max(40, maxHeaderLines * lineH + cellPadY * 2);
 
-  const chunks: Array<Array<Array<string | number>>> = [];
-  for (let i = 0; i < Math.max(1, rows.length); i += rowsPerPage) {
-    chunks.push(rows.slice(i, i + rowsPerPage));
+  // Pre-measure every row and split into pages bounded by maxPageHeight
+  mCtx.font = '12.5px Roboto, Arial, sans-serif';
+  const measuredRows = rows.map((row) => {
+    const cells = columns.map((col, cIdx) => {
+      const colW = col.width * scaleX;
+      return wrapCanvasText(mCtx, String(row[cIdx] ?? ''), colW - cellPadX * 2);
+    });
+    const maxLines = Math.max(1, ...cells.map((l) => l.length));
+    const height = Math.max(36, maxLines * lineH + cellPadY * 2);
+    return { cells, height };
+  });
+
+  const fixedChromeH = paddingTop + headerBlockH + tableHeaderH + paddingBottom + 24;
+  const maxBodyH = Math.max(360, maxPageHeight - fixedChromeH);
+
+  const pages: Array<typeof measuredRows> = [];
+  if (measuredRows.length === 0) {
+    pages.push([]);
+  } else {
+    let current: typeof measuredRows = [];
+    let currentH = 0;
+    for (const r of measuredRows) {
+      if (current.length > 0 && currentH + r.height > maxBodyH) {
+        pages.push(current);
+        current = [r];
+        currentH = r.height;
+      } else {
+        current.push(r);
+        currentH += r.height;
+      }
+    }
+    if (current.length > 0) pages.push(current);
   }
 
-  return chunks.map((chunk, pageIdx) => {
-    mCtx.font = '12.5px Roboto, Arial, sans-serif';
-    const rowLayouts = chunk.map((row) => {
-      const cells = columns.map((col, cIdx) => {
-        const colW = col.width * scaleX;
-        const lines = wrapCanvasText(
-          mCtx,
-          String(row[cIdx] ?? ''),
-          colW - cellPadX * 2
-        );
-        return lines;
-      });
-      const maxLines = Math.max(1, ...cells.map((l) => l.length));
-      const height = Math.max(38, maxLines * lineH + cellPadY * 2);
-      return { cells, height };
-    });
-
+  return pages.map((pageRows, pageIdx) => {
     const totalBodyH =
-      chunk.length === 0
+      pageRows.length === 0
         ? 48
-        : rowLayouts.reduce((sum, r) => sum + r.height, 0);
+        : pageRows.reduce((sum, r) => sum + r.height, 0);
 
-    const canvasH =
-      paddingTop + headerBlockH + tableHeaderH + totalBodyH + paddingBottom + 28;
+    const canvasH = fixedChromeH + totalBodyH;
     const canvas = document.createElement('canvas');
     canvas.width = canvasW * scale;
     canvas.height = canvasH * scale;
@@ -245,11 +255,9 @@ function buildTablePageCanvases(
     if (!ctx) throw new Error('Không thể khởi tạo canvas xuất tệp.');
     ctx.scale(scale, scale);
 
-    // Background
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, canvasW, canvasH);
 
-    // Title & Subtitle
     let curHeaderY = paddingTop + 18;
     ctx.fillStyle = '#0F172A';
     ctx.font = 'bold 20px Roboto, Arial, sans-serif';
@@ -262,7 +270,7 @@ function buildTablePageCanvases(
     ctx.fillStyle = '#475569';
     ctx.font = '13px Roboto, Arial, sans-serif';
     const pageSuffix =
-      chunks.length > 1 ? ` · Trang ${pageIdx + 1}/${chunks.length}` : '';
+      pages.length > 1 ? ` · Trang ${pageIdx + 1}/${pages.length}` : '';
     const subWithPage =
       pageSuffix && subtitleLines.length > 0
         ? [
@@ -276,8 +284,6 @@ function buildTablePageCanvases(
     }
 
     const tableY = paddingTop + headerBlockH;
-
-    // Table header background
     drawRoundedRect(ctx, paddingX, tableY, tableW, tableHeaderH, 6);
     ctx.fillStyle = '#EFF6FF';
     ctx.fill();
@@ -285,7 +291,6 @@ function buildTablePageCanvases(
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    // Header cells + vertical dividers
     ctx.fillStyle = '#0F172A';
     ctx.font = 'bold 12px Roboto, Arial, sans-serif';
     let curX = paddingX;
@@ -316,9 +321,8 @@ function buildTablePageCanvases(
       curX += colW;
     });
 
-    // Body rows
     let curRowY = tableY + tableHeaderH;
-    if (chunk.length === 0) {
+    if (pageRows.length === 0) {
       ctx.strokeStyle = '#E2E8F0';
       ctx.strokeRect(paddingX, curRowY, tableW, 48);
       ctx.textAlign = 'center';
@@ -326,7 +330,7 @@ function buildTablePageCanvases(
       ctx.font = '13px Roboto, Arial, sans-serif';
       ctx.fillText('Không có dữ liệu', paddingX + tableW / 2, curRowY + 29);
     } else {
-      rowLayouts.forEach((layout, rIdx) => {
+      pageRows.forEach((layout, rIdx) => {
         const ry = curRowY;
         const rh = layout.height;
         if (rIdx % 2 === 1) {
@@ -370,7 +374,6 @@ function buildTablePageCanvases(
       });
     }
 
-    // Footer timestamp
     ctx.textAlign = 'left';
     ctx.fillStyle = '#64748B';
     ctx.font = '11.5px Roboto, Arial, sans-serif';
@@ -378,9 +381,268 @@ function buildTablePageCanvases(
       `Xuất lúc ${new Intl.DateTimeFormat('vi-VN', {
         dateStyle: 'short',
         timeStyle: 'short',
-      }).format(new Date())} · Tổng hiển thị: ${rows.length} dòng`,
+      }).format(new Date())} · Tổng dữ liệu xuất: ${rows.length} dòng`,
       paddingX,
       canvasH - 12
+    );
+
+    return canvas;
+  });
+}
+
+function buildPortraitPageCanvases(
+  title: string,
+  subtitle: string,
+  columns: CanvasTableColumn[],
+  rows: Array<Array<string | number>>,
+  maxPageHeight: number
+): HTMLCanvasElement[] {
+  const paddingX = 22;
+  const paddingTop = 22;
+  const paddingBottom = 30;
+  const canvasW = 780;
+  const innerW = canvasW - paddingX * 2;
+  const scale = 2;
+  const cardGap = 10;
+
+  const measureCanvas = document.createElement('canvas');
+  const mCtx = measureCanvas.getContext('2d');
+  if (!mCtx) throw new Error('Không thể khởi tạo canvas xuất tệp.');
+
+  mCtx.font = 'bold 19px Roboto, Arial, sans-serif';
+  const titleLines = wrapCanvasText(mCtx, title, innerW - 8);
+  mCtx.font = '12.5px Roboto, Arial, sans-serif';
+  const subtitleLines = wrapCanvasText(mCtx, subtitle, innerW - 8);
+  const headerBlockH = titleLines.length * 24 + subtitleLines.length * 17 + 14;
+
+  const hasSttCol = columns[0]?.header.trim().toUpperCase() === 'STT';
+  const titleColIdx = hasSttCol && columns.length > 1 ? 1 : 0;
+  const fieldStartIdx = titleColIdx + 1;
+  const colGap = 14;
+  const cardInnerPadX = 14;
+  const halfColW = (innerW - cardInnerPadX * 2 - colGap) / 2;
+  const fullColW = innerW - cardInnerPadX * 2;
+
+  interface PortraitFieldLayout {
+    label: string;
+    lines: string[];
+    wide: boolean;
+    height: number;
+  }
+  interface PortraitCardLayout {
+    badge: string;
+    cardTitleLines: string[];
+    cardHeaderH: number;
+    gridRows: Array<{ left: PortraitFieldLayout; right?: PortraitFieldLayout; height: number }>;
+    totalH: number;
+  }
+
+  const cardLayouts: PortraitCardLayout[] = rows.map((row, rIdx) => {
+    const sttVal = hasSttCol ? String(row[0] ?? rIdx + 1) : String(rIdx + 1);
+    const primaryVal = String(row[titleColIdx] ?? '—').trim() || '—';
+
+    mCtx.font = 'bold 13.5px Roboto, Arial, sans-serif';
+    const cardTitleLines = wrapCanvasText(
+      mCtx,
+      `#${sttVal} · ${primaryVal}`,
+      innerW - cardInnerPadX * 2
+    );
+    const cardHeaderH = Math.max(32, cardTitleLines.length * 18 + 12);
+
+    const fields: PortraitFieldLayout[] = [];
+    for (let c = fieldStartIdx; c < columns.length; c += 1) {
+      const label = columns[c]?.header || '';
+      const val = String(row[c] ?? '').trim() || '—';
+      mCtx.font = '12.5px Roboto, Arial, sans-serif';
+      const valWidth = mCtx.measureText(val).width;
+      const isLongField =
+        valWidth > halfColW - 8 ||
+        val.includes('\n') ||
+        /ghi chú|cảnh báo|nội dung|chính sách|hàng đổi trả|tên hàng/i.test(label);
+      const lines = wrapCanvasText(mCtx, val, isLongField ? fullColW : halfColW);
+      const height = 16 + lines.length * 16 + 6;
+      fields.push({ label, lines, wide: isLongField, height });
+    }
+
+    const gridRows: PortraitCardLayout['gridRows'] = [];
+    let pendingHalf: PortraitFieldLayout | null = null;
+    for (const f of fields) {
+      if (f.wide) {
+        if (pendingHalf) {
+          gridRows.push({ left: pendingHalf, height: pendingHalf.height });
+          pendingHalf = null;
+        }
+        gridRows.push({ left: f, height: f.height });
+      } else if (!pendingHalf) {
+        pendingHalf = f;
+      } else {
+        gridRows.push({
+          left: pendingHalf,
+          right: f,
+          height: Math.max(pendingHalf.height, f.height),
+        });
+        pendingHalf = null;
+      }
+    }
+    if (pendingHalf) {
+      gridRows.push({ left: pendingHalf, height: pendingHalf.height });
+    }
+
+    const bodyH =
+      gridRows.length === 0
+        ? 10
+        : gridRows.reduce((acc, g) => acc + g.height, 0) + 12;
+    const totalH = cardHeaderH + bodyH;
+
+    return {
+      badge: `#${sttVal}`,
+      cardTitleLines,
+      cardHeaderH,
+      gridRows,
+      totalH,
+    };
+  });
+
+  const fixedChromeH = paddingTop + headerBlockH + paddingBottom + 20;
+  const maxBodyH = Math.max(480, maxPageHeight - fixedChromeH);
+
+  const pages: PortraitCardLayout[][] = [];
+  if (cardLayouts.length === 0) {
+    pages.push([]);
+  } else {
+    let current: PortraitCardLayout[] = [];
+    let currentH = 0;
+    for (const card of cardLayouts) {
+      const nextAdd = card.totalH + (current.length > 0 ? cardGap : 0);
+      if (current.length > 0 && currentH + nextAdd > maxBodyH) {
+        pages.push(current);
+        current = [card];
+        currentH = card.totalH;
+      } else {
+        current.push(card);
+        currentH += nextAdd;
+      }
+    }
+    if (current.length > 0) pages.push(current);
+  }
+
+  return pages.map((pageCards, pageIdx) => {
+    const bodyH =
+      pageCards.length === 0
+        ? 56
+        : pageCards.reduce((sum, c) => sum + c.totalH, 0) +
+          Math.max(0, pageCards.length - 1) * cardGap;
+
+    const canvasH = fixedChromeH + bodyH;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvasW * scale;
+    canvas.height = canvasH * scale;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Không thể khởi tạo canvas xuất tệp.');
+    ctx.scale(scale, scale);
+
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillRect(0, 0, canvasW, canvasH);
+
+    // Header bar
+    let curHeaderY = paddingTop + 16;
+    ctx.fillStyle = '#0F172A';
+    ctx.font = 'bold 19px Roboto, Arial, sans-serif';
+    ctx.textAlign = 'left';
+    for (const line of titleLines) {
+      ctx.fillText(line, paddingX, curHeaderY);
+      curHeaderY += 24;
+    }
+
+    ctx.fillStyle = '#475569';
+    ctx.font = '12.5px Roboto, Arial, sans-serif';
+    const pageSuffix =
+      pages.length > 1 ? ` · Trang ${pageIdx + 1}/${pages.length}` : '';
+    const subWithPage =
+      pageSuffix && subtitleLines.length > 0
+        ? [
+            ...subtitleLines.slice(0, -1),
+            `${subtitleLines[subtitleLines.length - 1]}${pageSuffix}`,
+          ]
+        : subtitleLines;
+    for (const line of subWithPage) {
+      ctx.fillText(line, paddingX, curHeaderY);
+      curHeaderY += 17;
+    }
+
+    let curY = paddingTop + headerBlockH;
+
+    if (pageCards.length === 0) {
+      drawRoundedRect(ctx, paddingX, curY, innerW, 56, 10);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fill();
+      ctx.strokeStyle = '#E2E8F0';
+      ctx.stroke();
+      ctx.fillStyle = '#64748B';
+      ctx.font = '13px Roboto, Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Không có dữ liệu', paddingX + innerW / 2, curY + 33);
+    } else {
+      for (const card of pageCards) {
+        drawRoundedRect(ctx, paddingX, curY, innerW, card.totalH, 10);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fill();
+        ctx.strokeStyle = '#CBD5E1';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // Card Header Strip
+        drawRoundedRect(ctx, paddingX, curY, innerW, card.cardHeaderH, 10);
+        ctx.fillStyle = '#EFF6FF';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(paddingX, curY + card.cardHeaderH);
+        ctx.lineTo(paddingX + innerW, curY + card.cardHeaderH);
+        ctx.strokeStyle = '#DBEAFE';
+        ctx.stroke();
+
+        ctx.fillStyle = '#0F172A';
+        ctx.font = 'bold 13.5px Roboto, Arial, sans-serif';
+        ctx.textAlign = 'left';
+        card.cardTitleLines.forEach((line, lIdx) => {
+          ctx.fillText(line, paddingX + cardInnerPadX, curY + 21 + lIdx * 18);
+        });
+
+        let fieldY = curY + card.cardHeaderH + 10;
+        for (const rowGrid of card.gridRows) {
+          const drawField = (field: PortraitFieldLayout, fx: number) => {
+            ctx.fillStyle = '#64748B';
+            ctx.font = 'bold 10.5px Roboto, Arial, sans-serif';
+            ctx.fillText(field.label, fx, fieldY + 10);
+
+            ctx.fillStyle = '#0F172A';
+            ctx.font = '12.5px Roboto, Arial, sans-serif';
+            field.lines.forEach((line, lIdx) => {
+              ctx.fillText(line, fx, fieldY + 26 + lIdx * 16);
+            });
+          };
+
+          drawField(rowGrid.left, paddingX + cardInnerPadX);
+          if (rowGrid.right) {
+            drawField(rowGrid.right, paddingX + cardInnerPadX + halfColW + colGap);
+          }
+          fieldY += rowGrid.height;
+        }
+
+        curY += card.totalH + cardGap;
+      }
+    }
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#64748B';
+    ctx.font = '11.5px Roboto, Arial, sans-serif';
+    ctx.fillText(
+      `Xuất lúc ${new Intl.DateTimeFormat('vi-VN', {
+        dateStyle: 'short',
+        timeStyle: 'short',
+      }).format(new Date())} · Tổng dữ liệu xuất: ${rows.length} dòng`,
+      paddingX,
+      canvasH - 10
     );
 
     return canvas;
@@ -403,19 +665,17 @@ export async function exportTableToPng(
   subtitle: string,
   columns: CanvasTableColumn[],
   rows: Array<Array<string | number>>,
-  filename: string
+  filename: string,
+  orientation: ExportOrientation = 'landscape'
 ): Promise<string> {
   if (typeof document !== 'undefined' && 'fonts' in document) {
     await document.fonts.ready;
   }
-  const perImageLimit = 220;
-  const canvases = buildTablePageCanvases(
-    title,
-    subtitle,
-    columns,
-    rows,
-    perImageLimit
-  );
+  const canvases =
+    orientation === 'portrait'
+      ? buildPortraitPageCanvases(title, subtitle, columns, rows, 1380)
+      : buildLandscapePageCanvases(title, subtitle, columns, rows, 1500);
+
   for (let idx = 0; idx < canvases.length; idx += 1) {
     const canvas = canvases[idx];
     const blob = await new Promise<Blob>((resolve, reject) => {
@@ -438,20 +698,25 @@ export async function exportTableToPdf(
   subtitle: string,
   columns: CanvasTableColumn[],
   rows: Array<Array<string | number>>,
-  filename: string
+  filename: string,
+  orientation: ExportOrientation = 'landscape'
 ): Promise<string> {
   if (typeof document !== 'undefined' && 'fonts' in document) {
     await document.fonts.ready;
   }
-  const canvases = buildTablePageCanvases(title, subtitle, columns, rows, 20);
+  const canvases =
+    orientation === 'portrait'
+      ? buildPortraitPageCanvases(title, subtitle, columns, rows, 1080)
+      : buildLandscapePageCanvases(title, subtitle, columns, rows, 760);
+
   const doc = new jsPDF({
-    orientation: 'landscape',
+    orientation,
     unit: 'pt',
     format: 'a4',
   });
   const pageW = doc.internal.pageSize.getWidth();
   const pageH = doc.internal.pageSize.getHeight();
-  const margin = 20;
+  const margin = 18;
 
   canvases.forEach((canvas, idx) => {
     if (idx > 0) doc.addPage();
@@ -461,7 +726,8 @@ export async function exportTableToPdf(
     const ratio = Math.min(availW / canvas.width, availH / canvas.height);
     const drawW = canvas.width * ratio;
     const drawH = canvas.height * ratio;
-    doc.addImage(imgData, 'PNG', margin, margin, drawW, drawH);
+    const offsetX = margin + (availW - drawW) / 2;
+    doc.addImage(imgData, 'PNG', offsetX, margin, drawW, drawH);
   });
 
   doc.save(filename);

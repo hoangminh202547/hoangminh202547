@@ -8,9 +8,12 @@ import {
   FileSpreadsheet,
   ImageDown,
   LogIn,
+  Monitor,
   Plus,
+  Smartphone,
 } from 'lucide-react';
 import { signInWithGmail } from '../lib/firebase';
+import type { ExportOrientation } from '../lib/media';
 import { emailToKey, normalizeEmail } from '../lib/permissions';
 import { exportWeeklyMatrixToExcel, type MatrixExportRow } from '../lib/scheduleExport';
 import {
@@ -110,6 +113,7 @@ export function WorkScheduleTab({
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [modalExportRows, setModalExportRows] = useState<MatrixExportRow[] | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [excelOrientation, setExcelOrientation] = useState<ExportOrientation>('landscape');
 
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const latestMatrixRowsRef = useRef<MatrixExportRow[] | null>(null);
@@ -627,7 +631,11 @@ export function WorkScheduleTab({
     async (rows: MatrixExportRow[]) => {
       if (!canExport) return;
       try {
-        const res = await exportWeeklyMatrixToExcel({ rows, weekDays });
+        const res = await exportWeeklyMatrixToExcel({
+          rows,
+          weekDays,
+          orientation: excelOrientation,
+        });
         onExportLogged?.(res.fileName, res.rowCount);
         onScheduleActivity?.('export', res.fileName, `Xuất Excel lịch tuần (${res.rowCount} dòng)`);
         onNotify('success', `Đã xuất file Excel "${res.fileName}".`);
@@ -638,7 +646,7 @@ export function WorkScheduleTab({
         );
       }
     },
-    [canExport, weekDays, onExportLogged, onScheduleActivity, onNotify]
+    [canExport, weekDays, excelOrientation, onExportLogged, onScheduleActivity, onNotify]
   );
 
   const pendingCount = useMemo(
@@ -742,7 +750,7 @@ export function WorkScheduleTab({
               {exportMenuOpen && (
                 <div
                   role="menu"
-                  className="absolute right-0 mt-1.5 w-52 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 z-30"
+                  className="absolute right-0 mt-1.5 w-60 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 z-30"
                 >
                   <button
                     type="button"
@@ -757,6 +765,39 @@ export function WorkScheduleTab({
                     <ImageDown className="h-4 w-4 text-blue-600 shrink-0" />
                     <span>Xuất ảnh lịch làm việc</span>
                   </button>
+
+                  <div className="my-1 border-t border-slate-100 px-3.5 py-1.5 space-y-1.5">
+                    <span className="block text-[11px] font-semibold text-slate-500">
+                      Hướng trang Excel
+                    </span>
+                    <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-100 border border-slate-200">
+                      <button
+                        type="button"
+                        onClick={() => setExcelOrientation('landscape')}
+                        className={`py-1 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1 ${
+                          excelOrientation === 'landscape'
+                            ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <Monitor className="h-3.5 w-3.5" />
+                        <span>Ngang</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExcelOrientation('portrait')}
+                        className={`py-1 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1 ${
+                          excelOrientation === 'portrait'
+                            ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <Smartphone className="h-3.5 w-3.5" />
+                        <span>Dọc</span>
+                      </button>
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     role="menuitem"
