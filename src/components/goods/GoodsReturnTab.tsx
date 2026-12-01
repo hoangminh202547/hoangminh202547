@@ -3,13 +3,15 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   CalendarCheck,
   Filter,
+  Pencil,
   Plus,
   Trash2,
   X,
 } from 'lucide-react';
 import { useDebouncedValue } from '../../lib/cache';
 import { exportReturnsToExcel } from '../../lib/excel';
-import { exportTableToPdf, exportTableToPng, type ExportOrientation } from '../../lib/media';
+import type { ExportOrientation } from '../../lib/media';
+import type { StructuredExportSpec } from '../../lib/exportEngine';
 import { extractShortStaffName } from '../../lib/permissions';
 import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
 import {
@@ -30,6 +32,7 @@ import type {
   SupplierPolicyItem,
 } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { ExportPreviewModal, type ExportPreviewMode } from '../ExportPreviewModal';
 import { ExportToolbar } from '../ExportToolbar';
 import { PaginationBar } from '../PaginationBar';
 
@@ -39,6 +42,9 @@ interface GoodsReturnTabProps {
   authorizedMembers?: AuthorizedEmail[];
   canDelete: boolean;
   canExport: boolean;
+  canExportImage?: boolean;
+  canExportPdf?: boolean;
+  canExportExcel?: boolean;
   defaultPageSize: 20 | 50 | 100;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
   onLogActivity: (
@@ -65,6 +71,9 @@ export function GoodsReturnTab({
   authorizedMembers = [],
   canDelete,
   canExport,
+  canExportImage = canExport,
+  canExportPdf = canExport,
+  canExportExcel = canExport,
   defaultPageSize,
   onNotify,
   onLogActivity,
@@ -91,16 +100,23 @@ export function GoodsReturnTab({
 
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
+  const [editingRecord, setEditingRecord] = useState<ReturnRecordItem | null>(null);
 
   const [supplierFilter, setSupplierFilter] = useState('');
   const [itemFilter, setItemFilter] = useState('');
   const [methodFilter, setMethodFilter] = useState('');
   const [ptFilter, setPtFilter] = useState('');
+  const [progressFilter, setProgressFilter] = useState<'ALL' | 'processing' | 'completed'>('processing');
 
   const dItem = useDebouncedValue(itemFilter, 380);
 
   const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
   const [exporting, setExporting] = useState(false);
+  const [previewState, setPreviewState] = useState<{
+    open: boolean;
+    mode: ExportPreviewMode;
+    spec: StructuredExportSpec | null;
+  }>({ open: false, mode: 'image', spec: null });
 
   const [form, setForm] = useState({
     ptCode: defaultShortPt,
@@ -189,6 +205,7 @@ export function GoodsReturnTab({
       itemFilter: dItem,
       methodFilter,
       ptFilter,
+      progressFilter,
     });
     if (res.error) onNotify('error', res.error);
     else {
@@ -199,7 +216,7 @@ export function GoodsReturnTab({
       }
     }
     setLoading(false);
-  }, [client, page, pageSize, supplierFilter, dItem, methodFilter, ptFilter, onNotify]);
+  }, [client, page, pageSize, supplierFilter, dItem, methodFilter, ptFilter, progressFilter, onNotify]);
 
   useEffect(() => {
     void loadRows();
@@ -210,32 +227,8 @@ export function GoodsReturnTab({
     void fetchReturnFilterOptions(client!).then(setTableFilterOptions);
   });
 
-  const handleAdd = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!client) return;
-    if (!form.supplierSystemName.trim() || !form.productSummary.trim()) {
-      onNotify('error', 'Nhập Tên NCC HT và Hàng đổi trả.');
-      return;
-    }
-    const shortPt = extractShortStaffName(form.ptCode) || defaultShortPt;
-    const noteText = `Tạo mới yêu cầu đổi trả ${form.productSummary} (${form.supplierSystemName})`;
-    const res = await upsertReturnRecord(client, {
-      ptCode: shortPt,
-      supplierSystemName: form.supplierSystemName,
-      productSummary: form.productSummary,
-      returnMethod: form.returnMethod,
-      progress: 'processing',
-      reportedDate: form.reportedDate,
-      completedDate: '',
-      lastUpdateNote: noteText,
-      updatedBy: user.email,
-    });
-    if (res.error) {
-      onNotify('error', res.error);
-      return;
-    }
-    onNotify('success', 'Đã ghi nhận phiếu đổi trả hàng hóa.');
-    onLogActivity('create', form.supplierSystemName, noteText);
+  const resetForm = () => {
+    setEditingRecord(null);
     setForm({
       ptCode: defaultShortPt,
       supplierSystemName: '',
@@ -243,6 +236,53 @@ export function GoodsReturnTab({
       returnMethod: 'Thu hồi trực tiếp tại CH',
       reportedDate: todayStr,
     });
+  };
+
+  const startEditRecord = (item: ReturnRecordItem) => {
+    setEditingRecord(item);
+    setForm({
+      ptCode: extractShortStaffName(item.ptCode) || defaultShortPt,
+      supplierSystemName: item.supplierSystemName,
+      productSummary: item.productSummary,
+      returnMethod: item.returnMethod || 'Thu hồi trực tiếp tại CH',
+      reportedDate: item.reportedDate || todayStr,
+    });
+    setFormOpen(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client) return;
+    if (!form.supplierSystemName.trim() || !form.productSummary.trim()) {
+      onNotify('error', 'Nhập Tên NCC HT và Hàng đổi trả.');
+      return;
+    }
+    const shortPt = extractShortStaffName(form.ptCode) || defaultShortPt;
+    const isEdit = Boolean(editingRecord);
+    const noteText = `${isEdit ? 'Điều chỉnh' : 'Tạo mới'} yêu cầu đổi trả ${form.productSummary} (${form.supplierSystemName})`;
+    const res = await upsertReturnRecord(client, {
+      id: editingRecord?.id,
+      ptCode: shortPt,
+      supplierSystemName: form.supplierSystemName,
+      productSummary: form.productSummary,
+      returnMethod: form.returnMethod,
+      progress: editingRecord?.progress || 'processing',
+      reportedDate: form.reportedDate,
+      completedDate: editingRecord?.completedDate || '',
+      lastUpdateNote: noteText,
+      updatedBy: user.email,
+    });
+    if (res.error) {
+      onNotify('error', res.error);
+      return;
+    }
+    onNotify(
+      'success',
+      isEdit ? 'Đã cập nhật thông tin phiếu đổi trả.' : 'Đã ghi nhận phiếu đổi trả hàng hóa.'
+    );
+    onLogActivity(isEdit ? 'update' : 'create', editingRecord?.id || form.supplierSystemName, noteText);
+    resetForm();
     setFormOpen(false);
     void loadRows();
     void loadAuxOptions();
@@ -302,31 +342,12 @@ export function GoodsReturnTab({
     await commitProgressUpdate(target, 'completed', dateVal);
   };
 
-  const exportColumns = [
-    { header: 'STT', width: 42, align: 'center' as const },
-    { header: 'Người PT', width: 85 },
-    { header: 'Tên NCC HT', width: 135 },
-    { header: 'Hàng đổi trả', width: 205 },
-    { header: 'Hình thức', width: 130 },
-    { header: 'Tiến độ', width: 100 },
-    { header: 'Ngày xử lý', width: 92 },
-    { header: 'Báo đổi trả', width: 92 },
-  ];
-
-  const buildExportValues = (items: ReturnRecordItem[]) =>
-    items.map((r, idx) => [
-      idx + 1,
-      extractShortStaffName(r.ptCode) || '—',
-      r.supplierSystemName,
-      r.productSummary,
-      r.returnMethod,
-      r.progress === 'completed' ? 'Đã xử lý' : 'Đang xử lý',
-      r.completedDate ? formatViDdMmYyyy(r.completedDate) : '—',
-      r.reportedDate ? formatViDdMmYyyy(r.reportedDate) : '—',
-    ]);
-
   const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
     if (!client) return;
+    if (format === 'png' && !canExportImage) return;
+    if (format === 'pdf' && !canExportPdf) return;
+    if (format === 'excel' && !canExportExcel) return;
+
     setExporting(true);
     try {
       const res = await fetchAllReturnsForExport(client, {
@@ -334,6 +355,7 @@ export function GoodsReturnTab({
         itemFilter: dItem,
         methodFilter,
         ptFilter,
+        progressFilter,
       });
       if (res.error) {
         onNotify('error', res.error);
@@ -344,36 +366,81 @@ export function GoodsReturnTab({
         return;
       }
 
-      const stamp = formatYmd(new Date());
-      if (format === 'png') {
-        const f = `DoiTra_${stamp}.png`;
-        await exportTableToPng(
-          'THEO DÕI ĐỔI TRẢ HÀNG HÓA',
-          `Tổng ${res.rows.length} hồ sơ đổi trả theo bộ lọc`,
-          exportColumns,
-          buildExportValues(res.rows),
-          f,
-          exportOrientation
-        );
-        onNotify('success', `Đã xuất ảnh ${f} (${res.rows.length} dòng)`);
-        onLogActivity('export', f, `Xuất ảnh Đổi trả (${res.rows.length} dòng)`);
-      } else if (format === 'pdf') {
-        const f = `DoiTra_${stamp}.pdf`;
-        await exportTableToPdf(
-          'THEO DÕI ĐỔI TRẢ HÀNG HÓA',
-          `Tổng ${res.rows.length} hồ sơ đổi trả theo bộ lọc`,
-          exportColumns,
-          buildExportValues(res.rows),
-          f,
-          exportOrientation
-        );
-        onNotify('success', `Đã xuất PDF ${f} (${res.rows.length} dòng)`);
-        onLogActivity('export', f, `Xuất PDF Đổi trả (${res.rows.length} dòng)`);
-      } else {
+      if (format === 'excel') {
         const f = await exportReturnsToExcel(res.rows, exportOrientation);
         onNotify('success', `Đã xuất ${f} (${res.rows.length} dòng)`);
         onLogActivity('export', f, `Xuất Excel Đổi trả (${res.rows.length} dòng)`);
+        return;
       }
+
+      let processingCount = 0;
+      let completedCount = 0;
+      const exportRows: StructuredExportSpec['rows'] = res.rows.map((r, idx) => {
+        const isDone = r.progress === 'completed';
+        if (isDone) completedCount += 1;
+        else processingCount += 1;
+
+        return {
+          meta: {
+            tone: isDone ? 'default' : 'warn',
+            mobileTitle: r.supplierSystemName || 'Đổi trả NCC',
+            badge: isDone
+              ? { label: 'Đã xử lý', tone: 'emerald' }
+              : { label: 'Đang xử lý', tone: 'amber' },
+          },
+          cells: [
+            idx + 1,
+            extractShortStaffName(r.ptCode) || '—',
+            r.supplierSystemName,
+            r.productSummary,
+            r.returnMethod || '—',
+            {
+              text: '',
+              badge: isDone
+                ? { label: 'Đã xử lý', tone: 'emerald' }
+                : { label: 'Đang xử lý', tone: 'amber' },
+            },
+            r.completedDate ? formatViDdMmYyyy(r.completedDate) : '—',
+            r.reportedDate ? formatViDdMmYyyy(r.reportedDate) : '—',
+          ],
+        };
+      });
+
+      const progressText =
+        progressFilter === 'processing'
+          ? 'Đang xử lý'
+          : progressFilter === 'completed'
+            ? 'Đã xử lý'
+            : 'Tất cả tiến độ';
+
+      const spec: StructuredExportSpec = {
+        title: 'THEO DÕI ĐỔI TRẢ HÀNG HÓA',
+        subtitle: `Tiến độ: ${progressText} · Tổng ${res.rows.length} hồ sơ đổi trả theo bộ lọc`,
+        fileBaseName: 'doi-tra-hang-hoa',
+        summaryChips: [
+          { label: 'Tổng hồ sơ', value: String(res.rows.length), tone: 'blue' },
+          { label: 'Đang xử lý', value: String(processingCount), tone: 'amber' },
+          { label: 'Đã xử lý', value: String(completedCount), tone: 'emerald' },
+        ],
+        columns: [
+          { header: 'STT', width: 42, align: 'center' },
+          { header: 'Người PT', width: 85 },
+          { header: 'Tên NCC HT', width: 140 },
+          { header: 'Hàng đổi trả', width: 225 },
+          { header: 'Hình thức', width: 130 },
+          { header: 'Tiến độ', width: 96, align: 'center' },
+          { header: 'Ngày xử lý', width: 92 },
+          { header: 'Báo đổi trả', width: 92 },
+        ],
+        rows: exportRows,
+        footerNote: `Theo dõi Đổi trả hàng hóa · ${res.rows.length} hồ sơ`,
+      };
+
+      setPreviewState({
+        open: true,
+        mode: format === 'png' ? 'image' : 'pdf',
+        spec,
+      });
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Lỗi xuất dữ liệu đổi trả.');
     } finally {
@@ -385,7 +452,11 @@ export function GoodsReturnTab({
     supplierFilter !== '' ||
     itemFilter.trim() !== '' ||
     methodFilter !== '' ||
-    ptFilter !== '';
+    ptFilter !== '' ||
+    progressFilter !== 'processing';
+
+  const canShowAnyExport =
+    canExport && (canExportImage || canExportPdf || canExportExcel);
 
   return (
     <div className="space-y-4">
@@ -395,12 +466,34 @@ export function GoodsReturnTab({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setFormOpen((v) => !v)}
+              onClick={() => {
+                if (formOpen && editingRecord) {
+                  resetForm();
+                } else {
+                  resetForm();
+                  setFormOpen((v) => !v);
+                }
+              }}
               className="min-h-[40px] px-3.5 py-2 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 inline-flex items-center gap-1.5"
             >
               <Plus className="h-4 w-4" />
-              <span>Báo đổi trả mới</span>
+              <span>{editingRecord ? 'Đang chỉnh sửa phiếu' : 'Báo đổi trả mới'}</span>
             </button>
+
+            <select
+              value={progressFilter}
+              onChange={(e) => {
+                setProgressFilter(e.target.value as typeof progressFilter);
+                setPage(1);
+              }}
+              aria-label="Lọc theo Tiến độ đổi trả"
+              className="min-h-[40px] px-3 py-1.5 text-xs sm:text-sm font-medium border border-slate-300 rounded-lg bg-white text-slate-800"
+            >
+              <option value="processing">Đang xử lý</option>
+              <option value="completed">Đã xử lý</option>
+              <option value="ALL">Tất cả tiến độ</option>
+            </select>
+
             <button
               type="button"
               onClick={() => setFiltersOpen((v) => !v)}
@@ -415,13 +508,13 @@ export function GoodsReturnTab({
             </button>
           </div>
 
-          {canExport && (
+          {canShowAnyExport && (
             <ExportToolbar
               orientation={exportOrientation}
               onChangeOrientation={setExportOrientation}
-              onExportPng={() => void handleFullExport('png')}
-              onExportPdf={() => void handleFullExport('pdf')}
-              onExportExcel={() => void handleFullExport('excel')}
+              onExportPng={canExportImage ? () => void handleFullExport('png') : undefined}
+              onExportPdf={canExportPdf ? () => void handleFullExport('pdf') : undefined}
+              onExportExcel={canExportExcel ? () => void handleFullExport('excel') : undefined}
               busy={exporting}
               disabled={total === 0}
               compact
@@ -495,22 +588,27 @@ export function GoodsReturnTab({
           </div>
         )}
 
-        {/* Structured, easy-to-read "Báo đổi trả mới" form */}
+        {/* Structured, easy-to-read "Báo đổi trả mới / Điều chỉnh" form */}
         {formOpen && (
           <form
-            onSubmit={handleAdd}
+            onSubmit={handleSave}
             className="pt-4 border-t border-slate-200 bg-slate-50/70 -mx-4 px-4 pb-2 space-y-3"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-900">
-                Thông tin phiếu báo đổi trả hàng hóa mới
+                {editingRecord
+                  ? `Điều chỉnh phiếu đổi trả (${editingRecord.supplierSystemName})`
+                  : 'Thông tin phiếu báo đổi trả hàng hóa mới'}
               </h3>
               <button
                 type="button"
-                onClick={() => setFormOpen(false)}
+                onClick={() => {
+                  resetForm();
+                  setFormOpen(false);
+                }}
                 className="text-xs font-medium text-slate-500 hover:text-slate-800"
               >
-                Thu gọn
+                {editingRecord ? 'Hủy chỉnh sửa' : 'Thu gọn'}
               </button>
             </div>
 
@@ -539,15 +637,15 @@ export function GoodsReturnTab({
 
               <div className="lg:col-span-2">
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Hàng đổi trả (tên hàng / số lượng / HSD) *
+                  Hàng đổi trả (tên hàng / số lượng / HSD) * (Enter để xuống dòng)
                 </label>
-                <input
-                  type="text"
+                <textarea
+                  rows={3}
                   required
-                  placeholder="VD: Canxi D3 x 5 hộp (HSD 08/2026)"
+                  placeholder={'VD: Canxi D3 x 5 hộp (HSD 08/2026)\nVitamin C x 2 hộp (HSD 09/2026)'}
                   value={form.productSummary}
                   onChange={(e) => setForm((p) => ({ ...p, productSummary: e.target.value }))}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white leading-snug resize-y"
                 />
               </div>
 
@@ -614,7 +712,10 @@ export function GoodsReturnTab({
               <div className="sm:col-span-2 flex items-end justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setFormOpen(false)}
+                  onClick={() => {
+                    resetForm();
+                    setFormOpen(false);
+                  }}
                   className="min-h-[42px] px-4 rounded-lg border border-slate-300 bg-white text-sm text-slate-700 hover:bg-slate-50"
                 >
                   Đóng
@@ -623,7 +724,7 @@ export function GoodsReturnTab({
                   type="submit"
                   className="min-h-[42px] px-5 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 whitespace-nowrap"
                 >
-                  Lưu phiếu đổi trả
+                  {editingRecord ? 'Cập nhật phiếu' : 'Lưu phiếu đổi trả'}
                 </button>
               </div>
             </div>
@@ -644,20 +745,20 @@ export function GoodsReturnTab({
                 <th className="py-3 px-3">Hình thức</th>
                 <th className="py-3 px-3">Tiến độ &amp; Ngày xử lý</th>
                 <th className="py-3 px-3">Ngày báo</th>
-                {canDelete && <th className="py-3 px-3 text-right">Xóa</th>}
+                <th className="py-3 px-3 text-right">Thao tác</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={canDelete ? 8 : 7} className="py-8 text-center text-slate-500">
+                  <td colSpan={8} className="py-8 text-center text-slate-500">
                     Đang tải hồ sơ đổi trả...
                   </td>
                 </tr>
               ) : rows.length === 0 ? (
                 <tr>
-                  <td colSpan={canDelete ? 8 : 7} className="py-10 text-center text-slate-500">
-                    Chưa có hồ sơ đổi trả nào.
+                  <td colSpan={8} className="py-10 text-center text-slate-500">
+                    Không có hồ sơ đổi trả nào phù hợp bộ lọc.
                   </td>
                 </tr>
               ) : (
@@ -672,7 +773,9 @@ export function GoodsReturnTab({
                     <td className="py-3 px-3 font-bold text-slate-900">
                       {item.supplierSystemName}
                     </td>
-                    <td className="py-3 px-3 text-slate-900">{item.productSummary}</td>
+                    <td className="py-3 px-3 text-slate-900 whitespace-pre-line leading-snug">
+                      {item.productSummary}
+                    </td>
                     <td className="py-3 px-3 text-xs text-slate-700">{item.returnMethod}</td>
                     <td className="py-3 px-3">
                       <div className="space-y-1">
@@ -715,18 +818,29 @@ export function GoodsReturnTab({
                     <td className="py-3 px-3 font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
                       {formatViDdMmYyyy(item.reportedDate)}
                     </td>
-                    {canDelete && (
-                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                    <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => setDeleteTarget(item)}
-                          className="min-h-[34px] p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
-                          title="Xóa phiếu đổi trả"
+                          onClick={() => startEditRecord(item)}
+                          title="Điều chỉnh phiếu đổi trả"
+                          aria-label="Điều chỉnh"
+                          className="h-8 w-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center"
                         >
-                          <Trash2 className="h-4 w-4" />
+                          <Pencil className="h-4 w-4" />
                         </button>
-                      </td>
-                    )}
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(item)}
+                            className="min-h-[34px] p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
+                            title="Xóa phiếu đổi trả"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
                   </tr>
                 ))
               )}
@@ -740,7 +854,7 @@ export function GoodsReturnTab({
             <div className="p-6 text-center text-sm text-slate-500">Đang tải hồ sơ đổi trả...</div>
           ) : rows.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500">
-              Chưa có hồ sơ đổi trả nào.
+              Không có hồ sơ đổi trả nào phù hợp bộ lọc.
             </div>
           ) : (
             rows.map((item, idx) => (
@@ -752,19 +866,32 @@ export function GoodsReturnTab({
                     </span>
                     <span className="font-bold text-slate-900">{item.supplierSystemName}</span>
                   </div>
-                  {canDelete && (
+                  <div className="inline-flex items-center gap-1 shrink-0">
                     <button
                       type="button"
-                      onClick={() => setDeleteTarget(item)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 shrink-0"
-                      aria-label="Xóa phiếu"
+                      onClick={() => startEditRecord(item)}
+                      title="Điều chỉnh phiếu đổi trả"
+                      aria-label="Điều chỉnh"
+                      className="h-8 w-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center"
                     >
-                      <Trash2 className="h-4 w-4" />
+                      <Pencil className="h-4 w-4" />
                     </button>
-                  )}
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(item)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 shrink-0"
+                        aria-label="Xóa phiếu"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                <p className="font-medium text-slate-900 leading-snug">{item.productSummary}</p>
+                <p className="font-medium text-slate-900 leading-snug whitespace-pre-line">
+                  {item.productSummary}
+                </p>
 
                 <div className="rounded-lg bg-slate-50 p-3 space-y-1.5 text-sm">
                   <div className="flex items-center justify-between gap-2">
@@ -860,7 +987,7 @@ export function GoodsReturnTab({
 
             <div className="text-sm text-slate-700 bg-slate-50 rounded-lg p-3 space-y-1">
               <p className="font-bold text-slate-900">{completeTarget.supplierSystemName}</p>
-              <p>{completeTarget.productSummary}</p>
+              <p className="whitespace-pre-line">{completeTarget.productSummary}</p>
             </div>
 
             <div>
@@ -918,6 +1045,22 @@ export function GoodsReturnTab({
           setDeleteTarget(null);
         }}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      <ExportPreviewModal
+        open={previewState.open}
+        mode={previewState.mode}
+        spec={previewState.spec}
+        initialOrientation={exportOrientation}
+        onClose={() => setPreviewState((p) => ({ ...p, open: false }))}
+        onNotify={onNotify}
+        onExportCompleted={(fileName, count, mode) => {
+          onLogActivity(
+            'export',
+            fileName,
+            `Xuất ${mode === 'image' ? 'ảnh' : 'PDF'} Đổi trả (${count} dòng)`
+          );
+        }}
       />
     </div>
   );

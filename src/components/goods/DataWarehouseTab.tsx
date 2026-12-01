@@ -13,19 +13,11 @@ import {
   buildColumnIndexResolver,
   downloadCatalogTemplate,
   downloadPolicyTemplate,
-  exportCatalogToExcel,
-  exportPoliciesToExcel,
   normalizeCellNumber,
   normalizeCellString,
   readExcelSheetRows,
 } from '../../lib/excel';
-import {
-  exportTableToPdf,
-  exportTableToPng,
-  type ExportOrientation,
-} from '../../lib/media';
 import { extractNoticeMonthsFromPolicy } from '../../lib/permissions';
-import { formatYmd } from '../../lib/scheduleMeta';
 import {
   batchDeleteCatalogWithCheck,
   batchUpsertCatalogItems,
@@ -34,9 +26,7 @@ import {
   deleteAllSupplierPolicies,
   deletePoliciesBatch,
   fetchAllCatalogForCache,
-  fetchAllCatalogForExport,
   fetchAllPoliciesForCache,
-  fetchAllPoliciesForExport,
   fetchCatalogPage,
   fetchPoliciesPage,
   syncModulesFromWarehouseUpdates,
@@ -50,14 +40,13 @@ import type {
   SupplierPolicyItem,
 } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
-import { ExportToolbar } from '../ExportToolbar';
 import { PaginationBar } from '../PaginationBar';
 
 interface DataWarehouseTabProps {
   client: SupabaseClient | null;
   user: AuthenticatedUser;
   canEdit: boolean;
-  canExport: boolean;
+  canExport?: boolean;
   defaultPageSize: 20 | 50 | 100;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
   onLogActivity: (
@@ -101,7 +90,6 @@ export function DataWarehouseTab({
   client,
   user,
   canEdit,
-  canExport,
   defaultPageSize,
   onNotify,
   onLogActivity,
@@ -112,9 +100,6 @@ export function DataWarehouseTab({
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 380);
   const [loading, setLoading] = useState(true);
-  const [exportOrientation, setExportOrientation] =
-    useState<ExportOrientation>('landscape');
-  const [exporting, setExporting] = useState(false);
 
   // Catalog state
   const [catalogRows, setCatalogRows] = useState<ProductCatalogItem[]>([]);
@@ -682,110 +667,6 @@ export function DataWarehouseTab({
     void loadData();
   };
 
-  const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
-    if (!client || !canExport) return;
-    setExporting(true);
-    try {
-      const dateStr = formatYmd(new Date());
-      if (subTab === 'catalog') {
-        const res = await fetchAllCatalogForExport(client, { search: debouncedSearch });
-        if (res.error) {
-          onNotify('error', res.error);
-          return;
-        }
-        if (res.rows.length === 0) {
-          onNotify('info', 'Không có dữ liệu danh mục hàng phù hợp bộ lọc để xuất.');
-          return;
-        }
-        if (format === 'excel') {
-          const f = await exportCatalogToExcel(res.rows, exportOrientation);
-          onNotify('success', `Đã xuất ${f} (${res.rows.length} dòng)`);
-          onLogActivity('export', f, `Xuất Excel danh mục hàng (${res.rows.length} dòng)`);
-          return;
-        }
-        const cols = [
-          { header: 'STT', width: 42, align: 'center' as const },
-          { header: 'Mã hàng', width: 95 },
-          { header: 'Mã vạch', width: 120 },
-          { header: 'Tên hàng', width: 250 },
-          { header: 'ĐVT', width: 65 },
-          { header: 'Giá bán', width: 95, align: 'right' as const },
-          { header: 'Nhà cung cấp', width: 175 },
-        ];
-        const vals = res.rows.map((item, idx) => [
-          idx + 1,
-          item.productCode,
-          item.barcode || '—',
-          item.name,
-          item.unit || '—',
-          item.price.toLocaleString('vi-VN'),
-          item.supplierName || '—',
-        ]);
-        const title = 'KHO DỮ LIỆU — DANH MỤC HÀNG';
-        const sub = `Tổng ${res.rows.length.toLocaleString('vi-VN')} mặt hàng${debouncedSearch ? ` · Lọc: "${debouncedSearch}"` : ''}`;
-        if (format === 'png') {
-          const f = `DanhMucHang_${dateStr}.png`;
-          await exportTableToPng(title, sub, cols, vals, f, exportOrientation);
-          onNotify('success', `Đã xuất ảnh ${f} (${res.rows.length} dòng)`);
-        } else {
-          const f = `DanhMucHang_${dateStr}.pdf`;
-          await exportTableToPdf(title, sub, cols, vals, f, exportOrientation);
-          onNotify('success', `Đã xuất PDF ${f} (${res.rows.length} dòng)`);
-        }
-      } else {
-        const res = await fetchAllPoliciesForExport(client, { search: debouncedSearch });
-        if (res.error) {
-          onNotify('error', res.error);
-          return;
-        }
-        if (res.rows.length === 0) {
-          onNotify('info', 'Không có chính sách đổi trả phù hợp bộ lọc để xuất.');
-          return;
-        }
-        if (format === 'excel') {
-          const f = await exportPoliciesToExcel(res.rows, exportOrientation);
-          onNotify('success', `Đã xuất ${f} (${res.rows.length} dòng)`);
-          onLogActivity('export', f, `Xuất Excel chính sách NCC (${res.rows.length} dòng)`);
-          return;
-        }
-        const cols = [
-          { header: 'STT', width: 42, align: 'center' as const },
-          { header: 'Ngành hàng', width: 95 },
-          { header: 'Tên NCC', width: 170 },
-          { header: 'Tên NCC HT', width: 145 },
-          { header: 'Tên hàng hóa', width: 165 },
-          { header: 'Đổi trả SP', width: 225 },
-        ];
-        const vals = res.rows.map((item, idx) => [
-          idx + 1,
-          item.category || '—',
-          item.supplierName || '—',
-          item.supplierSystemName,
-          item.productName || 'Tất cả',
-          item.returnPolicy,
-        ]);
-        const title = 'KHO DỮ LIỆU — CHÍNH SÁCH ĐỔI TRẢ NCC';
-        const sub = `Tổng ${res.rows.length.toLocaleString('vi-VN')} chính sách${debouncedSearch ? ` · Lọc: "${debouncedSearch}"` : ''}`;
-        if (format === 'png') {
-          const f = `ChinhSachNCC_${dateStr}.png`;
-          await exportTableToPng(title, sub, cols, vals, f, exportOrientation);
-          onNotify('success', `Đã xuất ảnh ${f} (${res.rows.length} dòng)`);
-        } else {
-          const f = `ChinhSachNCC_${dateStr}.pdf`;
-          await exportTableToPdf(title, sub, cols, vals, f, exportOrientation);
-          onNotify('success', `Đã xuất PDF ${f} (${res.rows.length} dòng)`);
-        }
-      }
-    } catch (err) {
-      onNotify(
-        'error',
-        err instanceof Error ? err.message : 'Không thể xuất dữ liệu kho.'
-      );
-    } finally {
-      setExporting(false);
-    }
-  };
-
   return (
     <div className="space-y-4">
       {/* Sub-tabs */}
@@ -846,18 +727,6 @@ export function DataWarehouseTab({
                 className="hidden"
               />
             </label>
-          )}
-
-          {canExport && (
-            <ExportToolbar
-              orientation={exportOrientation}
-              onChangeOrientation={setExportOrientation}
-              onExportPng={() => void handleFullExport('png')}
-              onExportPdf={() => void handleFullExport('pdf')}
-              onExportExcel={() => void handleFullExport('excel')}
-              busy={exporting}
-              compact
-            />
           )}
 
           {canEdit && (

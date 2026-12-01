@@ -14,7 +14,6 @@ import {
 } from 'lucide-react';
 import { useDebouncedValue } from '../../lib/cache';
 import { exportAttendanceToExcel } from '../../lib/excel';
-import { exportTableToPdf, exportTableToPng, type ExportOrientation } from '../../lib/media';
 import { normalizeEmail } from '../../lib/permissions';
 import { formatViDate, formatViDateTime, formatYmd } from '../../lib/scheduleMeta';
 import {
@@ -177,7 +176,6 @@ export function AttendanceTab({
 
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<AttendanceRecord | null>(null);
-  const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
   const [exporting, setExporting] = useState(false);
 
   const datePrefix = useMemo(() => {
@@ -538,7 +536,7 @@ export function AttendanceTab({
     };
   }, [rows, total]);
 
-  const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
+  const handleFullExportExcel = async () => {
     if (!canExport || !client) return;
     setExporting(true);
     try {
@@ -555,59 +553,9 @@ export function AttendanceTab({
         return;
       }
 
-      const stamp = formatYmd(new Date());
-      const exportCols = [
-        { header: 'STT', width: 38, align: 'center' as const },
-        { header: 'Ngày', width: 82 },
-        { header: 'Nhân sự', width: 135 },
-        { header: 'Ca làm', width: 155 },
-        { header: 'Xác nhận ca', width: 92 },
-        { header: 'Giờ ra/ĐC', width: 92 },
-        { header: 'Trạng thái', width: 95 },
-        { header: 'Ghi chú', width: 210 },
-      ];
-      const exportVals = res.rows.map((r, idx) => [
-        idx + 1,
-        formatViDate(r.workDate),
-        r.employeeName,
-        r.shiftName,
-        formatTimeHms(r.checkInAt),
-        formatTimeHms(r.checkOutAt),
-        STATUS_BADGE[r.status]?.label || r.status,
-        r.notesHistory
-          .map((n) => `[${NOTE_TYPE_LABELS[n.type] || n.type}] ${n.content}`)
-          .join(' | ') || '—',
-      ]);
-
-      if (format === 'png') {
-        const fileName = `ChamCong_${stamp}.png`;
-        await exportTableToPng(
-          'BẢNG CHẤM CÔNG NHÂN SỰ',
-          `Tổng ${res.rows.length} lượt chấm công theo bộ lọc`,
-          exportCols,
-          exportVals,
-          fileName,
-          exportOrientation
-        );
-        onNotify('success', `Đã xuất ảnh ${fileName} (${res.rows.length} dòng)`);
-        onLogActivity('export', fileName, `Xuất ảnh chấm công (${res.rows.length} dòng)`);
-      } else if (format === 'pdf') {
-        const fileName = `ChamCong_${stamp}.pdf`;
-        await exportTableToPdf(
-          'BẢNG CHẤM CÔNG NHÂN SỰ',
-          `Tổng ${res.rows.length} lượt chấm công theo bộ lọc`,
-          exportCols,
-          exportVals,
-          fileName,
-          exportOrientation
-        );
-        onNotify('success', `Đã xuất PDF ${fileName} (${res.rows.length} dòng)`);
-        onLogActivity('export', fileName, `Xuất PDF chấm công (${res.rows.length} dòng)`);
-      } else {
-        const fileName = await exportAttendanceToExcel(res.rows, exportOrientation);
-        onNotify('success', `Đã xuất tệp ${fileName} (${res.rows.length} dòng)`);
-        onLogActivity('export', fileName, `Xuất Excel chấm công (${res.rows.length} dòng)`);
-      }
+      const fileName = await exportAttendanceToExcel(res.rows, 'landscape');
+      onNotify('success', `Đã xuất tệp ${fileName} (${res.rows.length} dòng)`);
+      onLogActivity('export', fileName, `Xuất Excel chấm công (${res.rows.length} dòng)`);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Lỗi xuất dữ liệu chấm công.');
     } finally {
@@ -982,13 +930,12 @@ export function AttendanceTab({
 
           {canExport && (
             <ExportToolbar
-              orientation={exportOrientation}
-              onChangeOrientation={setExportOrientation}
-              onExportPng={() => void handleFullExport('png')}
-              onExportPdf={() => void handleFullExport('pdf')}
-              onExportExcel={() => void handleFullExport('excel')}
+              orientation="landscape"
+              onChangeOrientation={() => {}}
+              onExportExcel={() => void handleFullExportExcel()}
               busy={exporting}
               disabled={total === 0 || !client}
+              showOrientation={false}
               compact
             />
           )}

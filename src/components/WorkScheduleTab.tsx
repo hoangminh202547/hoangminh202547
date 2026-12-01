@@ -65,6 +65,7 @@ interface WorkScheduleTabProps {
   firebaseUser: FirebaseUser | null;
   scheduleLevel: SchedulePermissionLevel;
   canExport: boolean;
+  canExportExcel?: boolean;
   departmentLabel: string;
   teamMembers?: ScheduleTeamMemberInput[];
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
@@ -83,12 +84,14 @@ export function WorkScheduleTab({
   firebaseUser,
   scheduleLevel,
   canExport,
+  canExportExcel,
   departmentLabel,
   teamMembers = [],
   onNotify,
   onExportLogged,
   onScheduleActivity,
 }: WorkScheduleTabProps) {
+  const allowExcelExport = canExportExcel ?? canExport;
   const [subTab, setSubTab] = useState<ScheduleSubTab>('matrix');
   const [signingInGoogle, setSigningInGoogle] = useState(false);
 
@@ -629,7 +632,7 @@ export function WorkScheduleTab({
 
   const handleExportExcel = useCallback(
     async (rows: MatrixExportRow[]) => {
-      if (!canExport) return;
+      if (!allowExcelExport) return;
       try {
         const res = await exportWeeklyMatrixToExcel({
           rows,
@@ -646,7 +649,7 @@ export function WorkScheduleTab({
         );
       }
     },
-    [canExport, weekDays, excelOrientation, onExportLogged, onScheduleActivity, onNotify]
+    [allowExcelExport, weekDays, excelOrientation, onExportLogged, onScheduleActivity, onNotify]
   );
 
   const pendingCount = useMemo(
@@ -766,51 +769,55 @@ export function WorkScheduleTab({
                     <span>Xuất ảnh lịch làm việc</span>
                   </button>
 
-                  <div className="my-1 border-t border-slate-100 px-3.5 py-1.5 space-y-1.5">
-                    <span className="block text-[11px] font-semibold text-slate-500">
-                      Hướng trang Excel
-                    </span>
-                    <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-100 border border-slate-200">
-                      <button
-                        type="button"
-                        onClick={() => setExcelOrientation('landscape')}
-                        className={`py-1 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1 ${
-                          excelOrientation === 'landscape'
-                            ? 'bg-white text-slate-900 shadow-2xs font-semibold'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        <Monitor className="h-3.5 w-3.5" />
-                        <span>Ngang</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setExcelOrientation('portrait')}
-                        className={`py-1 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1 ${
-                          excelOrientation === 'portrait'
-                            ? 'bg-white text-slate-900 shadow-2xs font-semibold'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        <Smartphone className="h-3.5 w-3.5" />
-                        <span>Dọc</span>
-                      </button>
-                    </div>
-                  </div>
+                  {allowExcelExport && (
+                    <>
+                      <div className="my-1 border-t border-slate-100 px-3.5 py-1.5 space-y-1.5">
+                        <span className="block text-[11px] font-semibold text-slate-500">
+                          Hướng trang Excel
+                        </span>
+                        <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-100 border border-slate-200">
+                          <button
+                            type="button"
+                            onClick={() => setExcelOrientation('landscape')}
+                            className={`py-1 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1 ${
+                              excelOrientation === 'landscape'
+                                ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            <Monitor className="h-3.5 w-3.5" />
+                            <span>Ngang</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setExcelOrientation('portrait')}
+                            className={`py-1 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1 ${
+                              excelOrientation === 'portrait'
+                                ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            <Smartphone className="h-3.5 w-3.5" />
+                            <span>Dọc</span>
+                          </button>
+                        </div>
+                      </div>
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={defaultMatrixRows.length === 0}
-                    onClick={() => {
-                      setExportMenuOpen(false);
-                      void handleExportExcel(getCurrentExportRows());
-                    }}
-                    className="w-full px-3.5 py-2 text-left text-xs sm:text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-2"
-                  >
-                    <FileSpreadsheet className="h-4 w-4 text-emerald-600 shrink-0" />
-                    <span>Xuất lịch tuần Excel</span>
-                  </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={defaultMatrixRows.length === 0}
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          void handleExportExcel(getCurrentExportRows());
+                        }}
+                        className="w-full px-3.5 py-2 text-left text-xs sm:text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-2"
+                      >
+                        <FileSpreadsheet className="h-4 w-4 text-emerald-600 shrink-0" />
+                        <span>Xuất lịch tuần Excel</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>

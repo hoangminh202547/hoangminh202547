@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   ChevronDown,
@@ -12,7 +12,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useDebouncedValue } from '../../lib/cache';
+import { appCache, useDebouncedValue } from '../../lib/cache';
 import {
   buildColumnIndexResolver,
   downloadExpiryTemplate,
@@ -22,12 +22,9 @@ import {
   normalizeExcelDate,
   readExcelSheetRows,
 } from '../../lib/excel';
-import {
-  exportTableToPdf,
-  exportTableToPng,
-  type ExportOrientation,
-} from '../../lib/media';
-import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
+import type { ExportOrientation } from '../../lib/media';
+import type { StructuredExportSpec } from '../../lib/exportEngine';
+import { formatViDate } from '../../lib/scheduleMeta';
 import {
   extractNoticeMonthsFromPolicy,
   extractShortStaffName,
@@ -41,6 +38,8 @@ import {
   fetchAllPoliciesForCache,
   fetchAuthorizedStaffOptions,
   fetchExpiryPage,
+  lookupCatalogItemDirect,
+  lookupPolicyBySupplierDirect,
   upsertExpiryItem,
   useScopedRealtime,
   type AuthorizedStaffOption,
@@ -53,6 +52,7 @@ import type {
   SupplierPolicyItem,
 } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { ExportPreviewModal, type ExportPreviewMode } from '../ExportPreviewModal';
 import { ExportToolbar } from '../ExportToolbar';
 import { PaginationBar } from '../PaginationBar';
 
@@ -62,6 +62,9 @@ interface ExpiryControlTabProps {
   authorizedMembers?: AuthorizedEmail[];
   canDelete: boolean;
   canExport: boolean;
+  canExportImage?: boolean;
+  canExportPdf?: boolean;
+  canExportExcel?: boolean;
   defaultPageSize: 20 | 50 | 100;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
   onLogActivity: (
@@ -76,6 +79,17 @@ interface ExpiryAlertInfo {
   label: string;
   subLabel: string;
   cls: string;
+}
+
+function normalizeLookupKey(value: string | undefined | null): string {
+  return (value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function formatPolicyDisplayText(pol: SupplierPolicyItem | null | undefined): string {
+  if (!pol) return '';
+  const text = pol.returnPolicy?.trim() || '';
+  if (text) return text;
+  return pol.warnMonthsBefore > 0 ? `Báo trước ${pol.warnMonthsBefore} tháng` : '';
 }
 
 function formatViDdMmYyyy(ms: number): string {
@@ -182,6 +196,9 @@ export function ExpiryControlTab({
   authorizedMembers = [],
   canDelete,
   canExport,
+  canExportImage = canExport,
+  canExportPdf = canExport,
+  canExportExcel = canExport,
   defaultPageSize,
   onNotify,
   onLogActivity,
@@ -213,9 +230,9 @@ export function ExpiryControlTab({
   const [supplierFilter, setSupplierFilter] = useState('');
   const debouncedSup = useDebouncedValue(supplierFilter, 380);
   const [alertFilter, setAlertFilter] = useState<'ALL' | 'expired' | 'return_due' | 'soon'>('ALL');
-  const [itemStatusFilter, setItemStatusFilter] = useState<'ALL' | 'active' | 'out_of_stock'>('ALL');
+  const [itemStatusFilter, setItemStatusFilter] = useState<'ALL' | 'active' | 'out_of_stock'>('active');
 
-  // Form inputs (auto-filled from catalog + policy by Mã hàng)
+  // Form inputs (auto-filled from catalog + policy by Mã hàng / Tên NCC HT)
   const [productCode, setProductCode] = useState('');
   const [barcode, setBarcode] = useState('');
   const [productName, setProductName] = useState('');
@@ -236,22 +253,153 @@ export function ExpiryControlTab({
   const [deletingAll, setDeletingAll] = useState(false);
   const [updatingRowId, setUpdatingRowId] = useState<string | null>(null);
 
+  const [lookupStatus, setLookupStatus] = useState<
+    'idle' | 'searching' | 'found' | 'not_found'
+  >('idle');
+  const [lookupHint, setLookupHint] = useState('');
+  const autoFilledFromLookupRef = useRef(false);
+  const latestCodeInputRef = useRef('');
+  const latestSupplierInputRef = useRef('');
+  const codeLookupTimerRef = useRef<number | null>(null);
+  const supplierLookupTimerRef = useRef<number | null>(null);
+
   const [exportOrientation, setExportOrientation] =
     useState<ExportOrientation>('landscape');
   const [exporting, setExporting] = useState(false);
+  const [previewState, setPreviewState] = useState<{
+    open: boolean;
+    mode: ExportPreviewMode;
+    spec: StructuredExportSpec | null;
+  }>({ open: false, mode: 'image', spec: null });
 
   useEffect(() => {
-    if (!client) return;
-    void Promise.all([
-      fetchAllCatalogForCache(client),
-      fetchAllPoliciesForCache(client),
-      fetchAuthorizedStaffOptions(client, authorizedMembers),
-    ]).then(([cats, pols, staff]) => {
+    return () => {
+      if (codeLookupTimerRef.current) window.clearTimeout(codeLookupTimerRef.current);
+      if (supplierLookupTimerRef.current) window.clearTimeout(supplierLookupTimerRef.current);
+    };
+  }, []);
+
+  const loadMasterCaches = useCallback(
+    async (forceRefresh = false) => {
+      if (!client) return;
+      if (forceRefresh) {
+        appCache.invalidatePrefix('catalog:');
+        appCache.invalidatePrefix('policies:');
+      }
+      const [cats, pols, staff] = await Promise.all([
+        fetchAllCatalogForCache(client),
+        fetchAllPoliciesForCache(client),
+        fetchAuthorizedStaffOptions(client, authorizedMembers),
+      ]);
       setCatalogCache(cats);
       setPolicyCache(pols);
       setStaffOptions(staff);
-    });
-  }, [client, authorizedMembers]);
+    },
+    [client, authorizedMembers]
+  );
+
+  useEffect(() => {
+    void loadMasterCaches(false);
+  }, [loadMasterCaches]);
+
+  const lookupPolicyBySupplier = useCallback(
+    (supName: string, prodName = ''): SupplierPolicyItem | null => {
+      const supKey = normalizeLookupKey(supName);
+      if (!supKey) return null;
+      const prodKey = normalizeLookupKey(prodName);
+      const matchesSup = (p: SupplierPolicyItem) =>
+        normalizeLookupKey(p.supplierSystemName) === supKey ||
+        normalizeLookupKey(p.supplierName) === supKey;
+
+      if (prodKey) {
+        const exactProd = policyCache.find(
+          (p) => matchesSup(p) && normalizeLookupKey(p.productName) === prodKey
+        );
+        if (exactProd) return exactProd;
+      }
+      const isWildcardProduct = (name: string) => {
+        const k = normalizeLookupKey(name);
+        return !k || k === 'tất cả' || k === 'tat ca' || k === 'all' || k === '*';
+      };
+      return (
+        policyCache.find((p) => matchesSup(p) && isWildcardProduct(p.productName)) ||
+        policyCache.find(matchesSup) ||
+        null
+      );
+    },
+    [policyCache]
+  );
+
+  const resolveCatalogAndPolicy = useCallback(
+    (codeOrBarcode: string) => {
+      const clean = normalizeLookupKey(codeOrBarcode);
+      if (!clean) return null;
+      const cat =
+        catalogCache.find((c) => normalizeLookupKey(c.productCode) === clean) ||
+        catalogCache.find((c) => c.barcode && normalizeLookupKey(c.barcode) === clean);
+      if (!cat) return null;
+
+      const catSup = cat.supplierName.trim();
+      const matchedPol = lookupPolicyBySupplier(catSup, cat.name);
+      const supSys = catSup || matchedPol?.supplierSystemName?.trim() || '';
+      const polText = formatPolicyDisplayText(matchedPol);
+      const warnMonths = extractNoticeMonthsFromPolicy(
+        polText,
+        matchedPol?.warnMonthsBefore || 0
+      );
+      return {
+        cat,
+        matchedPol,
+        supplierSystemName: supSys,
+        returnPolicy: polText,
+        warnMonthsBefore: warnMonths,
+      };
+    },
+    [catalogCache, lookupPolicyBySupplier]
+  );
+
+  const resolveLiveExpiryRow = useCallback(
+    (item: ExpiryTrackingItem): ExpiryTrackingItem => {
+      const codeKey = normalizeLookupKey(item.productCode);
+      const barKey = normalizeLookupKey(item.barcode);
+      const cat =
+        (codeKey
+          ? catalogCache.find((c) => normalizeLookupKey(c.productCode) === codeKey)
+          : undefined) ||
+        (barKey
+          ? catalogCache.find(
+              (c) => c.barcode && normalizeLookupKey(c.barcode) === barKey
+            )
+          : undefined);
+
+      const effectiveSup =
+        cat?.supplierName?.trim() || item.supplierSystemName.trim();
+      const effectiveName = cat?.name?.trim() || item.productName.trim();
+      const matchedPol = lookupPolicyBySupplier(effectiveSup, effectiveName);
+
+      const finalSupplier =
+        cat?.supplierName?.trim() ||
+        matchedPol?.supplierSystemName?.trim() ||
+        item.supplierSystemName;
+      const finalPolicy = formatPolicyDisplayText(matchedPol) || item.returnPolicy;
+      const finalWarnMonths = extractNoticeMonthsFromPolicy(
+        finalPolicy,
+        matchedPol?.warnMonthsBefore || item.warnMonthsBefore
+      );
+
+      return {
+        ...item,
+        productCode: cat?.productCode || item.productCode,
+        barcode: cat?.barcode || item.barcode,
+        productName: cat?.name || item.productName,
+        unit: cat?.unit || item.unit,
+        supplierSystemName: finalSupplier,
+        returnPolicy: finalPolicy,
+        warnMonthsBefore: finalWarnMonths,
+      };
+    },
+    [catalogCache, lookupPolicyBySupplier]
+  );
 
   const loadRows = useCallback(async () => {
     if (!client) {
@@ -286,11 +434,13 @@ export function ExpiryControlTab({
       if (res.error) {
         onNotify('error', res.error);
       } else {
-        const filtered = res.rows.filter(
-          (r) =>
-            getExpiryAlertStatus(r.expDate, r.warnMonthsBefore, r.returnPolicy)
-              .code === alertFilter
-        );
+        const filtered = res.rows
+          .map((r) => resolveLiveExpiryRow(r))
+          .filter(
+            (r) =>
+              getExpiryAlertStatus(r.expDate, r.warnMonthsBefore, r.returnPolicy)
+                .code === alertFilter
+          );
         const totalFiltered = filtered.length;
         const maxPage = Math.max(1, Math.ceil(totalFiltered / pageSize));
         const safePage = Math.min(Math.max(1, page), maxPage);
@@ -312,6 +462,7 @@ export function ExpiryControlTab({
     debouncedSup,
     itemStatusFilter,
     alertFilter,
+    resolveLiveExpiryRow,
     onNotify,
   ]);
 
@@ -319,11 +470,24 @@ export function ExpiryControlTab({
     void loadRows();
   }, [loadRows]);
 
-  useScopedRealtime(client, Boolean(client), ['expiry_tracking'], () => {
-    void loadRows();
-  });
+  useScopedRealtime(
+    client,
+    Boolean(client),
+    ['expiry_tracking', 'product_catalog', 'supplier_policies'],
+    () => {
+      void loadMasterCaches(false);
+      void loadRows();
+    }
+  );
 
   const resetForm = () => {
+    if (codeLookupTimerRef.current) window.clearTimeout(codeLookupTimerRef.current);
+    if (supplierLookupTimerRef.current) window.clearTimeout(supplierLookupTimerRef.current);
+    autoFilledFromLookupRef.current = false;
+    latestCodeInputRef.current = '';
+    latestSupplierInputRef.current = '';
+    setLookupStatus('idle');
+    setLookupHint('');
     setEditingId(null);
     setProductCode('');
     setBarcode('');
@@ -340,8 +504,16 @@ export function ExpiryControlTab({
     setNote('');
   };
 
-  const startEditItem = (item: ExpiryTrackingItem) => {
+  const startEditItem = (rawItem: ExpiryTrackingItem) => {
+    if (codeLookupTimerRef.current) window.clearTimeout(codeLookupTimerRef.current);
+    if (supplierLookupTimerRef.current) window.clearTimeout(supplierLookupTimerRef.current);
+    const item = resolveLiveExpiryRow(rawItem);
     const qty = Math.max(0, Number(item.quantity ?? 1));
+    autoFilledFromLookupRef.current = false;
+    latestCodeInputRef.current = item.productCode;
+    latestSupplierInputRef.current = item.supplierSystemName;
+    setLookupStatus('idle');
+    setLookupHint('');
     setEditingId(item.id);
     setProductCode(item.productCode);
     setBarcode(item.barcode);
@@ -362,62 +534,206 @@ export function ExpiryControlTab({
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const resolveCatalogAndPolicy = useCallback(
-    (codeOrBarcode: string) => {
-      const clean = codeOrBarcode.trim().toLowerCase();
-      if (!clean) return null;
-      const cat = catalogCache.find(
-        (c) =>
-          c.productCode.toLowerCase() === clean ||
-          (c.barcode && c.barcode.toLowerCase() === clean)
-      );
-      if (!cat) return null;
-      const supKey = cat.supplierName.trim().toLowerCase();
-      const matchedPol =
-        policyCache.find(
-          (p) =>
-            (p.supplierSystemName.toLowerCase() === supKey ||
-              p.supplierName.toLowerCase() === supKey) &&
-            (p.productName.toLowerCase() === 'tất cả' ||
-              p.productName.toLowerCase() === cat.name.toLowerCase())
-        ) ||
-        policyCache.find(
-          (p) =>
-            p.supplierSystemName.toLowerCase() === supKey ||
-            p.supplierName.toLowerCase() === supKey
+  const applyCatalogAndPolicyMatch = useCallback(
+    async (cat: ProductCatalogItem, rawCodeSnapshot: string) => {
+      const catSup = cat.supplierName.trim();
+      setBarcode(cat.barcode || '');
+      setProductName(cat.name || '');
+      setUnit(cat.unit || '');
+      setSupplierSystemName(catSup);
+      latestSupplierInputRef.current = catSup;
+      autoFilledFromLookupRef.current = true;
+
+      let matchedPol = lookupPolicyBySupplier(catSup, cat.name);
+      if (!matchedPol && catSup && client) {
+        setLookupStatus('found');
+        setLookupHint(
+          `Đã truy xuất "${cat.name}" · NCC: ${catSup} (đang tra chính sách đổi trả NCC...)`
         );
-      const supSys = matchedPol?.supplierSystemName || cat.supplierName;
-      const polText = matchedPol?.returnPolicy || '';
-      const warnMonths = extractNoticeMonthsFromPolicy(
-        polText,
-        matchedPol?.warnMonthsBefore || 0
-      );
-      return {
-        cat,
-        supplierSystemName: supSys,
-        returnPolicy: polText,
-        warnMonthsBefore: warnMonths,
-      };
+        matchedPol = await lookupPolicyBySupplierDirect(client, catSup, cat.name);
+        if (latestCodeInputRef.current !== rawCodeSnapshot) return;
+        if (matchedPol) {
+          setPolicyCache((prev) =>
+            prev.some((p) => p.id === matchedPol!.id) ? prev : [...prev, matchedPol!]
+          );
+        }
+      }
+
+      if (matchedPol) {
+        const finalSup = catSup || matchedPol.supplierSystemName.trim();
+        const polText = formatPolicyDisplayText(matchedPol);
+        const warnM = extractNoticeMonthsFromPolicy(polText, matchedPol.warnMonthsBefore);
+        setSupplierSystemName(finalSup);
+        setReturnPolicy(polText);
+        setWarnMonthsBefore(warnM);
+        setLookupStatus('found');
+        setLookupHint(
+          `Đã truy xuất: ${cat.name} · NCC: ${finalSup}${polText ? ` · CS: ${polText}` : ''}`
+        );
+      } else {
+        setReturnPolicy('');
+        setWarnMonthsBefore(0);
+        setLookupStatus('found');
+        setLookupHint(
+          catSup
+            ? `Đã truy xuất: ${cat.name} · NCC: ${catSup} (chưa có chính sách đổi trả riêng trong kho)`
+            : `Đã truy xuất: ${cat.name} (chưa có Tên NCC HT trong danh mục)`
+        );
+      }
     },
-    [catalogCache, policyCache]
+    [client, lookupPolicyBySupplier]
   );
 
-  // Lookup catalog + supplier policy by Mã hàng or Barcode
+  // Lookup catalog + supplier policy by Mã hàng or Barcode (cache first, Supabase direct fallback)
   const lookupMasterByCode = (rawCode: string) => {
     setProductCode(rawCode);
+    latestCodeInputRef.current = rawCode;
+    if (codeLookupTimerRef.current) {
+      window.clearTimeout(codeLookupTimerRef.current);
+      codeLookupTimerRef.current = null;
+    }
+
+    const clean = rawCode.trim();
+    if (!clean) {
+      if (!editingId && autoFilledFromLookupRef.current) {
+        setBarcode('');
+        setProductName('');
+        setUnit('');
+        setSupplierSystemName('');
+        setReturnPolicy('');
+        setWarnMonthsBefore(0);
+        autoFilledFromLookupRef.current = false;
+      }
+      setLookupStatus('idle');
+      setLookupHint('');
+      return;
+    }
+
     const resolved = resolveCatalogAndPolicy(rawCode);
     if (resolved) {
-      setProductCode(resolved.cat.productCode);
-      setBarcode(resolved.cat.barcode);
-      setProductName(resolved.cat.name);
-      setUnit(resolved.cat.unit);
-      setSupplierSystemName(resolved.supplierSystemName);
-      if (resolved.returnPolicy) {
-        setReturnPolicy(resolved.returnPolicy);
-        setWarnMonthsBefore(resolved.warnMonthsBefore);
+      // Normalize casing only when user typed productCode case-insensitively or barcode
+      if (
+        normalizeLookupKey(resolved.cat.productCode) === normalizeLookupKey(rawCode) &&
+        resolved.cat.productCode !== rawCode
+      ) {
+        setProductCode(resolved.cat.productCode);
+        latestCodeInputRef.current = resolved.cat.productCode;
+      }
+      void applyCatalogAndPolicyMatch(
+        resolved.cat,
+        normalizeLookupKey(resolved.cat.productCode) === normalizeLookupKey(rawCode)
+          ? resolved.cat.productCode
+          : rawCode
+      );
+      return;
+    }
+
+    if (!editingId && autoFilledFromLookupRef.current) {
+      setBarcode('');
+      setProductName('');
+      setUnit('');
+      setSupplierSystemName('');
+      setReturnPolicy('');
+      setWarnMonthsBefore(0);
+      autoFilledFromLookupRef.current = false;
+    }
+
+    if (!client) return;
+    setLookupStatus('searching');
+    setLookupHint('Đang truy xuất từ Kho dữ liệu...');
+    codeLookupTimerRef.current = window.setTimeout(() => {
+      void (async () => {
+        const directCat = await lookupCatalogItemDirect(client, clean);
+        if (latestCodeInputRef.current !== rawCode) return;
+        if (!directCat) {
+          setLookupStatus('not_found');
+          setLookupHint('Chưa tìm thấy mã này trong Danh mục hàng (có thể nhập thủ công).');
+          return;
+        }
+        setCatalogCache((prev) =>
+          prev.some((c) => c.id === directCat.id) ? prev : [...prev, directCat]
+        );
+        await applyCatalogAndPolicyMatch(directCat, rawCode);
+      })();
+    }, 220);
+  };
+
+  // Lookup supplier policy when Tên NCC HT changes directly (cache first, Supabase direct fallback)
+  const handleSupplierInputChange = (rawSup: string) => {
+    setSupplierSystemName(rawSup);
+    latestSupplierInputRef.current = rawSup;
+    if (supplierLookupTimerRef.current) {
+      window.clearTimeout(supplierLookupTimerRef.current);
+      supplierLookupTimerRef.current = null;
+    }
+
+    const cleanSup = rawSup.trim();
+    if (!cleanSup) {
+      if (!editingId) {
+        setReturnPolicy('');
+        setWarnMonthsBefore(0);
+      }
+      return;
+    }
+
+    const matchedPol = lookupPolicyBySupplier(rawSup, productName);
+    if (matchedPol) {
+      const polText = formatPolicyDisplayText(matchedPol);
+      setReturnPolicy(polText);
+      setWarnMonthsBefore(
+        extractNoticeMonthsFromPolicy(polText, matchedPol.warnMonthsBefore)
+      );
+      return;
+    }
+
+    if (!client) return;
+    supplierLookupTimerRef.current = window.setTimeout(() => {
+      void (async () => {
+        const directPol = await lookupPolicyBySupplierDirect(client, cleanSup, productName);
+        if (latestSupplierInputRef.current !== rawSup) return;
+        if (directPol) {
+          setPolicyCache((prev) =>
+            prev.some((p) => p.id === directPol.id) ? prev : [...prev, directPol]
+          );
+          const polText = formatPolicyDisplayText(directPol);
+          setReturnPolicy(polText);
+          setWarnMonthsBefore(
+            extractNoticeMonthsFromPolicy(polText, directPol.warnMonthsBefore)
+          );
+        }
+      })();
+    }, 220);
+  };
+
+  // Auto-resolve if master caches finish loading after form input was already typed
+  useEffect(() => {
+    if (!formOpen || !productCode.trim()) return;
+    if (productName.trim() && (returnPolicy.trim() || !supplierSystemName.trim())) return;
+    const resolved = resolveCatalogAndPolicy(productCode);
+    if (resolved) {
+      if (!productName.trim()) {
+        void applyCatalogAndPolicyMatch(resolved.cat, productCode);
+      } else if (supplierSystemName.trim() && !returnPolicy.trim()) {
+        const pol = lookupPolicyBySupplier(supplierSystemName, productName);
+        if (pol) {
+          const polText = formatPolicyDisplayText(pol);
+          setReturnPolicy(polText);
+          setWarnMonthsBefore(extractNoticeMonthsFromPolicy(polText, pol.warnMonthsBefore));
+        }
       }
     }
-  };
+  }, [
+    formOpen,
+    catalogCache,
+    policyCache,
+    productCode,
+    productName,
+    supplierSystemName,
+    returnPolicy,
+    resolveCatalogAndPolicy,
+    applyCatalogAndPolicyMatch,
+    lookupPolicyBySupplier,
+  ]);
 
   const handleQuantityFormChange = (nextVal: number) => {
     const cleanQty = Math.max(0, Math.round(Number.isFinite(nextVal) ? nextVal : 0));
@@ -439,19 +755,34 @@ export function ExpiryControlTab({
     const cleanQty = Math.max(0, Math.round(quantity));
     const finalStatus: ExpiryTrackingItem['itemStatus'] =
       cleanQty <= 0 ? 'out_of_stock' : itemStatus;
-    const effectiveMonths = extractNoticeMonthsFromPolicy(returnPolicy, warnMonthsBefore);
+    const resolvedByCode = resolveCatalogAndPolicy(productCode);
+    const finalBarcode = barcode.trim() || resolvedByCode?.cat.barcode || '';
+    const finalProductName = productName.trim() || resolvedByCode?.cat.name || '';
+    const finalUnit = unit.trim() || resolvedByCode?.cat.unit || '';
+    const finalSupplier =
+      supplierSystemName.trim() || resolvedByCode?.supplierSystemName || '';
+    const matchedPolBySup = lookupPolicyBySupplier(finalSupplier, finalProductName);
+    const finalReturnPolicy =
+      returnPolicy.trim() ||
+      matchedPolBySup?.returnPolicy?.trim() ||
+      resolvedByCode?.returnPolicy ||
+      '';
+    const effectiveMonths = extractNoticeMonthsFromPolicy(
+      finalReturnPolicy,
+      warnMonthsBefore || matchedPolBySup?.warnMonthsBefore || resolvedByCode?.warnMonthsBefore || 0
+    );
     const shortPt = extractShortStaffName(ptCode) || defaultShortPt;
 
     const res = await upsertExpiryItem(client, {
       id: editingId || undefined,
-      productCode,
-      barcode,
-      productName,
-      unit,
+      productCode: resolvedByCode?.cat.productCode || productCode,
+      barcode: finalBarcode,
+      productName: finalProductName,
+      unit: finalUnit,
       quantity: cleanQty,
       itemStatus: finalStatus,
-      supplierSystemName,
-      returnPolicy,
+      supplierSystemName: finalSupplier,
+      returnPolicy: finalReturnPolicy,
       warnMonthsBefore: effectiveMonths,
       mfgDate,
       expDate,
@@ -481,30 +812,22 @@ export function ExpiryControlTab({
     void loadRows();
   };
 
-  const handleInlineQtyStatusUpdate = async (
+  const handleInlineStatusChange = async (
     item: ExpiryTrackingItem,
-    nextQty: number,
-    explicitStatus?: ExpiryTrackingItem['itemStatus']
+    nextStatus: ExpiryTrackingItem['itemStatus']
   ) => {
     if (!client) return;
-    const cleanQty = Math.max(0, Math.round(nextQty));
-    const nextStatus: ExpiryTrackingItem['itemStatus'] =
-      cleanQty <= 0
-        ? 'out_of_stock'
-        : explicitStatus ?? (item.quantity <= 0 ? 'active' : item.itemStatus);
+    const effectiveStatus: ExpiryTrackingItem['itemStatus'] =
+      item.quantity <= 0 ? 'out_of_stock' : nextStatus;
 
     setUpdatingRowId(item.id);
-    // Optimistic update
     setRows((prev) =>
-      prev.map((r) =>
-        r.id === item.id ? { ...r, quantity: cleanQty, itemStatus: nextStatus } : r
-      )
+      prev.map((r) => (r.id === item.id ? { ...r, itemStatus: effectiveStatus } : r))
     );
 
     const res = await upsertExpiryItem(client, {
       ...item,
-      quantity: cleanQty,
-      itemStatus: nextStatus,
+      itemStatus: effectiveStatus,
       updatedBy: user.email,
     });
     setUpdatingRowId(null);
@@ -517,16 +840,10 @@ export function ExpiryControlTab({
     onLogActivity(
       'update',
       item.id,
-      `Cập nhật SL ${item.productCode}: ${cleanQty} (${
-        nextStatus === 'out_of_stock' ? 'Hết' : 'Đang KD'
-      })`
+      `Cập nhật trạng thái ${item.productCode}: ${
+        effectiveStatus === 'out_of_stock' ? 'Hết' : 'Đang KD'
+      }`
     );
-    if (cleanQty === 0) {
-      onNotify(
-        'info',
-        `Mã ${item.productCode} đã về số lượng 0 và chuyển trạng thái sang "Hết".`
-      );
-    }
   };
 
   // Supports minimal 5-col template (STT, Mã hàng, NSX, HSD, Người PT) AND full sheets
@@ -542,19 +859,23 @@ export function ExpiryControlTab({
       }
 
       const headerRow = sheet[0];
+      const isMinimal6Col = headerRow.length === 6;
       const isMinimalSheet = headerRow.length <= 6;
       const col = buildColumnIndexResolver(headerRow);
 
       const idxCode = col([/ma hang|product.?code/i, /^ma$/i], isMinimalSheet ? 1 : 2);
       const idxMfg = col([/^nsx$|ngay san xuat|mfg/i], isMinimalSheet ? 2 : 6);
       const idxExp = col([/^hsd$|han su dung|exp/i], isMinimalSheet ? 3 : 7);
-      const idxPt = col([/nguoi pt|pt.?code|phu trach/i], isMinimalSheet ? 4 : 10);
+      const idxQty = col([/so luong|^sl$/i], isMinimal6Col ? 4 : -1);
+      const idxPt = col(
+        [/nguoi pt|pt.?code|phu trach/i],
+        isMinimal6Col ? 5 : isMinimalSheet ? 4 : 10
+      );
 
       const idxSup = col([/ten ncc ht|ncc ht|nha cung cap/i], -1);
       const idxBar = col([/ma vach|barcode/i], -1);
       const idxName = col([/ten hang|san pham/i], -1);
       const idxUnit = col([/dvt|don vi/i], -1);
-      const idxQty = col([/so luong|^sl$/i], -1);
       const idxPol = col([/doi tra sp|chinh sach/i], -1);
       const idxNote = col([/ghi chu|note/i], -1);
 
@@ -580,15 +901,12 @@ export function ExpiryControlTab({
         const noteInput = idxNote >= 0 ? normalizeCellString(r[idxNote]) : '';
 
         const finalSup = resolved?.supplierSystemName || supInput;
+        const finalName = resolved?.cat.name || nameInput;
         const matchedPolBySup = finalSup
-          ? policyCache.find(
-              (p) =>
-                p.supplierSystemName.toLowerCase() === finalSup.toLowerCase() ||
-                p.supplierName.toLowerCase() === finalSup.toLowerCase()
-            )
-          : undefined;
+          ? lookupPolicyBySupplier(finalSup, finalName)
+          : null;
         const finalPolicy =
-          resolved?.returnPolicy || polInput || matchedPolBySup?.returnPolicy || '';
+          resolved?.returnPolicy || matchedPolBySup?.returnPolicy || polInput || '';
         const finalNoticeMonths = extractNoticeMonthsFromPolicy(
           finalPolicy,
           resolved?.warnMonthsBefore || matchedPolBySup?.warnMonthsBefore || 0
@@ -597,7 +915,7 @@ export function ExpiryControlTab({
         toSave.push({
           productCode: resolved?.cat.productCode || rawCode,
           barcode: resolved?.cat.barcode || barInput,
-          productName: resolved?.cat.name || nameInput,
+          productName: finalName,
           unit: resolved?.cat.unit || unitInput,
           quantity: qtyInput,
           itemStatus: qtyInput <= 0 ? 'out_of_stock' : 'active',
@@ -633,10 +951,17 @@ export function ExpiryControlTab({
     }
   };
 
-  const visibleRows = rows;
+  const visibleRows = useMemo(
+    () => rows.map((r) => resolveLiveExpiryRow(r)),
+    [rows, resolveLiveExpiryRow]
+  );
 
   const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
-    if (!client || !canExport) return;
+    if (!client) return;
+    if (format === 'png' && !canExportImage) return;
+    if (format === 'pdf' && !canExportPdf) return;
+    if (format === 'excel' && !canExportExcel) return;
+
     setExporting(true);
     try {
       const res = await fetchAllExpiryForExport(client, {
@@ -649,10 +974,11 @@ export function ExpiryControlTab({
         onNotify('error', res.error);
         return;
       }
+      const enrichedRows = res.rows.map((r) => resolveLiveExpiryRow(r));
       const filteredExportRows =
         alertFilter === 'ALL'
-          ? res.rows
-          : res.rows.filter(
+          ? enrichedRows
+          : enrichedRows.filter(
               (r) =>
                 getExpiryAlertStatus(r.expDate, r.warnMonthsBefore, r.returnPolicy).code ===
                 alertFilter
@@ -670,65 +996,117 @@ export function ExpiryControlTab({
         return;
       }
 
-      const exportColumns = [
-        { header: 'STT', width: 40, align: 'center' as const },
-        { header: 'NCC HT', width: 100 },
-        { header: 'Mã hàng', width: 85 },
-        { header: 'Tên hàng', width: 170 },
-        { header: 'ĐVT', width: 48 },
-        { header: 'Số lượng', width: 58, align: 'right' as const },
-        { header: 'Trạng thái', width: 72, align: 'center' as const },
-        { header: 'NSX', width: 80 },
-        { header: 'HSD', width: 80 },
-        { header: 'Đổi trả SP', width: 115 },
-        { header: 'Cảnh báo báo NCC / Ghi chú', width: 165 },
-        { header: 'Người PT', width: 75 },
-      ];
+      let expiredCount = 0;
+      let returnDueCount = 0;
+      let activeCount = 0;
 
-      const exportRowValues = filteredExportRows.map((r, idx) => {
+      const exportRows: StructuredExportSpec['rows'] = filteredExportRows.map((r, idx) => {
         const alert = getExpiryAlertStatus(r.expDate, r.warnMonthsBefore, r.returnPolicy);
         const effStatus = resolveEffectiveItemStatus(r);
-        return [
-          idx + 1,
-          r.supplierSystemName || '—',
-          r.barcode ? `${r.productCode} (${r.barcode})` : r.productCode,
-          r.productName || '—',
-          r.unit || '—',
-          r.quantity,
-          effStatus === 'out_of_stock' ? 'Hết' : 'Đang KD',
-          formatViDate(r.mfgDate),
-          formatViDate(r.expDate),
-          r.returnPolicy || '—',
-          `${alert.label}${alert.subLabel ? ` (${alert.subLabel})` : ''}${r.note ? ` · ${r.note}` : ''}`,
-          extractShortStaffName(r.ptCode) || '—',
-        ];
+        if (alert.code === 'expired') expiredCount += 1;
+        else if (alert.code === 'return_due') returnDueCount += 1;
+        if (effStatus === 'active') activeCount += 1;
+
+        const rowTone =
+          alert.code === 'expired'
+            ? 'alert'
+            : alert.code === 'return_due' || alert.code === 'soon'
+              ? 'warn'
+              : effStatus === 'out_of_stock'
+                ? 'muted'
+                : 'default';
+
+        return {
+          meta: {
+            tone: rowTone,
+            mobileTitle: `${r.productCode} · ${r.productName || 'Sản phẩm'}`,
+            badge:
+              alert.code === 'expired'
+                ? { label: 'Đã hết hạn', tone: 'red' }
+                : alert.code === 'return_due'
+                  ? { label: 'Cảnh báo NCC', tone: 'amber' }
+                  : effStatus === 'out_of_stock'
+                    ? { label: 'Hết', tone: 'slate' }
+                    : { label: 'Đang KD', tone: 'emerald' },
+          },
+          cells: [
+            idx + 1,
+            r.supplierSystemName || '—',
+            {
+              text: r.productCode,
+              subText: r.barcode || undefined,
+            },
+            r.productName || '—',
+            r.unit || '—',
+            r.quantity,
+            {
+              text: '',
+              badge:
+                effStatus === 'out_of_stock'
+                  ? { label: 'Hết', tone: 'red' }
+                  : { label: 'Đang KD', tone: 'emerald' },
+            },
+            formatViDate(r.mfgDate),
+            formatViDate(r.expDate),
+            r.returnPolicy || '—',
+            {
+              text: alert.label,
+              textTone:
+                alert.code === 'expired'
+                  ? 'danger'
+                  : alert.code === 'return_due' || alert.code === 'soon'
+                    ? 'warn'
+                    : 'success',
+              subText:
+                [alert.subLabel, r.note ? `Ghi chú: ${r.note}` : '']
+                  .filter(Boolean)
+                  .join(' · ') || undefined,
+            },
+            extractShortStaffName(r.ptCode) || '—',
+          ],
+        };
       });
 
-      const dateStamp = formatYmd(new Date());
-      const subtitle = `Sắp xếp gần hạn nhất · Toàn bộ kết quả lọc: ${filteredExportRows.length} dòng`;
-      if (format === 'png') {
-        const f = `HanSuDung_${dateStamp}.png`;
-        await exportTableToPng(
-          'KIỂM SOÁT HẠN SỬ DỤNG',
-          subtitle,
-          exportColumns,
-          exportRowValues,
-          f,
-          exportOrientation
-        );
-        onNotify('success', `Đã xuất ảnh ${f} (${filteredExportRows.length} dòng)`);
-      } else {
-        const f = `HanSuDung_${dateStamp}.pdf`;
-        await exportTableToPdf(
-          'KIỂM SOÁT HẠN SỬ DỤNG',
-          subtitle,
-          exportColumns,
-          exportRowValues,
-          f,
-          exportOrientation
-        );
-        onNotify('success', `Đã xuất PDF ${f} (${filteredExportRows.length} dòng)`);
-      }
+      const statusLabel =
+        itemStatusFilter === 'active'
+          ? 'Đang KD'
+          : itemStatusFilter === 'out_of_stock'
+            ? 'Hết'
+            : 'Tất cả trạng thái';
+
+      const spec: StructuredExportSpec = {
+        title: 'KIỂM SOÁT HẠN SỬ DỤNG',
+        subtitle: `Trạng thái: ${statusLabel} · Sắp xếp gần hạn nhất · ${filteredExportRows.length} dòng theo bộ lọc`,
+        fileBaseName: 'kiem-soat-hsd',
+        summaryChips: [
+          { label: 'Tổng mặt hàng', value: String(filteredExportRows.length), tone: 'blue' },
+          { label: 'Đang KD', value: String(activeCount), tone: 'emerald' },
+          { label: 'Cần báo NCC', value: String(returnDueCount), tone: 'amber' },
+          { label: 'Đã hết hạn', value: String(expiredCount), tone: 'red' },
+        ],
+        columns: [
+          { header: 'STT', width: 38, align: 'center' },
+          { header: 'Tên NCC HT', width: 105 },
+          { header: 'Mã hàng', width: 92 },
+          { header: 'Tên hàng', width: 170 },
+          { header: 'ĐVT', width: 48 },
+          { header: 'SL', width: 44, align: 'right' },
+          { header: 'Trạng thái', width: 76, align: 'center' },
+          { header: 'NSX', width: 78 },
+          { header: 'HSD', width: 78 },
+          { header: 'Đổi trả SP', width: 112 },
+          { header: 'Cảnh báo báo NCC & Ghi chú', width: 185 },
+          { header: 'Người PT', width: 72 },
+        ],
+        rows: exportRows,
+        footerNote: `Kiểm soát HSD · ${filteredExportRows.length} mặt hàng`,
+      };
+
+      setPreviewState({
+        open: true,
+        mode: format === 'png' ? 'image' : 'pdf',
+        spec,
+      });
     } catch (err) {
       onNotify(
         'error',
@@ -742,6 +1120,8 @@ export function ExpiryControlTab({
   const hasCustomPtOption = Boolean(
     ptCode && !staffOptions.some((s) => s.shortName.toLowerCase() === ptCode.toLowerCase())
   );
+  const canShowAnyExport =
+    canExport && (canExportImage || canExportPdf || canExportExcel);
 
   return (
     <div className="space-y-4">
@@ -755,7 +1135,13 @@ export function ExpiryControlTab({
                 if (formOpen && editingId) {
                   resetForm();
                 } else {
-                  setFormOpen((v) => !v);
+                  setFormOpen((v) => {
+                    const nextOpen = !v;
+                    if (nextOpen && catalogCache.length === 0) {
+                      void loadMasterCaches(false);
+                    }
+                    return nextOpen;
+                  });
                   if (!formOpen) {
                     setEditingId(null);
                     setPtCode((prev) => prev || defaultShortPt);
@@ -765,7 +1151,7 @@ export function ExpiryControlTab({
               className="min-h-[40px] px-3.5 py-2 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 inline-flex items-center gap-1.5"
             >
               <Plus className="h-4 w-4" />
-              <span>{editingId ? 'Đang sửa hàng cận hạn' : 'Nhập hàng cận hạn'}</span>
+              <span>{editingId ? 'Đang sửa hàng cận date' : 'Nhập hàng cận date'}</span>
               {formOpen ? (
                 <ChevronUp className="h-3.5 w-3.5" />
               ) : (
@@ -773,10 +1159,28 @@ export function ExpiryControlTab({
               )}
             </button>
 
+            <select
+              value={itemStatusFilter}
+              onChange={(e) => {
+                setItemStatusFilter(e.target.value as typeof itemStatusFilter);
+                setPage(1);
+              }}
+              aria-label="Lọc trạng thái kinh doanh"
+              className="min-h-[40px] px-3 py-1.5 text-xs sm:text-sm font-medium border border-slate-300 rounded-lg bg-white text-slate-800"
+            >
+              <option value="active">Đang KD</option>
+              <option value="out_of_stock">Hết hàng</option>
+              <option value="ALL">Mọi trạng thái mã</option>
+            </select>
+
             <button
               type="button"
               onClick={() => setFiltersOpen((v) => !v)}
-              className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
+              className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 ${
+                filtersOpen || search || ptFilter || supplierFilter || alertFilter !== 'ALL'
+                  ? 'border-blue-300 bg-blue-50 text-blue-700'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
             >
               <Filter className="h-3.5 w-3.5" />
               <span>Bộ lọc</span>
@@ -812,13 +1216,13 @@ export function ExpiryControlTab({
             )}
           </div>
 
-          {canExport && (
+          {canShowAnyExport && (
             <ExportToolbar
               orientation={exportOrientation}
               onChangeOrientation={setExportOrientation}
-              onExportPng={() => void handleFullExport('png')}
-              onExportPdf={() => void handleFullExport('pdf')}
-              onExportExcel={() => void handleFullExport('excel')}
+              onExportPng={canExportImage ? () => void handleFullExport('png') : undefined}
+              onExportPdf={canExportPdf ? () => void handleFullExport('pdf') : undefined}
+              onExportExcel={canExportExcel ? () => void handleFullExport('excel') : undefined}
               busy={exporting}
               compact
             />
@@ -907,7 +1311,7 @@ export function ExpiryControlTab({
           >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-slate-900">
-                {editingId ? 'Điều chỉnh thông tin hàng cận hạn' : 'Nhập thông tin hàng cận hạn mới'}
+                {editingId ? 'Điều chỉnh thông tin hàng cận date' : 'Nhập thông tin hàng cận date mới'}
               </h3>
               {editingId && (
                 <button
@@ -923,6 +1327,20 @@ export function ExpiryControlTab({
               )}
             </div>
 
+            {lookupHint && (
+              <div
+                className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                  lookupStatus === 'found'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : lookupStatus === 'searching'
+                      ? 'border-blue-200 bg-blue-50 text-blue-800'
+                      : 'border-amber-200 bg-amber-50 text-amber-800'
+                }`}
+              >
+                {lookupHint}
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -931,15 +1349,35 @@ export function ExpiryControlTab({
                 <input
                   type="text"
                   required
+                  list="expiry-catalog-code-options"
                   value={productCode}
                   onChange={(e) => lookupMasterByCode(e.target.value)}
                   placeholder="Nhập mã hàng để tự điền..."
                   className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
                 />
+                <datalist id="expiry-catalog-code-options">
+                  {catalogCache
+                    .filter((c) => {
+                      const q = normalizeLookupKey(productCode);
+                      if (!q) return true;
+                      return (
+                        normalizeLookupKey(c.productCode).includes(q) ||
+                        normalizeLookupKey(c.barcode).includes(q) ||
+                        normalizeLookupKey(c.name).includes(q)
+                      );
+                    })
+                    .slice(0, 60)
+                    .map((c) => (
+                      <option key={c.id} value={c.productCode}>
+                        {c.name}
+                        {c.supplierName ? ` · ${c.supplierName}` : ''}
+                      </option>
+                    ))}
+                </datalist>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Mã vạch (từ kho)
+                  Mã vạch (từ Danh mục hàng)
                 </label>
                 <input
                   type="text"
@@ -951,34 +1389,57 @@ export function ExpiryControlTab({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Tên hàng (từ kho)
+                  Tên hàng (từ Danh mục hàng)
                 </label>
                 <input
                   type="text"
                   value={productName}
                   onChange={(e) => setProductName(e.target.value)}
+                  placeholder="Tự điền theo mã hàng..."
                   className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
+              <div className="grid grid-cols-12 gap-2">
+                <div className="col-span-5">
                   <label className="block text-xs font-medium text-slate-700 mb-1">ĐVT</label>
                   <input
                     type="text"
                     value={unit}
                     onChange={(e) => setUnit(e.target.value)}
+                    placeholder="Từ kho..."
                     className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Số lượng</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={quantity}
-                    onChange={(e) => handleQuantityFormChange(Number(e.target.value))}
-                    className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                  />
+                <div className="col-span-7">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Số lượng (0 = Hết)
+                  </label>
+                  <div className="flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden min-h-[42px]">
+                    <button
+                      type="button"
+                      disabled={quantity <= 0}
+                      onClick={() => handleQuantityFormChange(quantity - 1)}
+                      aria-label="Giảm số lượng"
+                      className="h-[40px] w-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-40 border-r border-slate-200 shrink-0"
+                    >
+                      <Minus className="h-4 w-4" />
+                    </button>
+                    <input
+                      type="number"
+                      min={0}
+                      value={quantity}
+                      onChange={(e) => handleQuantityFormChange(Number(e.target.value))}
+                      className="w-full min-w-0 px-2 py-1.5 text-center text-sm font-mono font-bold bg-transparent focus:outline-none tabular-nums"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleQuantityFormChange(quantity + 1)}
+                      aria-label="Tăng số lượng"
+                      className="h-[40px] w-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 border-l border-slate-200 shrink-0"
+                    >
+                      <Plus className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
               <div>
@@ -998,17 +1459,36 @@ export function ExpiryControlTab({
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Tên NCC HT</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Tên NCC HT (từ Danh mục hàng)
+                </label>
                 <input
                   type="text"
+                  list="expiry-supplier-options"
                   value={supplierSystemName}
-                  onChange={(e) => setSupplierSystemName(e.target.value)}
+                  onChange={(e) => handleSupplierInputChange(e.target.value)}
+                  placeholder="Tự điền theo mã hàng..."
                   className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
                 />
+                <datalist id="expiry-supplier-options">
+                  {Array.from(
+                    new Set(
+                      [
+                        ...policyCache.map((p) => p.supplierSystemName.trim()),
+                        ...catalogCache.map((c) => c.supplierName.trim()),
+                      ].filter(Boolean)
+                    )
+                  )
+                    .sort((a, b) => a.localeCompare(b, 'vi'))
+                    .slice(0, 120)
+                    .map((sup) => (
+                      <option key={sup} value={sup} />
+                    ))}
+                </datalist>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Chính sách đổi trả NCC
+                  Chính sách đổi trả NCC (theo Tên NCC HT)
                 </label>
                 <input
                   type="text"
@@ -1018,7 +1498,7 @@ export function ExpiryControlTab({
                     setReturnPolicy(nextPol);
                     setWarnMonthsBefore(extractNoticeMonthsFromPolicy(nextPol, warnMonthsBefore));
                   }}
-                  placeholder="VD: Báo trước 3 tháng"
+                  placeholder="Tự truy xuất theo Tên NCC HT..."
                   className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
                 />
               </div>
@@ -1093,6 +1573,53 @@ export function ExpiryControlTab({
                 </div>
               </div>
             </div>
+            {(expDate || supplierSystemName || returnPolicy) && (
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  {(() => {
+                    const previewAlert = getExpiryAlertStatus(
+                      expDate,
+                      warnMonthsBefore,
+                      returnPolicy
+                    );
+                    const previewPol = lookupPolicyBySupplier(
+                      supplierSystemName,
+                      productName
+                    );
+                    return (
+                      <>
+                        <p className={previewAlert.cls}>
+                          Xem trước cảnh báo: {previewAlert.label}
+                        </p>
+                        {(previewAlert.subLabel || previewPol?.category) && (
+                          <p className="text-slate-600">
+                            {[
+                              previewAlert.subLabel,
+                              previewPol?.category
+                                ? `Ngành hàng NCC: ${previewPol.category}`
+                                : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </p>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded border text-[11px] font-bold ${
+                    quantity <= 0 || itemStatus === 'out_of_stock'
+                      ? 'bg-red-50 border-red-200 text-red-700'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  }`}
+                >
+                  {quantity <= 0 || itemStatus === 'out_of_stock'
+                    ? 'Trạng thái: Hết'
+                    : 'Trạng thái: Đang KD'}
+                </span>
+              </div>
+            )}
           </form>
         )}
       </div>
@@ -1117,23 +1644,23 @@ export function ExpiryControlTab({
 
         {/* Desktop Table */}
         <div className="hidden md:block overflow-x-auto">
-          <table className="w-full text-left border-collapse text-sm">
+          <table className="w-full min-w-[1220px] text-left border-collapse text-sm">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                {canDelete && <th className="py-3 px-3 w-8" />}
-                <th className="py-3 px-3">STT</th>
-                <th className="py-3 px-3">Tên NCC HT</th>
-                <th className="py-3 px-3">Mã hàng</th>
-                <th className="py-3 px-3">Tên hàng</th>
-                <th className="py-3 px-3">ĐVT</th>
-                <th className="py-3 px-3 text-center">Số lượng</th>
-                <th className="py-3 px-3">Trạng thái</th>
-                <th className="py-3 px-3">NSX</th>
-                <th className="py-3 px-3">HSD</th>
-                <th className="py-3 px-3">Đổi trả SP</th>
-                <th className="py-3 px-3">Cảnh báo báo NCC &amp; Ghi chú</th>
-                <th className="py-3 px-3">Người PT</th>
-                <th className="py-3 px-3 text-right">Thao tác</th>
+                {canDelete && <th className="py-3 px-3 w-10" />}
+                <th className="py-3 px-2.5 w-12 text-center">STT</th>
+                <th className="py-3 px-3 min-w-[135px]">Tên NCC HT</th>
+                <th className="py-3 px-3 min-w-[140px]">Mã hàng / Mã vạch</th>
+                <th className="py-3 px-3 min-w-[210px]">Tên hàng</th>
+                <th className="py-3 px-2.5 whitespace-nowrap">ĐVT</th>
+                <th className="py-3 px-2.5 text-center whitespace-nowrap">Số lượng</th>
+                <th className="py-3 px-2.5 whitespace-nowrap">Trạng thái</th>
+                <th className="py-3 px-2.5 whitespace-nowrap">NSX</th>
+                <th className="py-3 px-2.5 whitespace-nowrap">HSD</th>
+                <th className="py-3 px-3 min-w-[145px]">Đổi trả SP</th>
+                <th className="py-3 px-3 min-w-[240px]">Cảnh báo &amp; Ghi chú</th>
+                <th className="py-3 px-2.5 whitespace-nowrap">Người PT</th>
+                <th className="py-3 px-3 text-center whitespace-nowrap">Điều chỉnh</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -1156,12 +1683,28 @@ export function ExpiryControlTab({
                     item.warnMonthsBefore,
                     item.returnPolicy
                   );
+                  const matchedPol = lookupPolicyBySupplier(
+                    item.supplierSystemName,
+                    item.productName
+                  );
                   const effStatus = resolveEffectiveItemStatus(item);
                   const isBusy = updatingRowId === item.id;
+                  const rowHighlight =
+                    alert.code === 'expired'
+                      ? 'bg-red-50/45 hover:bg-red-50/80'
+                      : alert.code === 'return_due'
+                        ? 'bg-amber-50/45 hover:bg-amber-50/80'
+                        : 'hover:bg-slate-50/80';
+                  const expToneCls =
+                    alert.code === 'expired' || alert.code === 'return_due'
+                      ? 'text-red-700'
+                      : alert.code === 'soon'
+                        ? 'text-amber-700'
+                        : 'text-slate-900';
                   return (
-                    <tr key={item.id} className="hover:bg-slate-50/70">
+                    <tr key={item.id} className={rowHighlight}>
                       {canDelete && (
-                        <td className="py-3 px-3">
+                        <td className="py-3 px-3 align-top">
                           <input
                             type="checkbox"
                             checked={selectedIds.has(item.id)}
@@ -1173,63 +1716,48 @@ export function ExpiryControlTab({
                                 return next;
                               });
                             }}
-                            className="h-4 w-4 rounded border-slate-300"
+                            className="h-4 w-4 mt-0.5 rounded border-slate-300"
                           />
                         </td>
                       )}
-                      <td className="py-3 px-3 font-mono text-xs text-slate-500 tabular-nums">
+                      <td className="py-3 px-2.5 text-center font-mono text-xs text-slate-500 tabular-nums align-top">
                         {(page - 1) * pageSize + idx + 1}
                       </td>
-                      <td className="py-3 px-3 text-xs font-semibold text-slate-800">
+                      <td className="py-3 px-3 text-xs font-semibold text-slate-800 align-top">
                         {item.supplierSystemName || '—'}
                       </td>
-                      <td className="py-3 px-3">
-                        <p className="font-mono text-xs font-bold text-slate-900">
+                      <td className="py-3 px-3 align-top">
+                        <p className="font-mono text-xs font-bold text-blue-700">
                           {item.productCode}
                         </p>
-                        {item.barcode && (
-                          <p className="font-mono text-[11px] text-slate-500">{item.barcode}</p>
-                        )}
+                        <p className="font-mono text-[11px] text-slate-500 mt-0.5">
+                          MV: {item.barcode || '—'}
+                        </p>
                       </td>
-                      <td className="py-3 px-3 text-slate-900 font-medium">{item.productName}</td>
-                      <td className="py-3 px-3 text-xs text-slate-600">{item.unit || '—'}</td>
-                      <td className="py-3 px-3 text-center whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-1 py-0.5">
-                          <button
-                            type="button"
-                            disabled={isBusy || item.quantity <= 0}
-                            onClick={() =>
-                              void handleInlineQtyStatusUpdate(item, item.quantity - 1)
-                            }
-                            aria-label="Giảm số lượng"
-                            className="h-6 w-6 rounded flex items-center justify-center text-slate-700 hover:bg-white disabled:opacity-40"
-                          >
-                            <Minus className="h-3 w-3" />
-                          </button>
-                          <span className="min-w-[26px] text-center font-mono text-xs font-bold tabular-nums text-slate-900">
-                            {item.quantity}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() =>
-                              void handleInlineQtyStatusUpdate(item, item.quantity + 1)
-                            }
-                            aria-label="Tăng số lượng"
-                            className="h-6 w-6 rounded flex items-center justify-center text-slate-700 hover:bg-white disabled:opacity-40"
-                          >
-                            <Plus className="h-3 w-3" />
-                          </button>
-                        </div>
+                      <td className="py-3 px-3 text-slate-900 font-medium leading-snug align-top">
+                        {item.productName || '—'}
                       </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
+                      <td className="py-3 px-2.5 text-xs text-slate-700 whitespace-nowrap align-top">
+                        {item.unit || '—'}
+                      </td>
+                      <td className="py-3 px-2.5 text-center whitespace-nowrap align-top">
+                        <span
+                          className={`inline-flex items-center justify-center min-w-[34px] px-2 py-0.5 rounded-md font-mono text-xs font-bold tabular-nums border ${
+                            item.quantity <= 0
+                              ? 'bg-red-50 border-red-200 text-red-700'
+                              : 'bg-slate-100 border-slate-200 text-slate-900'
+                          }`}
+                        >
+                          {item.quantity}
+                        </span>
+                      </td>
+                      <td className="py-3 px-2.5 whitespace-nowrap align-top">
                         <select
                           value={effStatus}
                           disabled={isBusy || item.quantity <= 0}
                           onChange={(e) =>
-                            void handleInlineQtyStatusUpdate(
+                            void handleInlineStatusChange(
                               item,
-                              item.quantity,
                               e.target.value as ExpiryTrackingItem['itemStatus']
                             )
                           }
@@ -1243,35 +1771,45 @@ export function ExpiryControlTab({
                           <option value="out_of_stock">Hết</option>
                         </select>
                       </td>
-                      <td className="py-3 px-3 font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap">
+                      <td className="py-3 px-2.5 font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap align-top">
                         {formatViDate(item.mfgDate)}
                       </td>
-                      <td className="py-3 px-3 font-mono text-xs font-bold tabular-nums text-slate-900 whitespace-nowrap">
+                      <td
+                        className={`py-3 px-2.5 font-mono text-xs font-bold tabular-nums whitespace-nowrap align-top ${expToneCls}`}
+                      >
                         {formatViDate(item.expDate)}
                       </td>
-                      <td className="py-3 px-3 text-xs text-slate-700">
+                      <td className="py-3 px-3 text-xs text-slate-700 leading-snug align-top">
                         {item.returnPolicy || '—'}
                       </td>
-                      <td className="py-3 px-3 text-xs max-w-xs">
+                      <td className="py-3 px-3 text-xs align-top space-y-0.5">
                         <p className={alert.cls}>{alert.label}</p>
                         {alert.subLabel && (
-                          <p className="text-[11px] text-slate-600 mt-0.5">{alert.subLabel}</p>
+                          <p className="text-[11px] text-slate-600 leading-snug">{alert.subLabel}</p>
+                        )}
+                        {matchedPol?.category && (
+                          <p className="text-[11px] text-slate-600 leading-snug">
+                            Ngành hàng NCC: {matchedPol.category}
+                          </p>
                         )}
                         {item.note && (
-                          <p className="text-slate-600 mt-0.5 italic">Ghi chú: {item.note}</p>
+                          <p className="text-slate-700 italic leading-snug">
+                            Ghi chú: {item.note}
+                          </p>
                         )}
                       </td>
-                      <td className="py-3 px-3 text-xs font-semibold text-slate-800 whitespace-nowrap">
+                      <td className="py-3 px-2.5 text-xs font-semibold text-slate-800 whitespace-nowrap align-top">
                         {extractShortStaffName(item.ptCode) || '—'}
                       </td>
-                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <td className="py-3 px-3 text-center whitespace-nowrap align-top">
                         <button
                           type="button"
                           onClick={() => startEditItem(item)}
-                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-blue-200 bg-blue-50 text-xs font-medium text-blue-700 hover:bg-blue-100 inline-flex items-center gap-1"
+                          title="Điều chỉnh thông tin & số lượng"
+                          aria-label="Điều chỉnh"
+                          className="h-8 w-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center"
                         >
-                          <Pencil className="h-3.5 w-3.5" />
-                          <span>Điều chỉnh</span>
+                          <Pencil className="h-4 w-4" />
                         </button>
                       </td>
                     </tr>
@@ -1299,12 +1837,21 @@ export function ExpiryControlTab({
                 item.warnMonthsBefore,
                 item.returnPolicy
               );
+              const matchedPol = lookupPolicyBySupplier(
+                item.supplierSystemName,
+                item.productName
+              );
               const effStatus = resolveEffectiveItemStatus(item);
-              const isBusy = updatingRowId === item.id;
+              const alertBoxCls =
+                alert.code === 'expired'
+                  ? 'border-red-200 bg-red-50/70'
+                  : alert.code === 'return_due' || alert.code === 'soon'
+                    ? 'border-amber-200 bg-amber-50/70'
+                    : 'border-emerald-200 bg-emerald-50/50';
               return (
                 <div key={item.id} className="p-4 space-y-2.5 text-[15px]">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
                       {canDelete && (
                         <input
                           type="checkbox"
@@ -1339,66 +1886,63 @@ export function ExpiryControlTab({
                     <button
                       type="button"
                       onClick={() => startEditItem(item)}
-                      className="min-h-[36px] px-3 py-1 rounded-lg border border-blue-200 bg-blue-50 text-xs font-semibold text-blue-700 hover:bg-blue-100 inline-flex items-center gap-1 shrink-0"
+                      title="Điều chỉnh thông tin & số lượng"
+                      aria-label="Điều chỉnh"
+                      className="h-9 w-9 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center shrink-0"
                     >
-                      <Pencil className="h-3.5 w-3.5" />
-                      <span>Điều chỉnh</span>
+                      <Pencil className="h-4 w-4" />
                     </button>
                   </div>
 
-                  <p className="font-bold text-slate-900 leading-snug">{item.productName}</p>
+                  <div>
+                    <p className="font-bold text-slate-900 leading-snug">
+                      {item.productName || '—'}
+                    </p>
+                    <p className="font-mono text-xs text-slate-500 mt-0.5">
+                      Mã vạch: {item.barcode || '—'}
+                    </p>
+                  </div>
 
-                  <div className="rounded-lg bg-slate-50 p-3 space-y-1.5 text-sm">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-500">NCC HT:</span>
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 space-y-2 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-slate-500 shrink-0">Tên NCC HT:</span>
                       <span className="font-semibold text-slate-900 text-right">
                         {item.supplierSystemName || '—'}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-500">ĐVT · Số lượng:</span>
-                      <div className="inline-flex items-center gap-2">
-                        <span className="text-slate-700">{item.unit || '—'}</span>
-                        <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-1 py-0.5">
-                          <button
-                            type="button"
-                            disabled={isBusy || item.quantity <= 0}
-                            onClick={() =>
-                              void handleInlineQtyStatusUpdate(item, item.quantity - 1)
-                            }
-                            aria-label="Giảm số lượng"
-                            className="h-7 w-7 rounded flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                          >
-                            <Minus className="h-3.5 w-3.5" />
-                          </button>
-                          <span className="min-w-[26px] text-center font-mono font-bold tabular-nums text-slate-900">
-                            {item.quantity}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() =>
-                              void handleInlineQtyStatusUpdate(item, item.quantity + 1)
-                            }
-                            aria-label="Tăng số lượng"
-                            className="h-7 w-7 rounded flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                          >
-                            <Plus className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
+                    <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-200/70">
+                      <div>
+                        <span className="text-slate-500 block">ĐVT</span>
+                        <span className="font-semibold text-slate-800">{item.unit || '—'}</span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-slate-500 block">Số lượng</span>
+                        <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
+                          {item.quantity}
+                        </span>
                       </div>
                     </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-500">NSX / HSD:</span>
-                      <span className="font-mono font-bold text-slate-900 tabular-nums">
-                        {formatViDate(item.mfgDate)} → {formatViDate(item.expDate)}
+                    <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-200/70">
+                      <div>
+                        <span className="text-slate-500 block">NSX</span>
+                        <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                          {formatViDate(item.mfgDate)}
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-slate-500 block">HSD</span>
+                        <span className="font-mono font-bold text-slate-900 tabular-nums">
+                          {formatViDate(item.expDate)}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-start justify-between gap-2 pt-1 border-t border-slate-200/70">
+                      <span className="text-slate-500 shrink-0">Đổi trả SP:</span>
+                      <span className="font-medium text-slate-800 text-right">
+                        {item.returnPolicy || '—'}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-500">Chính sách đổi trả:</span>
-                      <span className="text-slate-800 text-right">{item.returnPolicy || '—'}</span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
                       <span className="text-slate-500">Người PT:</span>
                       <span className="font-semibold text-slate-900">
                         {extractShortStaffName(item.ptCode) || '—'}
@@ -1406,10 +1950,15 @@ export function ExpiryControlTab({
                     </div>
                   </div>
 
-                  <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm space-y-0.5">
-                    <p className={alert.cls}>{alert.label}</p>
-                    {alert.subLabel && <p className="text-xs text-slate-600">{alert.subLabel}</p>}
-                    {item.note && <p className="text-xs text-slate-600">Ghi chú: {item.note}</p>}
+                  <div className={`rounded-xl border px-3 py-2 text-xs space-y-0.5 ${alertBoxCls}`}>
+                    <p className={`text-sm ${alert.cls}`}>{alert.label}</p>
+                    {alert.subLabel && <p className="text-slate-700">{alert.subLabel}</p>}
+                    {matchedPol?.category && (
+                      <p className="text-slate-600">Ngành hàng NCC: {matchedPol.category}</p>
+                    )}
+                    {item.note && (
+                      <p className="text-slate-700 italic">Ghi chú: {item.note}</p>
+                    )}
                   </div>
                 </div>
               );
@@ -1486,6 +2035,21 @@ export function ExpiryControlTab({
         }}
         onCancel={() => {
           if (!deletingAll) setConfirmDeleteAll(false);
+        }}
+      />
+      <ExportPreviewModal
+        open={previewState.open}
+        mode={previewState.mode}
+        spec={previewState.spec}
+        initialOrientation={exportOrientation}
+        onClose={() => setPreviewState((p) => ({ ...p, open: false }))}
+        onNotify={onNotify}
+        onExportCompleted={(fileName, count, mode) => {
+          onLogActivity(
+            'export',
+            fileName,
+            `Xuất ${mode === 'image' ? 'ảnh' : 'PDF'} HSD (${count} dòng)`
+          );
         }}
       />
     </div>

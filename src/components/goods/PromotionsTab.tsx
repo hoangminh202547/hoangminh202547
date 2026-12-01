@@ -22,7 +22,8 @@ import {
   parseTrailingBadgeB,
   readExcelSheetRows,
 } from '../../lib/excel';
-import { exportTableToPdf, exportTableToPng, type ExportOrientation } from '../../lib/media';
+import type { ExportOrientation } from '../../lib/media';
+import type { StructuredExportSpec } from '../../lib/exportEngine';
 import { extractShortStaffName } from '../../lib/permissions';
 import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
 import {
@@ -34,6 +35,7 @@ import {
   fetchAllPromotionsForSync,
   fetchAuthorizedStaffOptions,
   fetchPromotionsPage,
+  lookupCatalogItemDirect,
   upsertPromotionItem,
   useScopedRealtime,
   type AuthorizedStaffOption,
@@ -45,6 +47,7 @@ import type {
   PromotionItem,
 } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { ExportPreviewModal, type ExportPreviewMode } from '../ExportPreviewModal';
 import { ExportToolbar } from '../ExportToolbar';
 import { PaginationBar } from '../PaginationBar';
 
@@ -55,6 +58,9 @@ interface PromotionsTabProps {
   canEdit: boolean;
   canDelete: boolean;
   canExport: boolean;
+  canExportImage?: boolean;
+  canExportPdf?: boolean;
+  canExportExcel?: boolean;
   autoResetIdle: boolean;
   defaultPageSize: 20 | 50 | 100;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
@@ -65,16 +71,29 @@ interface PromotionsTabProps {
   ) => void;
 }
 
+function normalizePromoLookupKey(val: string | undefined | null): string {
+  return (val || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function calcPromoPrice(regularPrice: number, discountRate: number): number {
+  const rate = Math.max(0, Math.min(100, Number(discountRate) || 0));
+  return Math.round(Math.max(0, Number(regularPrice) || 0) * (1 - rate / 100));
+}
+
 interface PromoSyncUpdateItem {
   id: string;
   productCode: string;
+  barcode: string;
   productName: string;
+  hasBBadge: boolean;
+  unit: string;
   expDate: string;
   oldDiscountRate: number;
   discountRate: number;
   quantity: number;
   ptCode: string;
   regularPrice: number;
+  promoPrice: number;
 }
 
 interface PromoSyncPreview {
@@ -92,6 +111,9 @@ export function PromotionsTab({
   canEdit,
   canDelete,
   canExport,
+  canExportImage = canExport,
+  canExportPdf = canExport,
+  canExportExcel = canExport,
   autoResetIdle,
   defaultPageSize,
   onNotify,
@@ -110,11 +132,16 @@ export function PromotionsTab({
 
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 380);
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'active' | 'scheduled' | 'ended'>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'active' | 'scheduled' | 'ended'>('active');
   const [bBadgeFilter, setBBadgeFilter] = useState<'ALL' | 'YES' | 'NO'>('ALL');
 
   const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
   const [exporting, setExporting] = useState(false);
+  const [previewState, setPreviewState] = useState<{
+    open: boolean;
+    mode: ExportPreviewMode;
+    spec: StructuredExportSpec | null;
+  }>({ open: false, mode: 'image', spec: null });
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -150,13 +177,13 @@ export function PromotionsTab({
   useEffect(() => {
     if (!autoResetIdle) return;
     const hasFilter =
-      search.trim() !== '' || statusFilter !== 'ALL' || bBadgeFilter !== 'ALL';
+      search.trim() !== '' || statusFilter !== 'active' || bBadgeFilter !== 'ALL';
     if (!hasFilter) return;
 
     const timer = window.setInterval(() => {
       if (Date.now() - lastInteractionRef.current > 60_000) {
         setSearch('');
-        setStatusFilter('ALL');
+        setStatusFilter('active');
         setBBadgeFilter('ALL');
         setPage(1);
       }
@@ -164,26 +191,67 @@ export function PromotionsTab({
     return () => window.clearInterval(timer);
   }, [autoResetIdle, search, statusFilter, bBadgeFilter]);
 
+  const latestCodeInputRef = useRef('');
+  const codeLookupTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
+    return () => {
+      if (codeLookupTimerRef.current) window.clearTimeout(codeLookupTimerRef.current);
+    };
+  }, []);
+
+  const loadAuxCaches = useCallback(async () => {
     if (!client) return;
-    void Promise.all([
+    const [cats, staff] = await Promise.all([
       fetchAllCatalogForCache(client),
       fetchAuthorizedStaffOptions(client, authorizedMembers),
-    ]).then(([cats, staff]) => {
-      setCatalogCache(cats);
-      setStaffOptions(staff);
-    });
+    ]);
+    setCatalogCache(cats);
+    setStaffOptions(staff);
   }, [client, authorizedMembers]);
+
+  useEffect(() => {
+    void loadAuxCaches();
+  }, [loadAuxCaches]);
 
   const catalogMaps = useMemo(() => {
     const byCode = new Map<string, ProductCatalogItem>();
     const byBarcode = new Map<string, ProductCatalogItem>();
     for (const c of catalogCache) {
-      if (c.productCode) byCode.set(c.productCode.trim().toLowerCase(), c);
-      if (c.barcode) byBarcode.set(c.barcode.trim(), c);
+      const codeKey = normalizePromoLookupKey(c.productCode);
+      const barKey = normalizePromoLookupKey(c.barcode);
+      if (codeKey) byCode.set(codeKey, c);
+      if (barKey) byBarcode.set(barKey, c);
     }
     return { byCode, byBarcode };
   }, [catalogCache]);
+
+  const resolveLivePromotionRow = useCallback(
+    (item: PromotionItem): PromotionItem => {
+      const cat =
+        catalogMaps.byCode.get(normalizePromoLookupKey(item.productCode)) ||
+        (item.barcode
+          ? catalogMaps.byBarcode.get(normalizePromoLookupKey(item.barcode))
+          : undefined);
+      if (!cat) return item;
+
+      const liveRegularPrice = cat.price > 0 ? cat.price : item.regularPrice;
+      const livePromoPrice = calcPromoPrice(liveRegularPrice, item.discountRate);
+      return {
+        ...item,
+        barcode: cat.barcode || item.barcode,
+        unit: cat.unit || item.unit,
+        regularPrice: liveRegularPrice,
+        promoPrice: livePromoPrice,
+      };
+    },
+    [catalogMaps]
+  );
+
+  const visibleRows = useMemo(
+    () => rows.map((r) => resolveLivePromotionRow(r)),
+    [rows, resolveLivePromotionRow]
+  );
 
   const staffNameOptions = useMemo(() => {
     const uniq = new Set<string>();
@@ -222,11 +290,14 @@ export function PromotionsTab({
     void loadRows();
   }, [loadRows]);
 
-  useScopedRealtime(client, Boolean(client), ['promotions'], () => {
+  useScopedRealtime(client, Boolean(client), ['promotions', 'product_catalog'], () => {
+    void loadAuxCaches();
     void loadRows();
   });
 
   const resetForm = () => {
+    if (codeLookupTimerRef.current) window.clearTimeout(codeLookupTimerRef.current);
+    latestCodeInputRef.current = '';
     setEditingId(null);
     setForm({
       productCode: '',
@@ -244,9 +315,16 @@ export function PromotionsTab({
 
   const handleCodeLookup = (codeVal: string) => {
     setForm((p) => ({ ...p, productCode: codeVal }));
-    const cat =
-      catalogMaps.byCode.get(codeVal.trim().toLowerCase()) ||
-      catalogMaps.byBarcode.get(codeVal.trim());
+    latestCodeInputRef.current = codeVal;
+    if (codeLookupTimerRef.current) {
+      window.clearTimeout(codeLookupTimerRef.current);
+      codeLookupTimerRef.current = null;
+    }
+
+    const key = normalizePromoLookupKey(codeVal);
+    if (!key) return;
+
+    const cat = catalogMaps.byCode.get(key) || catalogMaps.byBarcode.get(key);
     if (cat) {
       setForm((p) => ({
         ...p,
@@ -256,10 +334,31 @@ export function PromotionsTab({
         unit: cat.unit || p.unit,
         regularPrice: cat.price > 0 ? cat.price : p.regularPrice,
       }));
+      return;
     }
+
+    if (!client) return;
+    codeLookupTimerRef.current = window.setTimeout(() => {
+      void (async () => {
+        const directCat = await lookupCatalogItemDirect(client, codeVal.trim());
+        if (!directCat || latestCodeInputRef.current !== codeVal) return;
+        setCatalogCache((prev) =>
+          prev.some((c) => c.id === directCat.id) ? prev : [...prev, directCat]
+        );
+        setForm((p) => ({
+          ...p,
+          productCode: directCat.productCode,
+          barcode: directCat.barcode,
+          rawName: directCat.name,
+          unit: directCat.unit || p.unit,
+          regularPrice: directCat.price > 0 ? directCat.price : p.regularPrice,
+        }));
+      })();
+    }, 220);
   };
 
-  const startEditItem = (item: PromotionItem) => {
+  const startEditItem = (rawItem: PromotionItem) => {
+    const item = resolveLivePromotionRow(rawItem);
     setEditingId(item.id);
     setForm({
       productCode: item.productCode,
@@ -365,14 +464,30 @@ export function PromotionsTab({
       const resolve = buildColumnIndexResolver(sheet[0]);
       const codeCol = resolve([/^ma hang$/, /product.?code|sku/], 1);
       const barcodeCol = resolve([/^ma vach$/, /barcode/], -1);
-      const nameCol = resolve([/^ten hang/, /ten sp|product.?name/], -1);
+      const nameCol = resolve([/^ten hang/, /ten sp|ten san pham|product.?name/], -1);
       const badgeCol = resolve([/bieu tuong|badge/], -1);
       const unitCol = resolve([/^dvt$/, /don vi|^unit$/], -1);
-      const expCol = resolve([/^hsd$/, /han su dung|exp/], 2);
-      const qtyCol = resolve([/^so luong$/, /^sl$/, /quantity|qty/], 3);
-      const rateCol = resolve([/ty le km|khuyen mai|% km|discount/], 4);
+      const expCol = resolve([/^hsd$/, /han su dung|exp/], nameCol === 2 ? 3 : 2);
+      const qtyCol = resolve([/^so luong$/, /^sl$/, /quantity|qty/], nameCol === 2 ? 4 : 3);
+      const rateCol = resolve([/ty le km|khuyen mai|% km|discount/], nameCol === 2 ? 5 : 4);
       const priceCol = resolve([/gia ban|gia goc|regular.?price/], -1);
-      const ptCol = resolve([/nguoi pt|phu trach|pt/], 5);
+      const ptCol = resolve([/nguoi pt|phu trach|pt/], nameCol === 2 ? 6 : 5);
+
+      let latestCatalogList = catalogCache;
+      if (latestCatalogList.length === 0) {
+        latestCatalogList = await fetchAllCatalogForCache(client);
+        if (latestCatalogList.length > 0) {
+          setCatalogCache(latestCatalogList);
+        }
+      }
+      const syncCatalogByCode = new Map<string, ProductCatalogItem>();
+      const syncCatalogByBarcode = new Map<string, ProductCatalogItem>();
+      for (const c of latestCatalogList) {
+        const ck = normalizePromoLookupKey(c.productCode);
+        const bk = normalizePromoLookupKey(c.barcode);
+        if (ck) syncCatalogByCode.set(ck, c);
+        if (bk) syncCatalogByBarcode.set(bk, c);
+      }
 
       const syncRes = await fetchAllPromotionsForSync(client);
       if (syncRes.error) {
@@ -382,7 +497,7 @@ export function PromotionsTab({
 
       const existingByCode = new Map<string, PromotionItem[]>();
       for (const p of syncRes.rows) {
-        const key = p.productCode.trim().toLowerCase();
+        const key = normalizePromoLookupKey(p.productCode);
         const list = existingByCode.get(key) || [];
         list.push(p);
         existingByCode.set(key, list);
@@ -400,9 +515,18 @@ export function PromotionsTab({
         if (!rawCode) continue;
         totalRows += 1;
 
-        const cat =
-          catalogMaps.byCode.get(rawCode.toLowerCase()) ||
-          catalogMaps.byBarcode.get(rawCode);
+        const codeKey = normalizePromoLookupKey(rawCode);
+        let cat = syncCatalogByCode.get(codeKey) || syncCatalogByBarcode.get(codeKey);
+        if (!cat) {
+          const directCat = await lookupCatalogItemDirect(client, rawCode);
+          if (directCat) {
+            cat = directCat;
+            syncCatalogByCode.set(normalizePromoLookupKey(directCat.productCode), directCat);
+            if (directCat.barcode) {
+              syncCatalogByBarcode.set(normalizePromoLookupKey(directCat.barcode), directCat);
+            }
+          }
+        }
         const code = cat?.productCode || rawCode;
 
         const excelBarcode = barcodeCol >= 0 ? normalizeCellString(r[barcodeCol]) : '';
@@ -423,14 +547,15 @@ export function PromotionsTab({
         const parsed = parseTrailingBadgeB(combinedRawName);
         const hasBBadge =
           parsed.hasBBadge || excelBadge.trim().toUpperCase() === 'B';
-        const barcode = excelBarcode || cat?.barcode || '';
-        const unit = excelUnit || cat?.unit || 'Hộp';
-        const regularPrice = excelPrice > 0 ? excelPrice : cat?.price || 0;
+        const barcode = cat?.barcode || excelBarcode || '';
+        const unit = cat?.unit || excelUnit || 'Hộp';
+        const catalogPrice = cat && cat.price > 0 ? cat.price : 0;
+        const regularPrice = catalogPrice > 0 ? catalogPrice : excelPrice;
 
-        const sameCodeRows = existingByCode.get(code.toLowerCase()) || [];
+        const sameCodeRows = existingByCode.get(normalizePromoLookupKey(code)) || [];
         if (sameCodeRows.length === 0) {
           // New product code not yet in Promotions -> add as Đang áp dụng
-          const insKey = `${code.toLowerCase()}|${expDate}|${discountRate}`;
+          const insKey = `${normalizePromoLookupKey(code)}|${expDate}|${discountRate}`;
           if (!queuedInsertKeys.has(insKey)) {
             queuedInsertKeys.add(insKey);
             toInsert.push({
@@ -456,7 +581,7 @@ export function PromotionsTab({
         const sameExpRow = sameCodeRows.find((p) => p.expDate === expDate);
         if (!sameExpRow) {
           // Product code exists, but with a DIFFERENT HSD -> insert as new active row
-          const insKey = `${code.toLowerCase()}|${expDate}|${discountRate}`;
+          const insKey = `${normalizePromoLookupKey(code)}|${expDate}|${discountRate}`;
           if (!queuedInsertKeys.has(insKey)) {
             queuedInsertKeys.add(insKey);
             toInsert.push({
@@ -489,16 +614,22 @@ export function PromotionsTab({
           );
           if (!collides && !queuedUpdateIds.has(sameExpRow.id)) {
             queuedUpdateIds.add(sameExpRow.id);
+            const finalRegularPrice =
+              regularPrice > 0 ? regularPrice : sameExpRow.regularPrice;
             toUpdate.push({
               id: sameExpRow.id,
               productCode: sameExpRow.productCode,
-              productName: sameExpRow.productName || parsed.cleanName,
+              barcode: barcode || sameExpRow.barcode,
+              productName: parsed.cleanName || sameExpRow.productName,
+              hasBBadge: hasBBadge || sameExpRow.hasBBadge,
+              unit: unit || sameExpRow.unit,
               expDate,
               oldDiscountRate: sameExpRow.discountRate,
               discountRate,
               quantity,
               ptCode,
-              regularPrice: regularPrice || sameExpRow.regularPrice,
+              regularPrice: finalRegularPrice,
+              promoPrice: calcPromoPrice(finalRegularPrice, discountRate),
             });
           } else {
             skippedCount += 1;
@@ -559,41 +690,12 @@ export function PromotionsTab({
     form.regularPrice * (1 - Math.max(0, Math.min(100, form.discountRate)) / 100)
   );
 
-  const exportColumns = [
-    { header: 'STT', width: 38, align: 'center' as const },
-    { header: 'Mã hàng', width: 82 },
-    { header: 'Tên hàng', width: 195 },
-    { header: 'ĐVT', width: 48 },
-    { header: 'HSD', width: 78 },
-    { header: 'SL', width: 42, align: 'right' as const },
-    { header: 'KM %', width: 52, align: 'right' as const },
-    { header: 'Giá bán', width: 82, align: 'right' as const },
-    { header: 'Giá KM', width: 82, align: 'right' as const },
-    { header: 'Người PT', width: 72 },
-    { header: 'Trạng thái', width: 85 },
-  ];
-
-  const buildExportValues = (items: PromotionItem[]) =>
-    items.map((r, idx) => [
-      idx + 1,
-      r.productCode,
-      r.hasBBadge ? `${r.productName} [B]` : r.productName,
-      r.unit,
-      formatViDate(r.expDate),
-      r.quantity,
-      `${r.discountRate}%`,
-      r.regularPrice.toLocaleString('vi-VN'),
-      r.promoPrice.toLocaleString('vi-VN'),
-      extractShortStaffName(r.ptCode) || '—',
-      r.status === 'active'
-        ? 'Đang áp dụng'
-        : r.status === 'scheduled'
-          ? 'Sắp diễn ra'
-          : 'Đã kết thúc',
-    ]);
-
   const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
     if (!client) return;
+    if (format === 'png' && !canExportImage) return;
+    if (format === 'pdf' && !canExportPdf) return;
+    if (format === 'excel' && !canExportExcel) return;
+
     setExporting(true);
     try {
       const res = await fetchAllPromotionsForExport(client, {
@@ -610,42 +712,128 @@ export function PromotionsTab({
         return;
       }
 
-      const stamp = formatYmd(new Date());
-      if (format === 'png') {
-        const f = `KhuyenMai_${stamp}.png`;
-        await exportTableToPng(
-          'CHƯƠNG TRÌNH KHUYẾN MÃI',
-          `Giá KM = Giá bán × (1 - %/100) · Tổng ${res.rows.length} dòng theo bộ lọc`,
-          exportColumns,
-          buildExportValues(res.rows),
-          f,
-          exportOrientation
-        );
-        onNotify('success', `Đã xuất ảnh ${f} (${res.rows.length} dòng)`);
-        onLogActivity('export', f, `Xuất ảnh Khuyến mãi (${res.rows.length} dòng)`);
-      } else if (format === 'pdf') {
-        const f = `KhuyenMai_${stamp}.pdf`;
-        await exportTableToPdf(
-          'CHƯƠNG TRÌNH KHUYẾN MÃI',
-          `Giá KM = Giá bán × (1 - %/100) · Tổng ${res.rows.length} dòng theo bộ lọc`,
-          exportColumns,
-          buildExportValues(res.rows),
-          f,
-          exportOrientation
-        );
-        onNotify('success', `Đã xuất PDF ${f} (${res.rows.length} dòng)`);
-        onLogActivity('export', f, `Xuất PDF Khuyến mãi (${res.rows.length} dòng)`);
-      } else {
-        const f = await exportPromotionsToExcel(res.rows, exportOrientation);
-        onNotify('success', `Đã xuất ${f} (${res.rows.length} dòng)`);
-        onLogActivity('export', f, `Xuất Excel Khuyến mãi (${res.rows.length} dòng)`);
+      const exportList = res.rows.map((r) => resolveLivePromotionRow(r));
+
+      if (format === 'excel') {
+        const f = await exportPromotionsToExcel(exportList, exportOrientation);
+        onNotify('success', `Đã xuất ${f} (${exportList.length} dòng)`);
+        onLogActivity('export', f, `Xuất Excel Khuyến mãi (${exportList.length} dòng)`);
+        return;
       }
+
+      let activeCount = 0;
+      let scheduledCount = 0;
+      let endedCount = 0;
+
+      const exportRows: StructuredExportSpec['rows'] = exportList.map((r, idx) => {
+        if (r.status === 'active') activeCount += 1;
+        else if (r.status === 'scheduled') scheduledCount += 1;
+        else endedCount += 1;
+
+        const isEnded = r.status === 'ended';
+        const statusBadge =
+          r.status === 'active'
+            ? { label: 'Đang áp dụng', tone: 'emerald' as const }
+            : r.status === 'scheduled'
+              ? { label: 'Sắp diễn ra', tone: 'blue' as const }
+              : { label: 'Đã kết thúc', tone: 'slate' as const };
+
+        return {
+          meta: {
+            tone: isEnded ? 'muted' : 'default',
+            strikethrough: isEnded,
+            mobileTitle: `${r.productCode} · ${r.productName}`,
+            badge: statusBadge,
+          },
+          cells: [
+            idx + 1,
+            {
+              text: r.productCode,
+              subText: r.barcode || undefined,
+            },
+            {
+              text: r.productName,
+              badge: r.hasBBadge ? { label: 'Biểu tượng B', tone: 'amber' } : undefined,
+            },
+            r.unit || '—',
+            formatViDate(r.expDate),
+            r.quantity,
+            {
+              text: `${r.discountRate}%`,
+              textTone: isEnded ? 'muted' : 'default',
+            },
+            {
+              text: r.regularPrice.toLocaleString('vi-VN'),
+              strikethrough: true,
+              textTone: 'muted',
+            },
+            {
+              text: r.promoPrice.toLocaleString('vi-VN'),
+              textTone: isEnded ? 'muted' : 'success',
+            },
+            extractShortStaffName(r.ptCode) || '—',
+            {
+              text: '',
+              badge: statusBadge,
+            },
+          ],
+        };
+      });
+
+      const statusText =
+        statusFilter === 'active'
+          ? 'Đang áp dụng'
+          : statusFilter === 'scheduled'
+            ? 'Sắp diễn ra'
+            : statusFilter === 'ended'
+              ? 'Đã kết thúc'
+              : 'Mọi trạng thái';
+
+      const spec: StructuredExportSpec = {
+        title: 'CHƯƠNG TRÌNH KHUYẾN MÃI',
+        subtitle: `Trạng thái: ${statusText} · Giá KM = Giá bán × (1 - %/100) · Tổng ${res.rows.length} dòng`,
+        fileBaseName: 'chuong-trinh-khuyen-mai',
+        summaryChips: [
+          { label: 'Tổng dòng', value: String(res.rows.length), tone: 'blue' },
+          { label: 'Đang áp dụng', value: String(activeCount), tone: 'emerald' },
+          ...(scheduledCount > 0
+            ? [{ label: 'Sắp diễn ra', value: String(scheduledCount), tone: 'blue' as const }]
+            : []),
+          ...(endedCount > 0
+            ? [{ label: 'Đã kết thúc', value: String(endedCount), tone: 'slate' as const }]
+            : []),
+        ],
+        columns: [
+          { header: 'STT', width: 38, align: 'center' },
+          { header: 'Mã hàng', width: 92 },
+          { header: 'Tên hàng', width: 195 },
+          { header: 'ĐVT', width: 48 },
+          { header: 'HSD', width: 78 },
+          { header: 'SL', width: 42, align: 'right' },
+          { header: 'KM %', width: 52, align: 'right' },
+          { header: 'Giá bán', width: 82, align: 'right' },
+          { header: 'Giá KM', width: 82, align: 'right' },
+          { header: 'Người PT', width: 72 },
+          { header: 'Trạng thái', width: 92, align: 'center' },
+        ],
+        rows: exportRows,
+        footerNote: `Chương trình khuyến mãi · ${res.rows.length} sản phẩm`,
+      };
+
+      setPreviewState({
+        open: true,
+        mode: format === 'png' ? 'image' : 'pdf',
+        spec,
+      });
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Lỗi xuất dữ liệu khuyến mãi.');
     } finally {
       setExporting(false);
     }
   };
+
+  const canShowAnyExport =
+    canExport && (canExportImage || canExportPdf || canExportExcel);
 
   return (
     <div className="space-y-4" onMouseMove={markInteraction} onKeyDown={markInteraction}>
@@ -707,13 +895,13 @@ export function PromotionsTab({
             )}
           </div>
 
-          {canExport && (
+          {canShowAnyExport && (
             <ExportToolbar
               orientation={exportOrientation}
               onChangeOrientation={setExportOrientation}
-              onExportPng={() => void handleFullExport('png')}
-              onExportPdf={() => void handleFullExport('pdf')}
-              onExportExcel={() => void handleFullExport('excel')}
+              onExportPng={canExportImage ? () => void handleFullExport('png') : undefined}
+              onExportPdf={canExportPdf ? () => void handleFullExport('pdf') : undefined}
+              onExportExcel={canExportExcel ? () => void handleFullExport('excel') : undefined}
               busy={exporting}
               disabled={total === 0}
               compact
@@ -801,92 +989,215 @@ export function PromotionsTab({
 
             {(promoSyncPreview.toInsert.length > 0 || promoSyncPreview.toUpdate.length > 0) && (
               <>
-                <div className="hidden md:block max-h-60 overflow-y-auto bg-white border border-slate-200 rounded-lg">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                        <th className="py-2 px-3">Thao tác</th>
-                        <th className="py-2 px-3">Mã hàng</th>
-                        <th className="py-2 px-3">Tên hàng</th>
-                        <th className="py-2 px-3">HSD</th>
-                        <th className="py-2 px-3 text-right">Tỷ lệ KM</th>
-                        <th className="py-2 px-3 text-right">SL</th>
-                        <th className="py-2 px-3">Người PT</th>
+                <div className="hidden md:block max-h-80 overflow-auto bg-white border border-slate-200 rounded-lg">
+                  <table className="w-full min-w-[980px] text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-slate-50 z-10">
+                      <tr className="border-b border-slate-200 text-slate-600 font-semibold">
+                        <th className="py-2 px-3 whitespace-nowrap">Thao tác</th>
+                        <th className="py-2 px-3 whitespace-nowrap">Mã hàng</th>
+                        <th className="py-2 px-3 whitespace-nowrap">Mã vạch</th>
+                        <th className="py-2 px-3 min-w-[180px]">Tên hàng</th>
+                        <th className="py-2 px-3 text-right whitespace-nowrap">SL</th>
+                        <th className="py-2 px-3 whitespace-nowrap">HSD</th>
+                        <th className="py-2 px-3 text-right whitespace-nowrap">Tỷ lệ KM</th>
+                        <th className="py-2 px-3 text-right whitespace-nowrap">Giá bán</th>
+                        <th className="py-2 px-3 text-right whitespace-nowrap">Giá KM</th>
+                        <th className="py-2 px-3 whitespace-nowrap">Người PT</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {promoSyncPreview.toInsert.slice(0, 60).map((ins, i) => (
-                        <tr key={`ins-${i}`}>
-                          <td className="py-2 px-3 font-semibold text-emerald-700 whitespace-nowrap">
-                            + Thêm mới (Đang áp dụng)
-                          </td>
-                          <td className="py-2 px-3 font-mono font-bold text-slate-900">
-                            {ins.productCode}
-                          </td>
-                          <td className="py-2 px-3 text-slate-800">{ins.productName}</td>
-                          <td className="py-2 px-3 font-mono tabular-nums">
-                            {formatViDate(ins.expDate)}
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono font-bold text-emerald-700">
-                            {ins.discountRate}%
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums">
-                            {ins.quantity}
-                          </td>
-                          <td className="py-2 px-3">{ins.ptCode}</td>
-                        </tr>
-                      ))}
-                      {promoSyncPreview.toUpdate.slice(0, 60).map((upd) => (
-                        <tr key={`upd-${upd.id}`}>
+                      {promoSyncPreview.toInsert.map((ins, i) => {
+                        const insPromoPrice = calcPromoPrice(
+                          ins.regularPrice,
+                          ins.discountRate
+                        );
+                        return (
+                          <tr key={`ins-${i}`} className="hover:bg-emerald-50/30">
+                            <td className="py-2 px-3 font-semibold text-emerald-700 whitespace-nowrap">
+                              + Thêm mới
+                            </td>
+                            <td className="py-2 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
+                              {ins.productCode}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">
+                              {ins.barcode || '—'}
+                            </td>
+                            <td className="py-2 px-3 text-slate-800 font-medium">
+                              <span>{ins.productName}</span>
+                              {ins.hasBBadge && (
+                                <span className="ml-1 inline-flex items-center justify-center h-4 min-w-[16px] px-1 rounded bg-amber-100 border border-amber-300 text-[10px] font-bold text-amber-900">
+                                  B
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                              {ins.quantity}
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums whitespace-nowrap">
+                              {formatViDate(ins.expDate)}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono font-bold text-emerald-700 whitespace-nowrap">
+                              {ins.discountRate}%
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-500 line-through whitespace-nowrap">
+                              {ins.regularPrice.toLocaleString('vi-VN')} đ
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">
+                              {insPromoPrice.toLocaleString('vi-VN')} đ
+                            </td>
+                            <td className="py-2 px-3 font-semibold text-slate-800 whitespace-nowrap">
+                              {extractShortStaffName(ins.ptCode) || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {promoSyncPreview.toUpdate.map((upd) => (
+                        <tr key={`upd-${upd.id}`} className="hover:bg-blue-50/30">
                           <td className="py-2 px-3 font-semibold text-blue-700 whitespace-nowrap">
                             ~ Cập nhật % KM
                           </td>
-                          <td className="py-2 px-3 font-mono font-bold text-slate-900">
+                          <td className="py-2 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
                             {upd.productCode}
                           </td>
-                          <td className="py-2 px-3 text-slate-800">{upd.productName}</td>
-                          <td className="py-2 px-3 font-mono tabular-nums">
+                          <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">
+                            {upd.barcode || '—'}
+                          </td>
+                          <td className="py-2 px-3 text-slate-800 font-medium">
+                            <span>{upd.productName}</span>
+                            {upd.hasBBadge && (
+                              <span className="ml-1 inline-flex items-center justify-center h-4 min-w-[16px] px-1 rounded bg-amber-100 border border-amber-300 text-[10px] font-bold text-amber-900">
+                                B
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            {upd.quantity}
+                          </td>
+                          <td className="py-2 px-3 font-mono tabular-nums whitespace-nowrap">
                             {formatViDate(upd.expDate)}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono">
+                          <td className="py-2 px-3 text-right font-mono whitespace-nowrap">
                             <span className="text-slate-400 line-through mr-1">
                               {upd.oldDiscountRate}%
                             </span>
                             <span className="font-bold text-blue-700">{upd.discountRate}%</span>
                           </td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums">
-                            {upd.quantity}
+                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-500 line-through whitespace-nowrap">
+                            {upd.regularPrice.toLocaleString('vi-VN')} đ
                           </td>
-                          <td className="py-2 px-3">{upd.ptCode}</td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">
+                            {upd.promoPrice.toLocaleString('vi-VN')} đ
+                          </td>
+                          <td className="py-2 px-3 font-semibold text-slate-800 whitespace-nowrap">
+                            {extractShortStaffName(upd.ptCode) || '—'}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
 
-                <div className="md:hidden space-y-2 max-h-60 overflow-y-auto">
-                  {promoSyncPreview.toInsert.slice(0, 20).map((ins, i) => (
-                    <div key={`m-ins-${i}`} className="bg-white border border-slate-200 rounded-lg p-3 text-xs space-y-1">
-                      <div className="flex justify-between font-bold">
-                        <span className="text-emerald-700">+ Thêm mới</span>
-                        <span className="font-mono">{ins.productCode}</span>
+                <div className="md:hidden space-y-2 max-h-80 overflow-y-auto">
+                  {promoSyncPreview.toInsert.map((ins, i) => {
+                    const insPromoPrice = calcPromoPrice(ins.regularPrice, ins.discountRate);
+                    return (
+                      <div key={`m-ins-${i}`} className="bg-white border border-slate-200 rounded-lg p-3 text-xs space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 font-bold">
+                          <span className="text-emerald-700">+ Thêm mới</span>
+                          <span className="font-mono text-blue-700">{ins.productCode}</span>
+                        </div>
+                        <p className="text-slate-900 font-semibold leading-snug">
+                          {ins.productName}
+                          {ins.hasBBadge && (
+                            <span className="ml-1 inline-flex items-center justify-center h-4 min-w-[16px] px-1 rounded bg-amber-100 border border-amber-300 text-[10px] font-bold text-amber-900">
+                              B
+                            </span>
+                          )}
+                        </p>
+                        <p className="font-mono text-slate-500">
+                          Mã vạch: {ins.barcode || '—'}
+                        </p>
+                        <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1 border-t border-slate-100">
+                          <div>
+                            <span className="text-slate-500">SL: </span>
+                            <strong className="font-mono tabular-nums text-slate-900">{ins.quantity}</strong>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-slate-500">HSD: </span>
+                            <strong className="font-mono tabular-nums text-slate-900">{formatViDate(ins.expDate)}</strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">Tỷ lệ KM: </span>
+                            <strong className="font-mono text-emerald-700">{ins.discountRate}%</strong>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-slate-500">Người PT: </span>
+                            <strong className="text-slate-900">{extractShortStaffName(ins.ptCode) || '—'}</strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">Giá bán: </span>
+                            <span className="font-mono line-through text-slate-400 tabular-nums">
+                              {ins.regularPrice.toLocaleString('vi-VN')} đ
+                            </span>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-slate-500">Giá KM: </span>
+                            <strong className="font-mono text-emerald-700 tabular-nums">
+                              {insPromoPrice.toLocaleString('vi-VN')} đ
+                            </strong>
+                          </div>
+                        </div>
                       </div>
-                      <p className="text-slate-800 font-medium">{ins.productName}</p>
-                      <p className="font-mono text-slate-600">
-                        HSD: {formatViDate(ins.expDate)} · KM: {ins.discountRate}% · PT: {ins.ptCode}
-                      </p>
-                    </div>
-                  ))}
-                  {promoSyncPreview.toUpdate.slice(0, 20).map((upd) => (
-                    <div key={`m-upd-${upd.id}`} className="bg-white border border-slate-200 rounded-lg p-3 text-xs space-y-1">
-                      <div className="flex justify-between font-bold">
+                    );
+                  })}
+                  {promoSyncPreview.toUpdate.map((upd) => (
+                    <div key={`m-upd-${upd.id}`} className="bg-white border border-slate-200 rounded-lg p-3 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 font-bold">
                         <span className="text-blue-700">~ Đổi tỷ lệ KM</span>
-                        <span className="font-mono">{upd.productCode}</span>
+                        <span className="font-mono text-blue-700">{upd.productCode}</span>
                       </div>
-                      <p className="text-slate-800 font-medium">{upd.productName}</p>
-                      <p className="font-mono text-slate-600">
-                        HSD: {formatViDate(upd.expDate)} · {upd.oldDiscountRate}% → {upd.discountRate}%
+                      <p className="text-slate-900 font-semibold leading-snug">
+                        {upd.productName}
+                        {upd.hasBBadge && (
+                          <span className="ml-1 inline-flex items-center justify-center h-4 min-w-[16px] px-1 rounded bg-amber-100 border border-amber-300 text-[10px] font-bold text-amber-900">
+                            B
+                          </span>
+                        )}
                       </p>
+                      <p className="font-mono text-slate-500">
+                        Mã vạch: {upd.barcode || '—'}
+                      </p>
+                      <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1 border-t border-slate-100">
+                        <div>
+                          <span className="text-slate-500">SL: </span>
+                          <strong className="font-mono tabular-nums text-slate-900">{upd.quantity}</strong>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-slate-500">HSD: </span>
+                          <strong className="font-mono tabular-nums text-slate-900">{formatViDate(upd.expDate)}</strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Tỷ lệ KM: </span>
+                          <span className="font-mono text-slate-400 line-through mr-1">{upd.oldDiscountRate}%</span>
+                          <strong className="font-mono text-blue-700">{upd.discountRate}%</strong>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-slate-500">Người PT: </span>
+                          <strong className="text-slate-900">{extractShortStaffName(upd.ptCode) || '—'}</strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Giá bán: </span>
+                          <span className="font-mono line-through text-slate-400 tabular-nums">
+                            {upd.regularPrice.toLocaleString('vi-VN')} đ
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-slate-500">Giá KM: </span>
+                          <strong className="font-mono text-emerald-700 tabular-nums">
+                            {upd.promoPrice.toLocaleString('vi-VN')} đ
+                          </strong>
+                        </div>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1178,7 +1489,7 @@ export function PromotionsTab({
                     Đang tải chương trình khuyến mãi...
                   </td>
                 </tr>
-              ) : rows.length === 0 ? (
+              ) : visibleRows.length === 0 ? (
                 <tr>
                   <td
                     colSpan={11 + (canDelete ? 1 : 0) + (canEdit ? 1 : 0) + 1}
@@ -1188,7 +1499,7 @@ export function PromotionsTab({
                   </td>
                 </tr>
               ) : (
-                rows.map((item, idx) => (
+                visibleRows.map((item, idx) => (
                   <tr key={item.id} className="hover:bg-slate-50/70">
                     {canDelete && (
                       <td className="py-3 px-3">
@@ -1237,10 +1548,10 @@ export function PromotionsTab({
                     <td className="py-3 px-3 font-mono text-xs text-right tabular-nums text-blue-700 font-bold">
                       {item.discountRate}%
                     </td>
-                    <td className="py-3 px-3 font-mono text-xs text-right tabular-nums text-slate-500 line-through">
+                    <td className="py-3 px-3 font-mono text-xs text-right tabular-nums text-slate-500 line-through whitespace-nowrap">
                       {item.regularPrice.toLocaleString('vi-VN')}
                     </td>
-                    <td className="py-3 px-3 font-mono text-xs text-right tabular-nums font-bold text-emerald-700">
+                    <td className="py-3 px-3 font-mono text-xs text-right tabular-nums font-bold text-emerald-700 whitespace-nowrap">
                       {item.promoPrice.toLocaleString('vi-VN')}
                     </td>
                     <td className="py-3 px-3 text-xs font-semibold text-slate-800 whitespace-nowrap">
@@ -1297,15 +1608,15 @@ export function PromotionsTab({
             <div className="p-6 text-center text-sm text-slate-500">
               Đang tải chương trình khuyến mãi...
             </div>
-          ) : rows.length === 0 ? (
+          ) : visibleRows.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500">
               Chưa có sản phẩm khuyến mãi nào.
             </div>
           ) : (
-            rows.map((item, idx) => (
+            visibleRows.map((item, idx) => (
               <div key={item.id} className="p-4 space-y-2.5 text-[15px]">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
                     {canDelete && (
                       <input
                         type="checkbox"
@@ -1338,6 +1649,7 @@ export function PromotionsTab({
                         e.target.value as PromotionItem['status']
                       )
                     }
+                    aria-label={`Trạng thái ${item.productCode}`}
                     className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-bold shrink-0 ${
                       item.status === 'active'
                         ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
@@ -1354,43 +1666,77 @@ export function PromotionsTab({
                   </select>
                 </div>
 
-                <p className="font-bold text-slate-900 leading-snug">
-                  {item.productName}
-                  {item.hasBBadge && (
-                    <span className="ml-1.5 inline-flex items-center justify-center h-5 min-w-[20px] px-1 rounded bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900 align-middle">
-                      B
-                    </span>
-                  )}
-                </p>
-
-                <div className="rounded-lg bg-slate-50 p-3 grid grid-cols-2 gap-x-3 gap-y-1.5 text-sm">
-                  <div>
-                    <span className="text-xs text-slate-500 block">Giá KM / Giá gốc</span>
-                    <div className="font-mono tabular-nums">
-                      <span className="font-bold text-emerald-700">
-                        {item.promoPrice.toLocaleString('vi-VN')}đ
-                      </span>{' '}
-                      <span className="text-xs text-slate-400 line-through">
-                        {item.regularPrice.toLocaleString('vi-VN')}đ
+                <div>
+                  <p className="font-bold text-slate-900 leading-snug">
+                    {item.productName}
+                    {item.hasBBadge && (
+                      <span className="ml-1.5 inline-flex items-center justify-center h-5 min-w-[20px] px-1 rounded bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900 align-middle">
+                        B
                       </span>
-                    </div>
+                    )}
+                  </p>
+                  <p className="font-mono text-xs text-slate-500 mt-0.5">
+                    Mã vạch: {item.barcode || '—'}
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+                  <div>
+                    <span className="text-slate-500 block">ĐVT</span>
+                    <span className="font-semibold text-slate-900">{item.unit || '—'}</span>
                   </div>
                   <div className="text-right">
-                    <span className="text-xs text-slate-500 block">Giảm / SL</span>
-                    <span className="font-mono font-bold text-blue-700 tabular-nums">
-                      -{item.discountRate}% · SL {item.quantity} {item.unit}
+                    <span className="text-slate-500 block">SL</span>
+                    <span className="font-mono text-sm font-bold text-slate-900 tabular-nums">
+                      {item.quantity}
                     </span>
                   </div>
-                  <div>
-                    <span className="text-xs text-slate-500 block">HSD</span>
-                    <span className="font-mono text-slate-800 tabular-nums">
+                  <div className="pt-1 border-t border-slate-200/70">
+                    <span className="text-slate-500 block">HSD</span>
+                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
                       {formatViDate(item.expDate)}
                     </span>
                   </div>
-                  <div className="text-right">
-                    <span className="text-xs text-slate-500 block">Người PT</span>
-                    <span className="font-semibold text-slate-800">
+                  <div className="text-right pt-1 border-t border-slate-200/70">
+                    <span className="text-slate-500 block">Tỷ lệ KM</span>
+                    <span className="font-mono font-bold text-blue-700 tabular-nums">
+                      {item.discountRate}%
+                    </span>
+                  </div>
+                  <div className="pt-1 border-t border-slate-200/70">
+                    <span className="text-slate-500 block">Giá bán</span>
+                    <span className="font-mono text-slate-500 line-through tabular-nums">
+                      {item.regularPrice.toLocaleString('vi-VN')} đ
+                    </span>
+                  </div>
+                  <div className="text-right pt-1 border-t border-slate-200/70">
+                    <span className="text-slate-500 block">Giá KM</span>
+                    <span className="font-mono text-sm font-bold text-emerald-700 tabular-nums">
+                      {item.promoPrice.toLocaleString('vi-VN')} đ
+                    </span>
+                  </div>
+                  <div className="pt-1 border-t border-slate-200/70">
+                    <span className="text-slate-500 block">Người PT</span>
+                    <span className="font-semibold text-slate-900">
                       {extractShortStaffName(item.ptCode) || '—'}
+                    </span>
+                  </div>
+                  <div className="text-right pt-1 border-t border-slate-200/70">
+                    <span className="text-slate-500 block">Trạng thái</span>
+                    <span
+                      className={`font-semibold ${
+                        item.status === 'active'
+                          ? 'text-emerald-700'
+                          : item.status === 'scheduled'
+                            ? 'text-blue-700'
+                            : 'text-slate-600'
+                      }`}
+                    >
+                      {item.status === 'active'
+                        ? 'Đang áp dụng'
+                        : item.status === 'scheduled'
+                          ? 'Sắp diễn ra'
+                          : 'Đã kết thúc'}
                     </span>
                   </div>
                 </div>
@@ -1476,6 +1822,22 @@ export function PromotionsTab({
         }}
         onCancel={() => {
           if (!deletingAll) setConfirmDeleteAll(false);
+        }}
+      />
+
+      <ExportPreviewModal
+        open={previewState.open}
+        mode={previewState.mode}
+        spec={previewState.spec}
+        initialOrientation={exportOrientation}
+        onClose={() => setPreviewState((p) => ({ ...p, open: false }))}
+        onNotify={onNotify}
+        onExportCompleted={(fileName, count, mode) => {
+          onLogActivity(
+            'export',
+            fileName,
+            `Xuất ${mode === 'image' ? 'ảnh' : 'PDF'} Khuyến mãi (${count} dòng)`
+          );
         }}
       />
     </div>

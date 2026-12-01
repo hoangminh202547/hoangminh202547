@@ -15,9 +15,8 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { exportBarcodesToExcel } from '../lib/excel';
-import { exportTableToPdf, exportTableToPng, type ExportOrientation } from '../lib/media';
-import { formatViDateTime, formatYmd } from '../lib/scheduleMeta';
+import { exportBarcodesToCsv, exportBarcodesToExcel } from '../lib/excel';
+import { formatViDateTime } from '../lib/scheduleMeta';
 import type { BarcodeScan } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ExportToolbar } from './ExportToolbar';
@@ -145,7 +144,6 @@ export function BarcodeScannerTab({
   // Confirmations & Exports
   const [deleteTarget, setDeleteTarget] = useState<BarcodeScan | null>(null);
   const [clearSessionConfirm, setClearSessionConfirm] = useState(false);
-  const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
   const [exporting, setExporting] = useState(false);
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
@@ -490,7 +488,7 @@ export function BarcodeScannerTab({
     [scans]
   );
 
-  const handleBarcodeExport = async (format: 'png' | 'pdf' | 'excel') => {
+  const handleBarcodeExport = async (format: 'excel' | 'csv') => {
     if (filteredScans.length === 0) {
       onNotify('info', 'Chưa có dữ liệu mã vạch phù hợp bộ lọc để xuất.');
       return;
@@ -498,52 +496,12 @@ export function BarcodeScannerTab({
     setExporting(true);
     try {
       const label = sessionFilter === 'ALL' ? 'TatCa' : sessionFilter;
-      const stamp = formatYmd(new Date());
-      const cols = [
-        { header: 'STT', width: 38, align: 'center' as const },
-        { header: 'Mã vạch', width: 135 },
-        { header: 'Phiên quét', width: 135 },
-        { header: 'Định dạng', width: 82 },
-        { header: 'SL', width: 48, align: 'right' as const },
-        { header: 'Ghi chú', width: 180 },
-        { header: 'Thời gian', width: 120 },
-      ];
-      const vals = filteredScans.map((s, idx) => [
-        idx + 1,
-        s.code,
-        s.sessionName,
-        s.format,
-        s.quantity,
-        s.note || '—',
-        s.scannedAt ? formatViDateTime(s.scannedAt, true) : 'Vừa xong',
-      ]);
-
-      if (format === 'png') {
-        const fileName = `MaVach_${stamp}.png`;
-        await exportTableToPng(
-          'DANH SÁCH QUÉT MÃ VẠCH',
-          `Phiên: ${sessionFilter === 'ALL' ? 'Tất cả' : sessionFilter} · ${filteredScans.length} mã`,
-          cols,
-          vals,
-          fileName,
-          exportOrientation
-        );
+      if (format === 'csv') {
+        const fileName = await exportBarcodesToCsv(filteredScans, label);
         onExportLogged?.(fileName, filteredScans.length);
-        onNotify('success', `Đã xuất ảnh: ${fileName} (${filteredScans.length} dòng)`);
-      } else if (format === 'pdf') {
-        const fileName = `MaVach_${stamp}.pdf`;
-        await exportTableToPdf(
-          'DANH SÁCH QUÉT MÃ VẠCH',
-          `Phiên: ${sessionFilter === 'ALL' ? 'Tất cả' : sessionFilter} · ${filteredScans.length} mã`,
-          cols,
-          vals,
-          fileName,
-          exportOrientation
-        );
-        onExportLogged?.(fileName, filteredScans.length);
-        onNotify('success', `Đã xuất PDF: ${fileName} (${filteredScans.length} dòng)`);
+        onNotify('success', `Đã xuất file CSV: ${fileName} (${filteredScans.length} dòng)`);
       } else {
-        const fileName = await exportBarcodesToExcel(filteredScans, label, exportOrientation);
+        const fileName = await exportBarcodesToExcel(filteredScans, label, 'landscape');
         onExportLogged?.(fileName, filteredScans.length);
         onNotify('success', `Đã xuất file Excel: ${fileName} (${filteredScans.length} dòng)`);
       }
@@ -984,13 +942,13 @@ export function BarcodeScannerTab({
 
             {canExport && (
               <ExportToolbar
-                orientation={exportOrientation}
-                onChangeOrientation={setExportOrientation}
-                onExportPng={() => void handleBarcodeExport('png')}
-                onExportPdf={() => void handleBarcodeExport('pdf')}
+                orientation="landscape"
+                onChangeOrientation={() => {}}
                 onExportExcel={() => void handleBarcodeExport('excel')}
+                onExportCsv={() => void handleBarcodeExport('csv')}
                 busy={exporting}
                 disabled={filteredScans.length === 0}
+                showOrientation={false}
                 compact
               />
             )}

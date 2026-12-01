@@ -6,10 +6,12 @@ import {
   CalendarDays,
   Clock,
   MessageSquareText,
+  PackageX,
   RefreshCw,
   RotateCcw,
   Tag,
 } from 'lucide-react';
+import { extractShortStaffName } from '../../lib/permissions';
 import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
 import {
   fetchOverviewSummary,
@@ -71,13 +73,19 @@ export function OverviewTab({
   useScopedRealtime(
     client,
     Boolean(client),
-    ['work_schedules', 'attendance_logs', 'customer_feedbacks', 'expiry_tracking', 'return_records'],
+    ['work_schedules', 'attendance_logs', 'customer_feedbacks', 'expiry_tracking', 'return_records', 'promotions'],
     () => {
       void loadSummary(false);
     }
   );
 
   const todayFallback = formatYmd(new Date());
+  const tomorrowFallbackDate = (() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 1);
+    return formatYmd(d);
+  })();
+  const tomorrowWithdrawPromos = summary?.tomorrowWithdrawPromos ?? [];
 
   return (
     <div className="space-y-6">
@@ -293,6 +301,186 @@ export function OverviewTab({
             <p className="mt-1 text-xs text-slate-500">Theo dõi giá KM &amp; tồn HSD ngắn</p>
           </button>
         </div>
+      </div>
+
+      {/* Tomorrow Withdrawal Alert for Promotions */}
+      <div className="bg-white border border-red-200 rounded-xl p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="p-2 rounded-lg bg-red-50 text-red-600 shrink-0">
+              <PackageX className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-900">
+                  Cảnh báo rút huỷ hàng
+                </h3>
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800 tabular-nums">
+                  {loading ? '—' : tomorrowWithdrawPromos.length} mã
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-600">
+                Các mã hàng trong Chương trình khuyến mãi có hạn sử dụng vào ngày tiếp theo (
+                <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                  {formatViDate(summary?.tomorrowDate || tomorrowFallbackDate)}
+                </span>
+                ).
+              </p>
+            </div>
+          </div>
+
+          {modules.promotions && (
+            <button
+              type="button"
+              onClick={() => onNavigate('promotions')}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-700 hover:text-red-800 whitespace-nowrap shrink-0"
+            >
+              <span>Mở Chương trình KM</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        {loading ? (
+          <div className="mt-4 h-16 bg-slate-100 rounded-lg animate-pulse" />
+        ) : tomorrowWithdrawPromos.length === 0 ? (
+          <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+            Không có mã hàng khuyến mãi nào có hạn sử dụng vào ngày mai (
+            <span className="font-mono tabular-nums">
+              {formatViDate(summary?.tomorrowDate || tomorrowFallbackDate)}
+            </span>
+            ).
+          </div>
+        ) : (
+          <>
+            {/* Desktop table */}
+            <div className="hidden md:block mt-4 overflow-x-auto border border-red-100 rounded-lg">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-red-50/70 text-slate-700 font-semibold border-b border-red-100">
+                  <tr>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Mã hàng</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Mã vạch</th>
+                    <th className="py-2.5 px-3 min-w-[200px]">Tên hàng</th>
+                    <th className="py-2.5 px-3 text-right whitespace-nowrap">SL</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">HSD</th>
+                    <th className="py-2.5 px-3 text-right whitespace-nowrap">Tỷ lệ KM</th>
+                    <th className="py-2.5 px-3 text-right whitespace-nowrap">Giá KM</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Người PT</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Trạng thái</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {tomorrowWithdrawPromos.map((item) => (
+                    <tr key={item.id} className="hover:bg-red-50/30">
+                      <td className="py-2.5 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
+                        {item.productCode}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
+                        {item.barcode || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900">
+                        <span>{item.productName || '—'}</span>
+                        {item.hasBBadge && (
+                          <span className="ml-1 inline-flex items-center justify-center h-4 min-w-[16px] px-1 rounded bg-amber-100 border border-amber-300 text-[10px] font-bold text-amber-900">
+                            B
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                        {item.quantity} {item.unit}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-bold text-red-700 tabular-nums whitespace-nowrap">
+                        {formatViDate(item.expDate)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
+                        {item.discountRate}%
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-700 tabular-nums whitespace-nowrap">
+                        {item.promoPrice.toLocaleString('vi-VN')} đ
+                      </td>
+                      <td className="py-2.5 px-3 font-semibold text-slate-800 whitespace-nowrap">
+                        {extractShortStaffName(item.ptCode) || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                            item.status === 'active'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {item.status === 'active' ? 'Đang áp dụng' : 'Sắp diễn ra'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile cards */}
+            <div className="md:hidden mt-4 space-y-2.5">
+              {tomorrowWithdrawPromos.map((item) => (
+                <div
+                  key={`m-${item.id}`}
+                  className="border border-red-200 bg-red-50/30 rounded-lg p-3 text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-bold text-slate-900">
+                      {item.productCode}
+                    </span>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                        item.status === 'active'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {item.status === 'active' ? 'Đang áp dụng' : 'Sắp diễn ra'}
+                    </span>
+                  </div>
+                  <p className="font-semibold text-slate-900 leading-snug">
+                    {item.productName || '—'}
+                    {item.hasBBadge && (
+                      <span className="ml-1 inline-flex items-center justify-center h-4 min-w-[16px] px-1 rounded bg-amber-100 border border-amber-300 text-[10px] font-bold text-amber-900">
+                        B
+                      </span>
+                    )}
+                  </p>
+                  {item.barcode && (
+                    <p className="font-mono text-slate-500">Mã vạch: {item.barcode}</p>
+                  )}
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1.5 border-t border-red-100">
+                    <div>
+                      <span className="text-slate-500">HSD rút huỷ: </span>
+                      <strong className="font-mono text-red-700 tabular-nums">
+                        {formatViDate(item.expDate)}
+                      </strong>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-slate-500">SL: </span>
+                      <strong className="font-mono text-slate-900 tabular-nums">
+                        {item.quantity} {item.unit}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">KM: </span>
+                      <strong className="font-mono text-emerald-700 tabular-nums">
+                        {item.discountRate}% · {item.promoPrice.toLocaleString('vi-VN')} đ
+                      </strong>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-slate-500">Người PT: </span>
+                      <strong className="text-slate-900">
+                        {extractShortStaffName(item.ptCode) || '—'}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

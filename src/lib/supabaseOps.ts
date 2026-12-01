@@ -522,6 +522,7 @@ export async function deleteShiftDefinition(
 // ============================================================================
 export interface OverviewSummary {
   todayDate: string;
+  tomorrowDate: string;
   myTodaySchedules: Array<{ id: string; title: string; startTime: string; endTime: string; isDayOff: boolean; status: string }>;
   myTodayAttendance: { id: string; shiftName: string; checkInAt: string; status: string } | null;
   myTodayFeedbackCount: number;
@@ -529,6 +530,7 @@ export interface OverviewSummary {
   expiringSoonCount: number;
   processingReturnsCount: number;
   activePromosCount: number;
+  tomorrowWithdrawPromos: PromotionItem[];
 }
 
 export async function fetchOverviewSummary(
@@ -547,14 +549,19 @@ export async function fetchOverviewSummary(
   const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(
     today.getDate()
   ).padStart(2, '0')}`;
+  const tomorrow = new Date(today);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const tomorrowStr = `${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, '0')}-${String(
+    tomorrow.getDate()
+  ).padStart(2, '0')}`;
   const in30Days = new Date(today);
   in30Days.setDate(in30Days.getDate() + 30);
   const thresholdStr = `${in30Days.getFullYear()}-${String(in30Days.getMonth() + 1).padStart(2, '0')}-${String(
     in30Days.getDate()
   ).padStart(2, '0')}`;
 
-  recordClientDbOp(7);
-  const [schedResInitial, attRes, myFbCount, teamFbCount, expCount, retCount, promoCount] =
+  recordClientDbOp(8);
+  const [schedResInitial, attRes, myFbCount, teamFbCount, expCount, retCount, promoCount, tomorrowPromosRes] =
     await Promise.all([
       client
         .from('work_schedules')
@@ -602,6 +609,15 @@ export async function fetchOverviewSummary(
           .select('id', { count: countMode, head: true })
           .eq('status', 'active')
       ),
+      client
+        .from('promotions')
+        .select(
+          'id,product_code,barcode,product_name,has_b_badge,unit,exp_date,quantity,discount_rate,regular_price,promo_price,pt_code,status,updated_by,created_at,updated_at'
+        )
+        .eq('exp_date', tomorrowStr)
+        .neq('status', 'ended')
+        .order('product_code', { ascending: true })
+        .limit(200),
     ]);
 
   let schedRes = schedResInitial;
@@ -627,8 +643,13 @@ export async function fetchOverviewSummary(
     }
   }
 
+  const tomorrowWithdrawPromos = !tomorrowPromosRes.error && tomorrowPromosRes.data
+    ? tomorrowPromosRes.data.map((r) => mapPromotion(r as Record<string, unknown>))
+    : [];
+
   const summary: OverviewSummary = {
     todayDate: todayStr,
+    tomorrowDate: tomorrowStr,
     myTodaySchedules: (schedRes.data || []).map((r) => ({
       id: String(r.id),
       title: String(r.title),
@@ -650,6 +671,7 @@ export async function fetchOverviewSummary(
     expiringSoonCount: expCount,
     processingReturnsCount: retCount,
     activePromosCount: promoCount,
+    tomorrowWithdrawPromos,
   };
   appCache.set(cacheKey, summary, 20_000);
   return summary;
@@ -1534,14 +1556,50 @@ export async function fetchAllCatalogForCache(
         .select('id,product_code,barcode,name,unit,price,supplier_name,updated_by,created_at,updated_at')
         .order('product_code', { ascending: true })
         .range(from, to),
-    5000,
+    20000,
     1000
   );
 
-  if (res.error || res.rows.length === 0) return [];
+  if (res.rows.length === 0) return [];
   const mapped = res.rows.map((r) => mapCatalog(r));
-  appCache.set('catalog:all', mapped, 180_000);
+  if (!res.error) {
+    appCache.set('catalog:all', mapped, 180_000);
+  }
   return mapped;
+}
+
+export async function lookupCatalogItemDirect(
+  client: SupabaseClient,
+  codeOrBarcode: string
+): Promise<ProductCatalogItem | null> {
+  const clean = codeOrBarcode.trim();
+  if (!clean) return null;
+
+  recordClientDbOp();
+  const byCode = await client
+    .from('product_catalog')
+    .select(
+      'id,product_code,barcode,name,unit,price,supplier_name,updated_by,created_at,updated_at'
+    )
+    .ilike('product_code', clean)
+    .limit(1);
+  if (!byCode.error && byCode.data && byCode.data.length > 0) {
+    return mapCatalog(byCode.data[0] as Record<string, unknown>);
+  }
+
+  recordClientDbOp();
+  const byBarcode = await client
+    .from('product_catalog')
+    .select(
+      'id,product_code,barcode,name,unit,price,supplier_name,updated_by,created_at,updated_at'
+    )
+    .ilike('barcode', clean)
+    .limit(1);
+  if (!byBarcode.error && byBarcode.data && byBarcode.data.length > 0) {
+    return mapCatalog(byBarcode.data[0] as Record<string, unknown>);
+  }
+
+  return null;
 }
 
 export async function fetchAllCatalogForExport(
@@ -1966,14 +2024,93 @@ export async function fetchAllPoliciesForCache(
         )
         .order('supplier_system_name', { ascending: true })
         .range(from, to),
-    5000,
+    20000,
     1000
   );
 
-  if (res.error || res.rows.length === 0) return [];
+  if (res.rows.length === 0) return [];
   const mapped = res.rows.map((r) => mapPolicy(r));
-  appCache.set('policies:all', mapped, 180_000);
+  if (!res.error) {
+    appCache.set('policies:all', mapped, 180_000);
+  }
   return mapped;
+}
+
+export async function lookupPolicyBySupplierDirect(
+  client: SupabaseClient,
+  supplierSystemName: string,
+  productName = ''
+): Promise<SupplierPolicyItem | null> {
+  const cleanSup = supplierSystemName.trim().replace(/\s+/g, ' ');
+  if (!cleanSup) return null;
+
+  const norm = (v: string) => v.trim().replace(/\s+/g, ' ').toLowerCase();
+  const supKey = norm(cleanSup);
+  const prodKey = norm(productName);
+
+  const pickBest = (rows: Record<string, unknown>[], requireNormalizedSupMatch = false) => {
+    const mapped = rows.map((r) => mapPolicy(r));
+    const candidates = requireNormalizedSupMatch
+      ? mapped.filter(
+          (p) => norm(p.supplierSystemName) === supKey || norm(p.supplierName) === supKey
+        )
+      : mapped;
+    if (candidates.length === 0) return null;
+    if (prodKey) {
+      const exactProd = candidates.find((p) => norm(p.productName) === prodKey);
+      if (exactProd) return exactProd;
+    }
+    const wildcard = candidates.find((p) => {
+      const k = norm(p.productName);
+      return !k || k === 'tất cả' || k === 'tat ca' || k === 'all' || k === '*';
+    });
+    return wildcard || candidates[0] || null;
+  };
+
+  recordClientDbOp();
+  const bySys = await client
+    .from('supplier_policies')
+    .select(
+      'id,category,supplier_name,supplier_system_name,product_name,return_policy,warn_months_before,updated_by,created_at,updated_at'
+    )
+    .ilike('supplier_system_name', cleanSup)
+    .limit(20);
+  if (!bySys.error && bySys.data && bySys.data.length > 0) {
+    const hit = pickBest(bySys.data as Record<string, unknown>[]);
+    if (hit) return hit;
+  }
+
+  recordClientDbOp();
+  const byName = await client
+    .from('supplier_policies')
+    .select(
+      'id,category,supplier_name,supplier_system_name,product_name,return_policy,warn_months_before,updated_by,created_at,updated_at'
+    )
+    .ilike('supplier_name', cleanSup)
+    .limit(20);
+  if (!byName.error && byName.data && byName.data.length > 0) {
+    const hit = pickBest(byName.data as Record<string, unknown>[]);
+    if (hit) return hit;
+  }
+
+  // Fallback for multi-space discrepancies in stored supplier names
+  const fuzzyToken = cleanSup.split(' ')[0];
+  if (fuzzyToken && fuzzyToken.length >= 2) {
+    recordClientDbOp();
+    const byFuzzy = await client
+      .from('supplier_policies')
+      .select(
+        'id,category,supplier_name,supplier_system_name,product_name,return_policy,warn_months_before,updated_by,created_at,updated_at'
+      )
+      .or(`supplier_system_name.ilike.%${fuzzyToken}%,supplier_name.ilike.%${fuzzyToken}%`)
+      .limit(50);
+    if (!byFuzzy.error && byFuzzy.data && byFuzzy.data.length > 0) {
+      const hit = pickBest(byFuzzy.data as Record<string, unknown>[], true);
+      if (hit) return hit;
+    }
+  }
+
+  return null;
 }
 
 export async function fetchAllPoliciesForExport(
@@ -2960,6 +3097,7 @@ export async function fetchReturnsPage(
     itemFilter: string;
     methodFilter: string;
     ptFilter: string;
+    progressFilter?: 'ALL' | 'processing' | 'completed';
   }
 ): Promise<{ rows: ReturnRecordItem[]; total: number; clampedPage?: number; error?: string }> {
   recordClientDbOp();
@@ -2967,6 +3105,7 @@ export async function fetchReturnsPage(
   const itemFilter = params.itemFilter.trim();
   const methodFilter = params.methodFilter.trim();
   const ptFilter = params.ptFilter.trim();
+  const progressFilter = params.progressFilter || 'ALL';
 
   const runWithColumns = (columns: string) =>
     runPagedQueryWithTimeoutFallback(
@@ -2977,6 +3116,9 @@ export async function fetchReturnsPage(
           .order('updated_at', { ascending: false })
           .range(from, to);
 
+        if (progressFilter !== 'ALL') {
+          q = q.eq('progress', progressFilter);
+        }
         if (supplierFilter) {
           q = q.ilike('supplier_system_name', `%${supplierFilter}%`);
         }
@@ -3016,6 +3158,7 @@ export async function fetchAllReturnsForExport(
     itemFilter: string;
     methodFilter: string;
     ptFilter: string;
+    progressFilter?: 'ALL' | 'processing' | 'completed';
   }
 ): Promise<{ rows: ReturnRecordItem[]; error?: string }> {
   recordClientDbOp();
@@ -3023,6 +3166,7 @@ export async function fetchAllReturnsForExport(
   const itemFilter = params.itemFilter.trim();
   const methodFilter = params.methodFilter.trim();
   const ptFilter = params.ptFilter.trim();
+  const progressFilter = params.progressFilter || 'ALL';
 
   const runChunked = (columns: string) =>
     fetchAllRowsInChunks(
@@ -3033,6 +3177,9 @@ export async function fetchAllReturnsForExport(
           .order('updated_at', { ascending: false })
           .range(from, to);
 
+        if (progressFilter !== 'ALL') {
+          q = q.eq('progress', progressFilter);
+        }
         if (supplierFilter) {
           q = q.ilike('supplier_system_name', `%${supplierFilter}%`);
         }

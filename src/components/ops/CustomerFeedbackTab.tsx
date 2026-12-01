@@ -11,12 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { exportCustomerFeedbackToExcel } from '../../lib/excel';
-import {
-  compressImageToWebP,
-  exportTableToPdf,
-  exportTableToPng,
-  type ExportOrientation,
-} from '../../lib/media';
+import { compressImageToWebP } from '../../lib/media';
 import { formatViDate, formatViDateTime, formatYmd, getWeekBoundsYmd, parseYmd } from '../../lib/scheduleMeta';
 import {
   createCustomerFeedback,
@@ -64,7 +59,6 @@ export function CustomerFeedbackTab({
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
-  const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
 
   // Filters
   const [dateScope, setDateScope] = useState<'day' | 'week' | 'month' | 'all'>('day');
@@ -258,7 +252,7 @@ export function CustomerFeedbackTab({
     setDeleteTarget(null);
   };
 
-  const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
+  const handleFullExportExcel = async () => {
     if (!canExport || !client) return;
     setExporting(true);
     try {
@@ -278,53 +272,13 @@ export function CustomerFeedbackTab({
         return;
       }
 
-      const stamp = formatYmd(new Date());
-      const exportCols = [
-        { header: 'STT', width: 38, align: 'center' as const },
-        { header: 'Ngày', width: 82 },
-        { header: 'Nhân sự', width: 125 },
-        { header: 'Nhóm', width: 76 },
-        { header: 'Sản phẩm', width: 145 },
-        { header: 'Nội dung ý kiến', width: 290 },
-      ];
-      const exportVals = res.rows.map((item, idx) => [
-        idx + 1,
-        formatViDate(item.feedbackDate),
-        item.employeeName,
-        item.category === 'product' ? 'Sản phẩm' : 'Dịch vụ',
-        item.productName || '—',
-        item.content,
-      ]);
-
-      if (format === 'png') {
-        const fileName = `YKienKhachHang_${stamp}.png`;
-        await exportTableToPng(
-          'TỔNG HỢP Ý KIẾN KHÁCH HÀNG',
-          `Tổng ${res.rows.length} góp ý theo bộ lọc`,
-          exportCols,
-          exportVals,
-          fileName,
-          exportOrientation
-        );
-        onNotify('success', `Đã xuất ảnh ${fileName} (${res.rows.length} dòng).`);
-        onLogActivity('export', fileName, `Xuất ảnh ý kiến khách hàng (${res.rows.length} dòng)`);
-      } else if (format === 'pdf') {
-        const fileName = `YKienKhachHang_${stamp}.pdf`;
-        await exportTableToPdf(
-          'TỔNG HỢP Ý KIẾN KHÁCH HÀNG',
-          `Tổng ${res.rows.length} góp ý theo bộ lọc`,
-          exportCols,
-          exportVals,
-          fileName,
-          exportOrientation
-        );
-        onNotify('success', `Đã xuất PDF ${fileName} (${res.rows.length} dòng).`);
-        onLogActivity('export', fileName, `Xuất PDF ý kiến khách hàng (${res.rows.length} dòng)`);
-      } else {
-        const fileName = await exportCustomerFeedbackToExcel(res.rows, exportOrientation);
-        onNotify('success', `Đã xuất tệp ${fileName} (${res.rows.length} dòng).`);
-        onLogActivity('export', fileName, `Xuất Excel ý kiến khách hàng (${res.rows.length} dòng)`);
-      }
+      const fileName = await exportCustomerFeedbackToExcel(
+        res.rows,
+        'landscape',
+        client
+      );
+      onNotify('success', `Đã xuất tệp ${fileName} (${res.rows.length} dòng, kèm ảnh nhúng).`);
+      onLogActivity('export', fileName, `Xuất Excel ý kiến khách hàng (${res.rows.length} dòng)`);
     } catch (err) {
       onNotify(
         'error',
@@ -590,13 +544,12 @@ export function CustomerFeedbackTab({
 
           {canExport && (
             <ExportToolbar
-              orientation={exportOrientation}
-              onChangeOrientation={setExportOrientation}
-              onExportPng={() => void handleFullExport('png')}
-              onExportPdf={() => void handleFullExport('pdf')}
-              onExportExcel={() => void handleFullExport('excel')}
+              orientation="landscape"
+              onChangeOrientation={() => {}}
+              onExportExcel={() => void handleFullExportExcel()}
               busy={exporting}
               disabled={total === 0 || !client}
+              showOrientation={false}
               compact
             />
           )}

@@ -318,10 +318,7 @@ export function extractShortStaffName(
   const cleanName = String(displayName || '').trim().replace(/\s+/g, ' ');
   if (cleanName) {
     const parts = cleanName.split(' ').filter(Boolean);
-    if (parts.length >= 2) {
-      return parts.slice(-2).join(' ');
-    }
-    return parts[0];
+    return parts[parts.length - 1];
   }
   const cleanEmail = String(email || '').trim();
   if (cleanEmail.includes('@')) {
@@ -347,4 +344,40 @@ export function extractNoticeMonthsFromPolicy(
   const fb = Number(fallbackMonths || 0);
   return Number.isFinite(fb) && fb > 0 ? Math.min(36, Math.round(fb)) : 0;
 }
+
+export interface ExportCapabilities {
+  allowImage: boolean;
+  allowPdf: boolean;
+  allowExcel: boolean;
+  allowCsv: boolean;
+}
+
+export function getExportCapabilities(
+  role: UserRole,
+  allowExport: boolean
+): ExportCapabilities {
+  if (!allowExport) {
+    return {
+      allowImage: false,
+      allowPdf: false,
+      allowExcel: false,
+      allowCsv: false,
+    };
+  }
+  if (role === 'staff') {
+    return {
+      allowImage: true,
+      allowPdf: false,
+      allowExcel: false,
+      allowCsv: false,
+    };
+  }
+  return {
+    allowImage: true,
+    allowPdf: true,
+    allowExcel: true,
+    allowCsv: true,
+  };
+}
+
 

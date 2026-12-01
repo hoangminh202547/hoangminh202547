@@ -77,6 +77,7 @@ import {
   SUPER_ADMIN_EMAIL,
   emailToKey,
   filterLogsLast60Days,
+  getExportCapabilities,
   normalizeEmail,
   normalizeRole,
   resolveModuleAccessFlags,
@@ -577,6 +578,7 @@ function MainApp() {
 
   const [activeTab, setActiveTab] = useState<AppTab>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarHovered, setSidebarHovered] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<NavGroupId, boolean>>({
     ops: false,
     goods: false,
@@ -2748,100 +2750,114 @@ function MainApp() {
   ];
 
   const sidebarCompact = uiPrefs.compactSidebar;
+  const isSidebarCompactVisual = sidebarCompact && !sidebarHovered;
+  const exportCaps = getExportCapabilities(permissions.role, permissions.allowExport);
 
-  const renderSidebarNav = (mobileMode = false) => (
-    <div className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
-      {NAV_GROUPS.map((group) => {
-        const items = NAV_ITEMS.filter(
-          (item) => item.group === group.id && canSeeTab(item.id)
-        );
-        if (items.length === 0) return null;
-        const isCollapsed = !mobileMode && !sidebarCompact && collapsedGroups[group.id];
+  const renderSidebarNav = (mobileMode = false) => {
+    const compactIconsOnly = isSidebarCompactVisual && !mobileMode;
+    return (
+      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
+        {NAV_GROUPS.map((group) => {
+          const items = NAV_ITEMS.filter(
+            (item) => item.group === group.id && canSeeTab(item.id)
+          );
+          if (items.length === 0) return null;
+          const isCollapsed = !mobileMode && !compactIconsOnly && collapsedGroups[group.id];
 
-        return (
-          <div key={group.id}>
-            {!sidebarCompact || mobileMode ? (
-              <button
-                type="button"
-                onClick={() =>
-                  setCollapsedGroups((prev) => ({
-                    ...prev,
-                    [group.id]: !prev[group.id],
-                  }))
-                }
-                className="w-full flex items-center justify-between px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-400 hover:text-slate-600"
-              >
-                <span>{group.label}</span>
-                {!mobileMode &&
-                  (isCollapsed ? (
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  ))}
-              </button>
-            ) : (
-              <div className="h-px bg-slate-100 my-1.5 mx-2" />
-            )}
+          return (
+            <div key={group.id}>
+              {!compactIconsOnly ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedGroups((prev) => ({
+                      ...prev,
+                      [group.id]: !prev[group.id],
+                    }))
+                  }
+                  className="w-full flex items-center justify-between px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-400 hover:text-slate-600"
+                >
+                  <span>{group.label}</span>
+                  {!mobileMode &&
+                    (isCollapsed ? (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ))}
+                </button>
+              ) : (
+                <div className="h-px bg-slate-100 my-1.5 mx-2" />
+              )}
 
-            {!isCollapsed && (
-              <div className="mt-1 space-y-0.5">
-                {items.map((item) => {
-                  const Icon = TAB_ICONS[item.id];
-                  const isActive = activeTab === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      title={item.label}
-                      onClick={() => selectTab(item.id)}
-                      className={`w-full min-h-[42px] flex items-center ${
-                        sidebarCompact && !mobileMode
-                          ? 'justify-center px-2'
-                          : 'justify-between px-3'
-                      } py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-                        isActive
-                          ? 'bg-blue-50 text-blue-700 font-semibold'
-                          : 'text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      <span className="flex items-center gap-2.5 min-w-0">
-                        <Icon className="h-[18px] w-[18px] shrink-0" />
-                        {(!sidebarCompact || mobileMode) && (
-                          <span className="truncate">{item.label}</span>
+              {!isCollapsed && (
+                <div className="mt-1 space-y-0.5">
+                  {items.map((item) => {
+                    const Icon = TAB_ICONS[item.id];
+                    const isActive = activeTab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        title={item.label}
+                        onClick={() => {
+                          setSidebarHovered(false);
+                          selectTab(item.id);
+                        }}
+                        className={`w-full min-h-[42px] flex items-center ${
+                          compactIconsOnly
+                            ? 'justify-center px-2'
+                            : 'justify-between px-3'
+                        } py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                          isActive
+                            ? 'bg-blue-50 text-blue-700 font-semibold'
+                            : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <Icon className="h-[18px] w-[18px] shrink-0" />
+                          {!compactIconsOnly && (
+                            <span className="truncate">{item.label}</span>
+                          )}
+                        </span>
+                        {!compactIconsOnly && item.id === 'scanner' && (
+                          <span className="text-xs text-slate-400 tabular-nums">
+                            {scans.length}
+                          </span>
                         )}
-                      </span>
-                      {(!sidebarCompact || mobileMode) && item.id === 'scanner' && (
-                        <span className="text-xs text-slate-400 tabular-nums">
-                          {scans.length}
-                        </span>
-                      )}
-                      {(!sidebarCompact || mobileMode) && item.id === 'schedule' && (
-                        <span className="text-xs text-slate-400 tabular-nums">
-                          {schedules.length}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
+                        {!compactIconsOnly && item.id === 'schedule' && (
+                          <span className="text-xs text-slate-400 tabular-nums">
+                            {schedules.length}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col md:flex-row">
-      {/* Desktop / Tablet Collapsible Sidebar */}
+      {/* Desktop / Tablet Collapsible Sidebar (auto-expands on hover when compact) */}
       <aside
+        onMouseEnter={() => {
+          if (sidebarCompact) setSidebarHovered(true);
+        }}
+        onMouseLeave={() => setSidebarHovered(false)}
         className={`hidden md:flex md:flex-col md:fixed md:inset-y-0 bg-white border-r border-slate-200 z-30 transition-all duration-200 ${
-          sidebarCompact ? 'md:w-20' : 'md:w-64 lg:w-72'
+          isSidebarCompactVisual
+            ? 'md:w-20'
+            : `md:w-64 lg:w-72 ${sidebarCompact ? 'shadow-xl' : ''}`
         }`}
       >
         <div
           className={`h-16 px-4 flex items-center border-b border-slate-200 ${
-            sidebarCompact ? 'justify-center' : 'justify-between'
+            isSidebarCompactVisual ? 'justify-center' : 'justify-between'
           }`}
         >
           <div className="flex items-center gap-2.5 min-w-0">
@@ -2853,7 +2869,7 @@ function MainApp() {
                 className="h-full w-full rounded-full object-contain"
               />
             </div>
-            {!sidebarCompact && (
+            {!isSidebarCompactVisual && (
               <div className="min-w-0 leading-tight">
                 <span className="block text-base font-bold tracking-tight text-slate-900 truncate">
                   F-OPS
@@ -2864,12 +2880,13 @@ function MainApp() {
               </div>
             )}
           </div>
-          {!sidebarCompact && (
+          {!isSidebarCompactVisual && !sidebarCompact && (
             <button
               type="button"
-              onClick={() =>
-                setUiPrefs((prev) => ({ ...prev, compactSidebar: true }))
-              }
+              onClick={() => {
+                setSidebarHovered(false);
+                setUiPrefs((prev) => ({ ...prev, compactSidebar: true }));
+              }}
               className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
               aria-label="Thu gọn thanh bên"
               title="Thu gọn thanh bên"
@@ -2877,9 +2894,23 @@ function MainApp() {
               <PanelLeftClose className="h-4 w-4" />
             </button>
           )}
+          {!isSidebarCompactVisual && sidebarCompact && (
+            <button
+              type="button"
+              onClick={() => {
+                setSidebarHovered(false);
+                setUiPrefs((prev) => ({ ...prev, compactSidebar: false }));
+              }}
+              className="p-1.5 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded-lg"
+              aria-label="Ghim mở rộng thanh bên"
+              title="Ghim mở rộng thanh bên"
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+            </button>
+          )}
         </div>
 
-        {sidebarCompact && (
+        {isSidebarCompactVisual && (
           <div className="px-2 pt-2 flex justify-center">
             <button
               type="button"
@@ -2905,7 +2936,7 @@ function MainApp() {
             type="button"
             onClick={() => selectTab('staff')}
             className={`w-full flex items-center gap-2.5 min-w-0 text-left p-1 rounded-lg hover:bg-slate-50 ${
-              sidebarCompact ? 'justify-center' : ''
+              isSidebarCompactVisual ? 'justify-center' : ''
             }`}
             title={currentUser.displayName}
           >
@@ -2921,7 +2952,7 @@ function MainApp() {
                 {currentUser.displayName.charAt(0).toUpperCase()}
               </div>
             )}
-            {!sidebarCompact && (
+            {!isSidebarCompactVisual && (
               <div className="min-w-0">
                 <p className="text-sm font-bold text-slate-900 truncate">
                   {currentUser.displayName}
@@ -2940,7 +2971,7 @@ function MainApp() {
             className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-3 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors"
           >
             <LogOut className="h-4 w-4 shrink-0" />
-            {!sidebarCompact && <span>Đăng xuất</span>}
+            {!isSidebarCompactVisual && <span>Đăng xuất</span>}
           </button>
         </div>
       </aside>
@@ -3156,7 +3187,8 @@ function MainApp() {
                 currentUser={currentUser}
                 firebaseUser={firebaseUser}
                 scheduleLevel={effectiveScheduleLevel}
-                canExport={permissions.allowExport}
+                canExport={exportCaps.allowImage}
+                canExportExcel={exportCaps.allowExcel}
                 departmentLabel={ROLE_LABELS[permissions.role]}
                 teamMembers={scheduleTeamMembers}
                 onExportLogged={handleScheduleExportLogged}
@@ -3172,7 +3204,7 @@ function MainApp() {
                 todaySchedules={myTodaySchedules}
                 shifts={shifts}
                 defaultPageSize={uiPrefs.defaultPageSize}
-                canExport={permissions.allowExport}
+                canExport={exportCaps.allowExcel}
                 canManage={
                   permissions.role === 'store_manager' ||
                   permissions.role === 'supervisor' ||
@@ -3204,7 +3236,7 @@ function MainApp() {
                   permissions.role === 'store_manager' ||
                   permissions.role === 'supervisor'
                 }
-                canExport={permissions.allowExport}
+                canExport={exportCaps.allowExcel}
                 defaultPageSize={uiPrefs.defaultPageSize}
                 onNotify={notify}
                 onLogActivity={(action, targetId, summary) => {
@@ -3219,7 +3251,7 @@ function MainApp() {
                 client={activeSupabaseClient}
                 user={currentUser}
                 canEdit={permissions.role !== 'staff'}
-                canExport={permissions.allowExport}
+                canExport={false}
                 defaultPageSize={uiPrefs.defaultPageSize}
                 onNotify={notify}
                 onLogActivity={(action, targetId, summary) => {
@@ -3235,7 +3267,7 @@ function MainApp() {
                 canCreate={permissions.barcodeCreate}
                 canEdit={permissions.barcodeEdit}
                 canDelete={permissions.barcodeDelete}
-                canExport={permissions.allowExport}
+                canExport={exportCaps.allowExcel}
                 canSupabase={permissions.allowSupabase}
                 showOwnerEmail={permissions.scopeAll}
                 supabaseReady={supabaseReady}
@@ -3267,7 +3299,12 @@ function MainApp() {
                   permissions.role === 'store_manager' ||
                   permissions.role === 'supervisor'
                 }
-                canExport={permissions.allowExport}
+                canExport={
+                  exportCaps.allowImage || exportCaps.allowPdf || exportCaps.allowExcel
+                }
+                canExportImage={exportCaps.allowImage}
+                canExportPdf={exportCaps.allowPdf}
+                canExportExcel={exportCaps.allowExcel}
                 defaultPageSize={uiPrefs.defaultPageSize}
                 onNotify={notify}
                 onLogActivity={(action, targetId, summary) => {
@@ -3285,7 +3322,12 @@ function MainApp() {
                   permissions.role === 'store_manager' ||
                   permissions.role === 'supervisor'
                 }
-                canExport={permissions.allowExport}
+                canExport={
+                  exportCaps.allowImage || exportCaps.allowPdf || exportCaps.allowExcel
+                }
+                canExportImage={exportCaps.allowImage}
+                canExportPdf={exportCaps.allowPdf}
+                canExportExcel={exportCaps.allowExcel}
                 defaultPageSize={uiPrefs.defaultPageSize}
                 onNotify={notify}
                 onLogActivity={(action, targetId, summary) => {
@@ -3304,7 +3346,12 @@ function MainApp() {
                   permissions.role === 'store_manager' ||
                   permissions.role === 'supervisor'
                 }
-                canExport={permissions.allowExport}
+                canExport={
+                  exportCaps.allowImage || exportCaps.allowPdf || exportCaps.allowExcel
+                }
+                canExportImage={exportCaps.allowImage}
+                canExportPdf={exportCaps.allowPdf}
+                canExportExcel={exportCaps.allowExcel}
                 autoResetIdle={uiPrefs.autoResetPromoIdle}
                 defaultPageSize={uiPrefs.defaultPageSize}
                 onNotify={notify}

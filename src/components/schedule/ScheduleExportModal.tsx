@@ -30,6 +30,7 @@ export function ScheduleExportModal({
   const [showNotes, setShowNotes] = useState(true);
   const [previewUrl, setPreviewUrl] = useState<string>('');
   const [pngBlob, setPngBlob] = useState<Blob | null>(null);
+  const [mimeType, setMimeType] = useState<string>('image/png');
   const [rendering, setRendering] = useState(false);
 
   useEffect(() => {
@@ -49,10 +50,11 @@ export function ScheduleExportModal({
           layout,
           showNotes,
         });
-        const blob = await canvasToPngBlob(canvas);
+        const encoded = await canvasToPngBlob(canvas);
         if (!active) return;
-        objectUrl = URL.createObjectURL(blob);
-        setPngBlob(blob);
+        objectUrl = URL.createObjectURL(encoded.blob);
+        setPngBlob(encoded.blob);
+        setMimeType(encoded.mimeType);
         setPreviewUrl(objectUrl);
       } catch (err) {
         if (active) {
@@ -70,15 +72,16 @@ export function ScheduleExportModal({
 
     return () => {
       active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (objectUrl) window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
     };
   }, [open, rows, weekDays, layout, showNotes, onNotify]);
 
   if (!open) return null;
 
-  const fileName = `LichLamViec_${weekDays[0]?.ymd || 'Tuan'}_${
-    layout === 'desktop' ? 'Ngang' : 'Doc'
-  }.png`;
+  const ext = mimeType === 'image/jpeg' ? 'jpg' : 'png';
+  const fileName = `lich-lam-viec-${weekDays[0]?.ymd || 'tuan'}-${
+    layout === 'desktop' ? 'ngang' : 'doc'
+  }.${ext}`;
 
   const handleDownload = () => {
     if (!pngBlob) return;
@@ -89,7 +92,7 @@ export function ScheduleExportModal({
 
   const handleShare = async () => {
     if (!pngBlob) return;
-    const file = new File([pngBlob], fileName, { type: 'image/png' });
+    const file = new File([pngBlob], fileName, { type: mimeType });
     if (
       typeof navigator !== 'undefined' &&
       typeof navigator.share === 'function' &&
