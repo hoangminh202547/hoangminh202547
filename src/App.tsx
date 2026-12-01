@@ -63,6 +63,7 @@ import {
   OperationType,
   auth,
   db,
+  signInWithFirebaseGoogleToken,
   signOutAccount as signOutFirebase,
   testConnection as testFirebaseConnection,
 } from './lib/firebase';
@@ -89,6 +90,7 @@ import {
 } from './lib/scheduleMeta';
 import {
   appendActivityLog,
+  clearOAuthProviderToken,
   createBarcodeScanInSupabase,
   createRealtimeSyncSession,
   deleteBarcodeScansInSupabase,
@@ -98,6 +100,7 @@ import {
   fetchAllSyncedData,
   fetchMyAccessFromSupabase,
   fetchRuntimeSupabaseConfig,
+  getOAuthProviderToken,
   getSupabaseClient,
   getValidatedEnvSupabaseConfig,
   handleSupabaseOAuthRedirectIfPresent,
@@ -765,8 +768,20 @@ function MainApp() {
         }
         const { data } = await supabaseClient.auth.getSession();
         if (mounted) {
-          setSupabaseSession(data.session ?? null);
+          const activeSession = data.session ?? null;
+          setSupabaseSession(activeSession);
           setSupabaseAuthReady(true);
+          const oauthToken =
+            activeSession?.provider_token || getOAuthProviderToken();
+          if (activeSession?.user && oauthToken) {
+            void signInWithFirebaseGoogleToken(
+              null,
+              oauthToken,
+              activeSession.user.email || null
+            )
+              .then(() => clearOAuthProviderToken())
+              .catch(() => {});
+          }
         }
       } catch {
         if (mounted) setSupabaseAuthReady(true);
@@ -778,6 +793,16 @@ function MainApp() {
       if (mounted) {
         setSupabaseSession(session ?? null);
         setSupabaseAuthReady(true);
+        const oauthToken = session?.provider_token || getOAuthProviderToken();
+        if (session?.user && oauthToken) {
+          void signInWithFirebaseGoogleToken(
+            null,
+            oauthToken,
+            session.user.email || null
+          )
+            .then(() => clearOAuthProviderToken())
+            .catch(() => {});
+        }
       }
     });
 
@@ -809,7 +834,7 @@ function MainApp() {
       setFirebaseUser(fbUser);
       setFirebaseAuthReady(true);
 
-      if (fbUser) {
+      if (fbUser && fbUser.email) {
         const userRef = doc(db, 'users', fbUser.uid);
         try {
           const snap = await getDoc(userRef);
@@ -2558,6 +2583,7 @@ function MainApp() {
   ]);
 
   const handleSignOut = useCallback(async () => {
+    clearOAuthProviderToken();
     if (realtimeRef.current) {
       await realtimeRef.current.unsubscribe();
       realtimeRef.current = null;
@@ -2681,6 +2707,12 @@ function MainApp() {
         onSupabaseSessionReady={(session) => {
           if (session) setSupabaseSession(session);
           setSyncState('connecting');
+        }}
+        onFirebaseScheduleSyncDeferred={() => {
+          notify(
+            'info',
+            'Đã đăng nhập app. Nếu trình duyệt chặn cửa sổ đồng bộ Lịch làm việc, hãy bấm kết nối lại trong mục Lịch làm việc.'
+          );
         }}
       />
     );

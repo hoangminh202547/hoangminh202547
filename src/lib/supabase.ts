@@ -629,6 +629,16 @@ export interface OAuthCallbackDetection {
   error?: string;
 }
 
+let lastOAuthProviderToken: string | null = null;
+
+export function getOAuthProviderToken(): string | null {
+  return lastOAuthProviderToken;
+}
+
+export function clearOAuthProviderToken(): void {
+  lastOAuthProviderToken = null;
+}
+
 /**
  * Handles OAuth redirect callback if the current window is an OAuth popup
  * or top-level redirect returning with ?code= or #access_token=.
@@ -653,6 +663,7 @@ export async function handleSupabaseOAuthRedirectIfPresent(
   const code = searchParams.get('code');
   const accessToken = hashParams.get('access_token');
   const refreshToken = hashParams.get('refresh_token');
+  const providerToken = hashParams.get('provider_token');
 
   if (!errorDesc && !code && !accessToken) {
     return { detected: false, relayed: false, missingOpener: false };
@@ -661,7 +672,12 @@ export async function handleSupabaseOAuthRedirectIfPresent(
   const payload = errorDesc
     ? { type: 'SUPABASE_OAUTH_RESULT', error: errorDesc }
     : accessToken && refreshToken
-      ? { type: 'SUPABASE_OAUTH_RESULT', accessToken, refreshToken }
+      ? {
+          type: 'SUPABASE_OAUTH_RESULT',
+          accessToken,
+          refreshToken,
+          providerToken: providerToken || undefined,
+        }
       : code
         ? { type: 'SUPABASE_OAUTH_RESULT', code }
         : null;
@@ -703,14 +719,20 @@ export async function handleSupabaseOAuthRedirectIfPresent(
   if (client) {
     try {
       if (accessToken && refreshToken) {
-        const { error: setErr } = await client.auth.setSession({
+        const { data: setData, error: setErr } = await client.auth.setSession({
           access_token: accessToken,
           refresh_token: refreshToken,
         });
         exchangedOk = !setErr;
+        if (exchangedOk && (providerToken || setData.session?.provider_token)) {
+          lastOAuthProviderToken = providerToken || setData.session?.provider_token || null;
+        }
       } else if (code) {
-        const { error: exErr } = await client.auth.exchangeCodeForSession(code);
+        const { data: exData, error: exErr } = await client.auth.exchangeCodeForSession(code);
         exchangedOk = !exErr;
+        if (exchangedOk && exData.session?.provider_token) {
+          lastOAuthProviderToken = exData.session.provider_token;
+        }
       }
       if (exchangedOk) {
         const cleanUrl = `${window.location.origin}${window.location.pathname === '/auth/callback' ? '/' : window.location.pathname}`;
@@ -789,6 +811,7 @@ export async function signInWithSupabaseGooglePopup(
             code?: string;
             accessToken?: string;
             refreshToken?: string;
+            providerToken?: string;
             error?: string;
           }
         | undefined
@@ -822,6 +845,9 @@ export async function signInWithSupabaseGooglePopup(
           );
           return;
         }
+        if (exchanged.session.provider_token) {
+          lastOAuthProviderToken = exchanged.session.provider_token;
+        }
         resolve(exchanged.session);
         return;
       }
@@ -845,6 +871,10 @@ export async function signInWithSupabaseGooglePopup(
           )
         );
         return;
+      }
+      if (payload.providerToken || sessionData.session.provider_token) {
+        lastOAuthProviderToken =
+          payload.providerToken || sessionData.session.provider_token || null;
       }
       resolve(sessionData.session);
     };

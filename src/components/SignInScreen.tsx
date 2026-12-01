@@ -1,10 +1,17 @@
 import { useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { KeyRound, MailCheck } from 'lucide-react';
-import { signInWithGmail as signInWithFirebaseGmail } from '../lib/firebase';
 import {
+  auth,
+  signInWithFirebaseGoogleToken,
+  signInWithGmail as signInWithFirebaseGmail,
+  waitForPendingGoogleTokenLink,
+} from '../lib/firebase';
+import {
+  clearOAuthProviderToken,
   fetchSupabaseAuthSettings,
   formatSupabaseAuthError,
+  getOAuthProviderToken,
   getSupabaseClient,
   isValidSupabaseConfig,
   signInWithSupabaseGooglePopup,
@@ -14,11 +21,13 @@ import type { SupabaseConfig } from '../types';
 interface SignInScreenProps {
   supabaseConfig: SupabaseConfig;
   onSupabaseSessionReady?: (session?: Session | null) => void;
+  onFirebaseScheduleSyncDeferred?: () => void;
 }
 
 export function SignInScreen({
   supabaseConfig,
   onSupabaseSessionReady,
+  onFirebaseScheduleSyncDeferred,
 }: SignInScreenProps) {
   const supabaseAvailable = isValidSupabaseConfig(supabaseConfig);
   const [authPanel, setAuthPanel] = useState<'none' | 'otp' | 'password'>('none');
@@ -32,8 +41,47 @@ export function SignInScreen({
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
 
+  const [loadingStep, setLoadingStep] = useState<'idle' | 'google' | 'sync_schedule'>('idle');
+
+  const syncFirebaseGoogleForSchedule = async (session: Session) => {
+    const expectedEmail = (session.user?.email || '').trim().toLowerCase();
+    const pendingUser = await waitForPendingGoogleTokenLink();
+    const currentFbEmail = (pendingUser?.email || auth.currentUser?.email || '').trim().toLowerCase();
+    if ((pendingUser || auth.currentUser) && (!expectedEmail || currentFbEmail === expectedEmail)) {
+      clearOAuthProviderToken();
+      return;
+    }
+
+    const providerToken = session.provider_token || getOAuthProviderToken();
+    if (providerToken) {
+      try {
+        const linked = await signInWithFirebaseGoogleToken(
+          null,
+          providerToken,
+          session.user?.email || null
+        );
+        if (linked) {
+          clearOAuthProviderToken();
+          return;
+        }
+      } catch {
+        // Fall back to explicit Google Auth popup if silent credential link is rejected
+      }
+    }
+
+    try {
+      await signInWithFirebaseGmail(session.user?.email || undefined);
+      clearOAuthProviderToken();
+    } catch {
+      // Do not block main app sign-in if browser blocked a second popup
+      clearOAuthProviderToken();
+      onFirebaseScheduleSyncDeferred?.();
+    }
+  };
+
   const handleGoogleLogin = async () => {
     setLoading(true);
+    setLoadingStep('google');
     setError(null);
     setInfo(null);
     try {
@@ -46,6 +94,8 @@ export function SignInScreen({
         const client = getSupabaseClient(supabaseConfig);
         if (!client) throw new Error('Không thể khởi tạo kết nối Supabase.');
         const session = await signInWithSupabaseGooglePopup(client);
+        setLoadingStep('sync_schedule');
+        await syncFirebaseGoogleForSchedule(session);
         onSupabaseSessionReady?.(session);
       } else {
         await signInWithFirebaseGmail();
@@ -61,6 +111,7 @@ export function SignInScreen({
       }
     } finally {
       setLoading(false);
+      setLoadingStep('idle');
     }
   };
 
@@ -260,8 +311,17 @@ export function SignInScreen({
                 d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
               />
             </svg>
-            <span>{loading ? 'Đang đăng nhập...' : 'Đăng nhập bằng Google'}</span>
+            <span>
+              {loading
+                ? loadingStep === 'sync_schedule'
+                  ? 'Đang đồng bộ Google Auth & Lịch...'
+                  : 'Đang đăng nhập...'
+                : 'Đăng nhập bằng Google'}
+            </span>
           </button>
+          <p className="text-[11px] text-slate-500 leading-snug">
+            Tự động kết nối Google Auth để đồng bộ Lịch làm việc realtime ngay khi đăng nhập.
+          </p>
 
           {supabaseAvailable && (
             <div className="flex items-center justify-center gap-3 text-xs">

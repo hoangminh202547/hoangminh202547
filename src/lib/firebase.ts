@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  signInWithCredential,
   signInWithPopup,
   signOut,
   type User,
@@ -91,9 +92,57 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
-export async function signInWithGmail(): Promise<User> {
-  const result = await signInWithPopup(auth, googleAuthProvider);
+export async function signInWithGmail(loginHint?: string): Promise<User> {
+  const provider = new GoogleAuthProvider();
+  const params: Record<string, string> = { prompt: 'select_account' };
+  if (loginHint && loginHint.trim()) {
+    params.login_hint = loginHint.trim();
+  }
+  provider.setCustomParameters(params);
+  const result = await signInWithPopup(auth, provider);
   return result.user;
+}
+
+let pendingTokenLink: Promise<User | null> | null = null;
+
+export async function waitForPendingGoogleTokenLink(): Promise<User | null> {
+  if (pendingTokenLink) {
+    try {
+      return await pendingTokenLink;
+    } catch {
+      return auth.currentUser;
+    }
+  }
+  return auth.currentUser;
+}
+
+export async function signInWithFirebaseGoogleToken(
+  idToken?: string | null,
+  accessToken?: string | null,
+  expectedEmail?: string | null
+): Promise<User | null> {
+  if (!idToken && !accessToken) return null;
+  const targetEmail = (expectedEmail || '').trim().toLowerCase();
+  const currentEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  if (auth.currentUser && (!targetEmail || currentEmail === targetEmail)) {
+    return auth.currentUser;
+  }
+  if (pendingTokenLink) {
+    return pendingTokenLink;
+  }
+  const run = (async () => {
+    const credential = GoogleAuthProvider.credential(idToken ?? null, accessToken ?? null);
+    const result = await signInWithCredential(auth, credential);
+    return result.user;
+  })();
+  pendingTokenLink = run;
+  try {
+    return await run;
+  } finally {
+    if (pendingTokenLink === run) {
+      pendingTokenLink = null;
+    }
+  }
 }
 
 export async function signOutAccount(): Promise<void> {

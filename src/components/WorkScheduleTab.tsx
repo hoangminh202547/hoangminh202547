@@ -342,7 +342,7 @@ export function WorkScheduleTab({
   const handleConnectGoogleAuth = async () => {
     setSigningInGoogle(true);
     try {
-      await signInWithGmail();
+      await signInWithGmail(currentUser.email || undefined);
       onNotify('success', 'Đã kết nối Google Auth & Firestore realtime.');
     } catch (err) {
       onNotify(
