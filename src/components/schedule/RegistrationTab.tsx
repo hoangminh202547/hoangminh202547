@@ -38,6 +38,8 @@ interface RegistrationTabProps {
   currentName: string;
   currentDepartment: string;
   scheduleLevel: SchedulePermissionLevel;
+  canCreate?: boolean;
+  firestoreAccessIssue?: string | null;
   registrations: ShiftRegistration[];
   officialSchedules: OfficialWorkSchedule[];
   loading: boolean;
@@ -45,7 +47,7 @@ interface RegistrationTabProps {
     shiftType: ScheduleShiftCode;
     dates: string[];
     note: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   onApproveOne: (reg: ShiftRegistration) => Promise<void>;
   onApproveAll: (regs: ShiftRegistration[]) => Promise<void>;
   onRejectOne: (reg: ShiftRegistration) => Promise<void>;
@@ -61,6 +63,8 @@ export function RegistrationTab({
   currentName,
   currentDepartment,
   scheduleLevel,
+  canCreate = true,
+  firestoreAccessIssue = null,
   registrations,
   officialSchedules,
   loading,
@@ -118,6 +122,20 @@ export function RegistrationTab({
   );
 
   const formValidation = useMemo(() => {
+    if (!canCreate) {
+      return {
+        blocked: true,
+        blockMessage: 'Bạn chưa được cấp quyền gửi đăng ký lịch làm việc.',
+        warnings: [] as string[],
+      };
+    }
+    if (firestoreAccessIssue) {
+      return {
+        blocked: true,
+        blockMessage: firestoreAccessIssue,
+        warnings: [] as string[],
+      };
+    }
     const selectedDates = enableDate2 ? [date1, date2] : [date1];
     if (!date1 || (enableDate2 && !date2)) {
       return { blocked: true, blockMessage: 'Vui lòng chọn đầy đủ ngày đăng ký.', warnings: [] as string[] };
@@ -188,6 +206,8 @@ export function RegistrationTab({
 
     return { blocked: false, blockMessage: '', warnings };
   }, [
+    canCreate,
+    firestoreAccessIssue,
     date1,
     date2,
     enableDate2,
@@ -208,13 +228,20 @@ export function RegistrationTab({
     const dates = enableDate2 ? [date1, date2] : [date1];
     setSubmitting(true);
     try {
-      await onSubmitRegistration({
+      const ok = await onSubmitRegistration({
         shiftType,
         dates,
         note: note.trim().slice(0, 300),
       });
-      setNote('');
-      setEnableDate2(false);
+      if (ok) {
+        setNote('');
+        setEnableDate2(false);
+      }
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Không thể gửi đăng ký lịch làm việc.'
+      );
     } finally {
       setSubmitting(false);
     }

@@ -58,6 +58,11 @@ import { ConflictDialog } from './components/ConflictDialog';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SignInScreen } from './components/SignInScreen';
 import { SyncStatusBadge } from './components/SyncStatusBadge';
+import {
+  deleteMemberFromFirestore,
+  syncAllMembersToFirestore,
+  syncSingleMemberToFirestore,
+} from './lib/accessFirestoreSync';
 import { appCache } from './lib/cache';
 import {
   OperationType,
@@ -1212,6 +1217,14 @@ function MainApp() {
       setSchedules(res.schedules);
       if (permissions.role === 'store_manager') {
         setAuthorizedMembers(res.members);
+        if (auth.currentUser && res.members.length > 0) {
+          void syncAllMembersToFirestore(
+            res.members,
+            currentUserRef.current?.email || SUPER_ADMIN_EMAIL
+          ).catch((err) => {
+            console.warn('Không thể đồng bộ phân quyền sang Firestore:', err);
+          });
+        }
       }
       if (permissions.activityView) {
         setActivityLogs(filterLogsLast60Days(res.logs));
@@ -1329,6 +1342,16 @@ function MainApp() {
               : [...prev, newRow];
             return [...next].sort((a, b) => a.email.localeCompare(b.email));
           });
+          if (auth.currentUser) {
+            if (eventType === 'DELETE' && oldId) {
+              void deleteMemberFromFirestore(oldId).catch(() => {});
+            } else if (newRow) {
+              void syncSingleMemberToFirestore(
+                newRow,
+                currentUserEmail || SUPER_ADMIN_EMAIL
+              ).catch(() => {});
+            }
+          }
         }
         if (
           newRow &&
@@ -1463,6 +1486,32 @@ function MainApp() {
     refreshSupabaseAccess,
     refreshShiftsAndRules,
     notify,
+  ]);
+
+  // Ensure Firestore authorized_emails stays synced whenever store_manager has Google Auth connected
+  useEffect(() => {
+    if (
+      backendMode !== 'supabase' ||
+      !permissions.authorized ||
+      permissions.role !== 'store_manager' ||
+      !firebaseUser ||
+      authorizedMembers.length === 0
+    ) {
+      return;
+    }
+    void syncAllMembersToFirestore(
+      authorizedMembers,
+      currentUserEmail || SUPER_ADMIN_EMAIL
+    ).catch((err) => {
+      console.warn('Đồng bộ authorized_emails Firestore:', err);
+    });
+  }, [
+    backendMode,
+    permissions.authorized,
+    permissions.role,
+    firebaseUser,
+    authorizedMembers,
+    currentUserEmail,
   ]);
 
   // ============================================================================
@@ -1834,6 +1883,18 @@ function MainApp() {
             : [...prev, saved];
           return [...next].sort((a, b) => a.email.localeCompare(b.email));
         });
+        let fbSyncNote = '';
+        if (auth.currentUser) {
+          try {
+            await syncSingleMemberToFirestore(saved, currentUser.email);
+          } catch (err) {
+            console.warn('Lỗi đồng bộ phân quyền sang Firestore:', err);
+            fbSyncNote = ' (Lưu ý: chưa đồng bộ được sang Firestore Lịch làm việc)';
+          }
+        } else {
+          fbSyncNote =
+            ' (Lưu ý: hãy kết nối Google Auth để đồng bộ quyền Lịch làm việc cho nhân sự)';
+        }
         setSyncState('synced');
         setLastSyncedAt(new Date().toISOString());
         await recordActivity(
@@ -1846,9 +1907,11 @@ function MainApp() {
         realtimeRef.current?.broadcast('ACCESS_UPDATED', { email: cleanEmail });
         notify(
           'success',
-          params.isEdit
-            ? `Đã cập nhật phân quyền cho ${cleanEmail}`
-            : `Đã cấp quyền truy cập cho ${cleanEmail}`
+          `${
+            params.isEdit
+              ? `Đã cập nhật phân quyền cho ${cleanEmail}`
+              : `Đã cấp quyền truy cập cho ${cleanEmail}`
+          }${fbSyncNote}`
         );
         return;
       }
@@ -1884,22 +1947,22 @@ function MainApp() {
           grantedBy,
           updatedAt: serverTimestamp(),
         };
-        if (params.isEdit) {
+        const existing = await getDoc(ref);
+        if (existing.exists()) {
           await updateDoc(ref, fbPayload);
-          notify('success', `Đã cập nhật phân quyền cho ${cleanEmail}`);
         } else {
-          const existing = await getDoc(ref);
-          if (existing.exists()) {
-            await updateDoc(ref, fbPayload);
-          } else {
-            await setDoc(ref, {
-              email: cleanEmail,
-              ...fbPayload,
-              createdAt: serverTimestamp(),
-            });
-          }
-          notify('success', `Đã cấp quyền truy cập cho ${cleanEmail}`);
+          await setDoc(ref, {
+            email: cleanEmail,
+            ...fbPayload,
+            createdAt: serverTimestamp(),
+          });
         }
+        notify(
+          'success',
+          params.isEdit
+            ? `Đã cập nhật phân quyền cho ${cleanEmail}`
+            : `Đã cấp quyền truy cập cho ${cleanEmail}`
+        );
       } catch (error) {
         reportFirestoreError(
           error,
@@ -1962,6 +2025,9 @@ function MainApp() {
           return;
         }
         setAuthorizedMembers((prev) => prev.filter((m) => m.id !== member.id));
+        if (auth.currentUser) {
+          void deleteMemberFromFirestore(member.email || member.id).catch(() => {});
+        }
         setSyncState('synced');
         setLastSyncedAt(new Date().toISOString());
         await recordActivity(
@@ -3225,6 +3291,7 @@ function MainApp() {
                 currentUser={currentUser}
                 firebaseUser={firebaseUser}
                 scheduleLevel={effectiveScheduleLevel}
+                canCreateSchedule={permissions.scheduleCreate}
                 canExport={exportCaps.allowImage}
                 canExportExcel={exportCaps.allowExcel}
                 departmentLabel={ROLE_LABELS[permissions.role]}

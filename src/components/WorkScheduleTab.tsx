@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User as FirebaseUser } from 'firebase/auth';
+import { doc, onSnapshot } from 'firebase/firestore';
 import {
+  AlertTriangle,
   CalendarCheck2,
   CalendarPlus,
   ChevronDown,
@@ -10,11 +12,16 @@ import {
   LogIn,
   Monitor,
   Plus,
+  RefreshCw,
   Smartphone,
 } from 'lucide-react';
-import { signInWithGmail } from '../lib/firebase';
+import { db, signInWithGmail } from '../lib/firebase';
 import type { ExportOrientation } from '../lib/media';
-import { emailToKey, normalizeEmail } from '../lib/permissions';
+import {
+  SUPER_ADMIN_EMAIL,
+  emailToKey,
+  normalizeEmail,
+} from '../lib/permissions';
 import { exportWeeklyMatrixToExcel, type MatrixExportRow } from '../lib/scheduleExport';
 import {
   approveRegistrationsAndPublish,
@@ -64,6 +71,7 @@ interface WorkScheduleTabProps {
   currentUser: AuthenticatedUser;
   firebaseUser: FirebaseUser | null;
   scheduleLevel: SchedulePermissionLevel;
+  canCreateSchedule?: boolean;
   canExport: boolean;
   canExportExcel?: boolean;
   departmentLabel: string;
@@ -79,10 +87,50 @@ interface WorkScheduleTabProps {
 
 type ScheduleSubTab = 'register' | 'matrix';
 
+function formatScheduleFirestoreError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  let inner = raw;
+  if (raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        inner = parsed.error;
+      }
+    } catch {
+      // Keep raw message if JSON parsing fails
+    }
+  }
+  const lower = inner.toLowerCase();
+  if (
+    lower.includes('permission-denied') ||
+    lower.includes('missing or insufficient permissions')
+  ) {
+    return `${fallback}: Tài khoản Google chưa được đồng bộ quyền Lịch làm việc trên Firestore. Vui lòng nhờ Quản lý lưu lại phân quyền hoặc kiểm tra đúng tài khoản Gmail.`;
+  }
+  if (
+    lower.includes('unauthenticated') ||
+    lower.includes('phiên google auth')
+  ) {
+    return `${fallback}: Phiên Google Auth chưa sẵn sàng hoặc đã hết hạn. Vui lòng kết nối lại Google Auth.`;
+  }
+  if (lower.includes('failed-precondition') || lower.includes('index')) {
+    return `${fallback}: Thiếu chỉ mục truy vấn Firestore. Vui lòng liên hệ Quản trị viên.`;
+  }
+  if (
+    lower.includes('unavailable') ||
+    lower.includes('offline') ||
+    lower.includes('network')
+  ) {
+    return `${fallback}: Không thể kết nối máy chủ Firestore. Vui lòng kiểm tra mạng và thử lại.`;
+  }
+  return inner ? `${fallback}: ${inner}` : fallback;
+}
+
 export function WorkScheduleTab({
   currentUser,
   firebaseUser,
   scheduleLevel,
+  canCreateSchedule = true,
   canExport,
   canExportExcel,
   departmentLabel,
@@ -103,6 +151,8 @@ export function WorkScheduleTab({
   const [schedulesLoading, setSchedulesLoading] = useState(true);
 
   const [matrixConfig, setMatrixConfig] = useState<ScheduleMatrixConfig | null>(null);
+  const [firestoreAccessIssue, setFirestoreAccessIssue] = useState<string | null>(null);
+  const [firestoreAccessEpoch, setFirestoreAccessEpoch] = useState(0);
 
   // Week navigation shared across matrix & top header exports
   const [weekAnchor, setWeekAnchor] = useState<Date>(() => getMondayOfWeek(new Date()));
@@ -122,6 +172,15 @@ export function WorkScheduleTab({
   const latestMatrixRowsRef = useRef<MatrixExportRow[] | null>(null);
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
+  const firestoreAccessSigRef = useRef<string | null>(null);
+  const firestoreAccessIssueRef = useRef<string | null>(null);
+  firestoreAccessIssueRef.current = firestoreAccessIssue;
+
+  const appEmail = normalizeEmail(currentUser.email || '');
+  const googleEmail = normalizeEmail(firebaseUser?.email || '');
+  const hasEmailMismatch = Boolean(
+    firebaseUser && appEmail && googleEmail && appEmail !== googleEmail
+  );
 
   useEffect(() => {
     if (!exportMenuOpen) return;
@@ -144,6 +203,58 @@ export function WorkScheduleTab({
   const canEdit = scheduleLevel !== 'view';
   const canManage = scheduleLevel === 'manage' || scheduleLevel === 'admin';
   const actorUid = firebaseUser?.uid || '';
+
+  // Monitor user's own authorized_emails doc on Firestore so schedule subscriptions
+  // auto-recover in real time when Admin syncs permissions.
+  useEffect(() => {
+    firestoreAccessSigRef.current = null;
+    if (!firebaseUser?.email) {
+      setFirestoreAccessIssue(null);
+      return;
+    }
+    const cleanGoogleEmail = normalizeEmail(firebaseUser.email);
+    if (!cleanGoogleEmail || cleanGoogleEmail === SUPER_ADMIN_EMAIL) {
+      setFirestoreAccessIssue(null);
+      return;
+    }
+
+    const accessRef = doc(db, 'authorized_emails', emailToKey(cleanGoogleEmail));
+    const unsub = onSnapshot(
+      accessRef,
+      (snap) => {
+        const data = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+        const sig = data
+          ? `1:${Boolean(data.active)}:${Boolean(data.allowSchedule)}:${String(data.role || '')}:${String(data.scheduleLevel || '')}`
+          : '0';
+
+        if (!data) {
+          setFirestoreAccessIssue(
+            `Tài khoản Google (${cleanGoogleEmail}) chưa được đồng bộ quyền Lịch làm việc lên Firestore. Vui lòng nhờ Quản lý mở ứng dụng (có kết nối Google) hoặc lưu lại phân quyền của bạn.`
+          );
+        } else if (data.active !== true) {
+          setFirestoreAccessIssue(
+            'Tài khoản của bạn đang bị tạm khóa quyền trên Firestore Lịch làm việc.'
+          );
+        } else if (data.allowSchedule !== true || data.role === 'viewer') {
+          setFirestoreAccessIssue(
+            'Tài khoản chưa được bật quyền sử dụng phân hệ Lịch làm việc trên Firestore.'
+          );
+        } else {
+          setFirestoreAccessIssue(null);
+        }
+
+        if (firestoreAccessSigRef.current !== null && firestoreAccessSigRef.current !== sig) {
+          setFirestoreAccessEpoch((n) => n + 1);
+        }
+        firestoreAccessSigRef.current = sig;
+      },
+      () => {
+        // Non-fatal: subscription error handlers report exact issue if blocked
+      }
+    );
+
+    return () => unsub();
+  }, [firebaseUser]);
 
   // Subscribe to shiftRegistrations, workSchedules, scheduleConfigs/weekly_matrix
   useEffect(() => {
@@ -168,7 +279,12 @@ export function WorkScheduleTab({
       },
       (err) => {
         setRegsLoading(false);
-        onNotifyRef.current('error', `Không thể tải danh sách đăng ký ca: ${err.message}`);
+        if (!firestoreAccessIssueRef.current) {
+          onNotifyRef.current(
+            'error',
+            formatScheduleFirestoreError(err, 'Không thể tải danh sách đăng ký ca')
+          );
+        }
       }
     );
 
@@ -180,7 +296,12 @@ export function WorkScheduleTab({
       },
       (err) => {
         setSchedulesLoading(false);
-        onNotifyRef.current('error', `Không thể tải lịch tuần chính thức: ${err.message}`);
+        if (!firestoreAccessIssueRef.current) {
+          onNotifyRef.current(
+            'error',
+            formatScheduleFirestoreError(err, 'Không thể tải lịch tuần chính thức')
+          );
+        }
       }
     );
 
@@ -198,7 +319,7 @@ export function WorkScheduleTab({
       unsubScheds();
       unsubConfig();
     };
-  }, [firebaseUser, canManage, canEdit]);
+  }, [firebaseUser, canManage, canEdit, firestoreAccessEpoch]);
 
   // Build unified staff directory (current user + schedules + registrations + teamMembers)
   const staffDirectory = useMemo<ScheduleStaffMember[]>(() => {
@@ -355,8 +476,31 @@ export function WorkScheduleTab({
   };
 
   const handleSubmitRegistration = useCallback(
-    async (payload: { shiftType: ScheduleShiftCode; dates: string[]; note: string }) => {
-      if (!firebaseUser) return;
+    async (payload: {
+      shiftType: ScheduleShiftCode;
+      dates: string[];
+      note: string;
+    }): Promise<boolean> => {
+      if (!firebaseUser) {
+        onNotify('error', 'Vui lòng kết nối Google Auth trước khi đăng ký lịch.');
+        return false;
+      }
+      if (!canCreateSchedule) {
+        onNotify('error', 'Bạn chưa được cấp quyền gửi đăng ký lịch làm việc.');
+        return false;
+      }
+      if (hasEmailMismatch) {
+        onNotify(
+          'error',
+          `Tài khoản Google (${firebaseUser.email}) đang khác với tài khoản đăng nhập (${currentUser.email}). Vui lòng kết nối lại đúng Gmail.`
+        );
+        return false;
+      }
+      if (firestoreAccessIssue) {
+        onNotify('error', firestoreAccessIssue);
+        return false;
+      }
+
       // Validate weekday DO quota cleanly before batch write
       if (payload.shiftType === 'do') {
         for (let i = 0; i < payload.dates.length; i++) {
@@ -365,36 +509,49 @@ export function WorkScheduleTab({
           const check = evaluateDoSubmission(registrations, officialSchedules, dt, extra);
           if (!check.allowed) {
             onNotify('error', check.message);
-            return;
+            return false;
           }
         }
       }
 
-      await createShiftRegistrationsBatch({
-        staffUid: firebaseUser.uid,
-        staffName: currentUser.displayName || 'Nhân viên',
-        department: departmentLabel || 'Nhân viên',
-        shiftType: payload.shiftType,
-        dates: payload.dates,
-        note: payload.note,
-      });
+      try {
+        await createShiftRegistrationsBatch({
+          staffUid: firebaseUser.uid,
+          staffName: currentUser.displayName || 'Nhân viên',
+          department: departmentLabel || 'Nhân viên',
+          shiftType: payload.shiftType,
+          dates: payload.dates,
+          note: payload.note,
+        });
 
-      const meta = getShiftMeta(payload.shiftType);
-      onScheduleActivity?.(
-        'create',
-        payload.dates.join(','),
-        `Đăng ký ${meta.label} (${payload.dates.map(formatViDate).join(', ')})`
-      );
-      onNotify(
-        'success',
-        `Đã gửi đăng ký ${meta.shortLabel} cho ${payload.dates.length} ngày.`
-      );
+        const meta = getShiftMeta(payload.shiftType);
+        onScheduleActivity?.(
+          'create',
+          payload.dates.join(','),
+          `Đăng ký ${meta.label} (${payload.dates.map(formatViDate).join(', ')})`
+        );
+        onNotify(
+          'success',
+          `Đã gửi đăng ký ${meta.shortLabel} cho ${payload.dates.length} ngày.`
+        );
+        return true;
+      } catch (err) {
+        onNotify(
+          'error',
+          formatScheduleFirestoreError(err, 'Không thể gửi đăng ký lịch làm việc')
+        );
+        return false;
+      }
     },
     [
       firebaseUser,
+      canCreateSchedule,
+      hasEmailMismatch,
+      firestoreAccessIssue,
       registrations,
       officialSchedules,
       currentUser.displayName,
+      currentUser.email,
       departmentLabel,
       onScheduleActivity,
       onNotify,
@@ -411,15 +568,19 @@ export function WorkScheduleTab({
         );
         return;
       }
-      await approveRegistrationsAndPublish([reg], actorUid ? [actorUid] : []);
-      onScheduleActivity?.(
-        'approve',
-        reg.id,
-        `Duyệt đăng ký ${getShiftMeta(reg.shiftType).shortLabel} của ${reg.staffName} (${formatViDate(
-          reg.date
-        )})`
-      );
-      onNotify('success', `Đã duyệt & phát hành ca của ${reg.staffName}.`);
+      try {
+        await approveRegistrationsAndPublish([reg], actorUid ? [actorUid] : []);
+        onScheduleActivity?.(
+          'approve',
+          reg.id,
+          `Duyệt đăng ký ${getShiftMeta(reg.shiftType).shortLabel} của ${reg.staffName} (${formatViDate(
+            reg.date
+          )})`
+        );
+        onNotify('success', `Đã duyệt & phát hành ca của ${reg.staffName}.`);
+      } catch (err) {
+        onNotify('error', formatScheduleFirestoreError(err, 'Không thể duyệt đăng ký ca'));
+      }
     },
     [canManage, scheduleLevel, registrations, officialSchedules, actorUid, onScheduleActivity, onNotify]
   );
@@ -437,19 +598,26 @@ export function WorkScheduleTab({
         );
         return;
       }
-      await approveRegistrationsAndPublish(eligible, actorUid ? [actorUid] : []);
-      const skipped = regs.length - eligible.length;
-      onScheduleActivity?.(
-        'approve',
-        `bulk-${eligible.length}`,
-        `Duyệt hàng loạt ${eligible.length} đăng ký ca làm`
-      );
-      onNotify(
-        'success',
-        skipped > 0
-          ? `Đã duyệt ${eligible.length} đăng ký (giữ lại ${skipped} ca DO cuối tuần chờ Quản trị).`
-          : `Đã duyệt tất cả ${eligible.length} đăng ký và cập nhật vào lịch tuần.`
-      );
+      try {
+        await approveRegistrationsAndPublish(eligible, actorUid ? [actorUid] : []);
+        const skipped = regs.length - eligible.length;
+        onScheduleActivity?.(
+          'approve',
+          `bulk-${eligible.length}`,
+          `Duyệt hàng loạt ${eligible.length} đăng ký ca làm`
+        );
+        onNotify(
+          'success',
+          skipped > 0
+            ? `Đã duyệt ${eligible.length} đăng ký (giữ lại ${skipped} ca DO cuối tuần chờ Quản trị).`
+            : `Đã duyệt tất cả ${eligible.length} đăng ký và cập nhật vào lịch tuần.`
+        );
+      } catch (err) {
+        onNotify(
+          'error',
+          formatScheduleFirestoreError(err, 'Không thể duyệt hàng loạt đăng ký')
+        );
+      }
     },
     [canManage, scheduleLevel, registrations, officialSchedules, actorUid, onScheduleActivity, onNotify]
   );
@@ -457,26 +625,34 @@ export function WorkScheduleTab({
   const handleRejectOne = useCallback(
     async (reg: ShiftRegistration) => {
       if (!canManage) return;
-      await rejectShiftRegistration(reg.id);
-      onScheduleActivity?.(
-        'update',
-        reg.id,
-        `Từ chối đăng ký của ${reg.staffName} (${formatViDate(reg.date)})`
-      );
-      onNotify('info', `Đã từ chối đăng ký ngày ${formatViDate(reg.date)} của ${reg.staffName}.`);
+      try {
+        await rejectShiftRegistration(reg.id);
+        onScheduleActivity?.(
+          'update',
+          reg.id,
+          `Từ chối đăng ký của ${reg.staffName} (${formatViDate(reg.date)})`
+        );
+        onNotify('info', `Đã từ chối đăng ký ngày ${formatViDate(reg.date)} của ${reg.staffName}.`);
+      } catch (err) {
+        onNotify('error', formatScheduleFirestoreError(err, 'Không thể từ chối đăng ký'));
+      }
     },
     [canManage, onScheduleActivity, onNotify]
   );
 
   const handleDeleteRegistration = useCallback(
     async (reg: ShiftRegistration) => {
-      await deleteShiftRegistration(reg.id);
-      onScheduleActivity?.(
-        'delete',
-        reg.id,
-        `Xóa đăng ký ca của ${reg.staffName} (${formatViDate(reg.date)})`
-      );
-      onNotify('info', `Đã xóa đăng ký ngày ${formatViDate(reg.date)}.`);
+      try {
+        await deleteShiftRegistration(reg.id);
+        onScheduleActivity?.(
+          'delete',
+          reg.id,
+          `Xóa đăng ký ca của ${reg.staffName} (${formatViDate(reg.date)})`
+        );
+        onNotify('info', `Đã xóa đăng ký ngày ${formatViDate(reg.date)}.`);
+      } catch (err) {
+        onNotify('error', formatScheduleFirestoreError(err, 'Không thể xóa đăng ký ca'));
+      }
     },
     [onScheduleActivity, onNotify]
   );
@@ -515,32 +691,38 @@ export function WorkScheduleTab({
       note: string;
     }) => {
       if (!canEdit) return;
-      if (payload.scheduleId) {
-        await updateOfficialWorkSchedule(payload.scheduleId, {
-          ...payload,
-          memberUids: actorUid ? [actorUid] : [],
-        });
-        onScheduleActivity?.(
-          'update',
-          payload.scheduleId,
-          `Cập nhật ca ${getShiftMeta(payload.shiftType).shortLabel} cho ${payload.staffName} (${formatViDate(
-            payload.date
-          )})`
+      try {
+        if (payload.scheduleId) {
+          await updateOfficialWorkSchedule(payload.scheduleId, {
+            ...payload,
+            memberUids: actorUid ? [actorUid] : [],
+          });
+          onScheduleActivity?.(
+            'update',
+            payload.scheduleId,
+            `Cập nhật ca ${getShiftMeta(payload.shiftType).shortLabel} cho ${payload.staffName} (${formatViDate(
+              payload.date
+            )})`
+          );
+          onNotify('success', `Đã cập nhật lịch cho ${payload.staffName}.`);
+        } else {
+          await createOfficialWorkSchedule({
+            ...payload,
+            memberUids: actorUid ? [actorUid] : [],
+          });
+          onScheduleActivity?.(
+            'create',
+            `${payload.staffUid}_${payload.date}`,
+            `Phân công ca ${getShiftMeta(payload.shiftType).shortLabel} cho ${payload.staffName} (${formatViDate(
+              payload.date
+            )})`
+          );
+          onNotify('success', `Đã phân công ca cho ${payload.staffName}.`);
+        }
+      } catch (err) {
+        throw new Error(
+          formatScheduleFirestoreError(err, 'Không thể lưu phân công ca')
         );
-        onNotify('success', `Đã cập nhật lịch cho ${payload.staffName}.`);
-      } else {
-        await createOfficialWorkSchedule({
-          ...payload,
-          memberUids: actorUid ? [actorUid] : [],
-        });
-        onScheduleActivity?.(
-          'create',
-          `${payload.staffUid}_${payload.date}`,
-          `Phân công ca ${getShiftMeta(payload.shiftType).shortLabel} cho ${payload.staffName} (${formatViDate(
-            payload.date
-          )})`
-        );
-        onNotify('success', `Đã phân công ca cho ${payload.staffName}.`);
       }
     },
     [canEdit, actorUid, onScheduleActivity, onNotify]
@@ -554,30 +736,34 @@ export function WorkScheduleTab({
       isTrucDam: boolean;
     }) => {
       if (!canEdit) return;
-      const meta = getShiftMeta(params.shiftType);
-      await createOfficialWorkSchedule({
-        staffUid: params.staff.uid,
-        staffName: params.staff.name,
-        department: params.staff.department || 'Nhân viên',
-        date: params.date,
-        shiftType: params.shiftType,
-        startTime: meta.startTime,
-        endTime: meta.endTime,
-        isTrucDam: meta.isOffDay ? false : params.isTrucDam,
-        note: '',
-        memberUids: actorUid ? [actorUid] : [],
-      });
-      onScheduleActivity?.(
-        'create',
-        `${params.staff.uid}_${params.date}`,
-        `Gán nhanh ca ${meta.shortLabel} cho ${params.staff.name} (${formatViDate(params.date)})`
-      );
-      onNotify(
-        'success',
-        `Đã gán nhanh ${meta.shortLabel}${
-          params.isTrucDam && !meta.isOffDay ? ' (TĐ)' : ''
-        } cho ${params.staff.name}.`
-      );
+      try {
+        const meta = getShiftMeta(params.shiftType);
+        await createOfficialWorkSchedule({
+          staffUid: params.staff.uid,
+          staffName: params.staff.name,
+          department: params.staff.department || 'Nhân viên',
+          date: params.date,
+          shiftType: params.shiftType,
+          startTime: meta.startTime,
+          endTime: meta.endTime,
+          isTrucDam: meta.isOffDay ? false : params.isTrucDam,
+          note: '',
+          memberUids: actorUid ? [actorUid] : [],
+        });
+        onScheduleActivity?.(
+          'create',
+          `${params.staff.uid}_${params.date}`,
+          `Gán nhanh ca ${meta.shortLabel} cho ${params.staff.name} (${formatViDate(params.date)})`
+        );
+        onNotify(
+          'success',
+          `Đã gán nhanh ${meta.shortLabel}${
+            params.isTrucDam && !meta.isOffDay ? ' (TĐ)' : ''
+          } cho ${params.staff.name}.`
+        );
+      } catch (err) {
+        onNotify('error', formatScheduleFirestoreError(err, 'Không thể gán nhanh ca làm'));
+      }
     },
     [canEdit, actorUid, onScheduleActivity, onNotify]
   );
@@ -585,20 +771,24 @@ export function WorkScheduleTab({
   const handleDeleteOfficialShift = useCallback(
     async (schedule: OfficialWorkSchedule) => {
       if (!canManage) return;
-      await deleteOfficialWorkSchedule(schedule.id);
-      onScheduleActivity?.(
-        'delete',
-        schedule.id,
-        `Xóa ca ${getShiftMeta(schedule.shiftType).shortLabel} của ${schedule.staffName} (${formatViDate(
-          schedule.date
-        )})`
-      );
-      onNotify(
-        'info',
-        `Đã xóa ca ${getShiftMeta(schedule.shiftType).shortLabel} ngày ${formatViDate(
-          schedule.date
-        )}.`
-      );
+      try {
+        await deleteOfficialWorkSchedule(schedule.id);
+        onScheduleActivity?.(
+          'delete',
+          schedule.id,
+          `Xóa ca ${getShiftMeta(schedule.shiftType).shortLabel} của ${schedule.staffName} (${formatViDate(
+            schedule.date
+          )})`
+        );
+        onNotify(
+          'info',
+          `Đã xóa ca ${getShiftMeta(schedule.shiftType).shortLabel} ngày ${formatViDate(
+            schedule.date
+          )}.`
+        );
+      } catch (err) {
+        onNotify('error', formatScheduleFirestoreError(err, 'Không thể xóa ca làm'));
+      }
     },
     [canManage, onScheduleActivity, onNotify]
   );
@@ -615,17 +805,24 @@ export function WorkScheduleTab({
       } catch {
         // Ignore storage errors
       }
-      await saveScheduleMatrixConfig({
-        ...params,
-        memberUids: actorUid ? [actorUid] : [],
-        updatedByName: currentUser.displayName || 'Quản lý',
-      });
-      onScheduleActivity?.(
-        'update',
-        'weekly_matrix',
-        `Đồng bộ cấu hình hiển thị/sắp xếp bảng lịch tuần`
-      );
-      onNotify('success', 'Đã lưu và đồng bộ cấu hình nhân sự lên hệ thống.');
+      try {
+        await saveScheduleMatrixConfig({
+          ...params,
+          memberUids: actorUid ? [actorUid] : [],
+          updatedByName: currentUser.displayName || 'Quản lý',
+        });
+        onScheduleActivity?.(
+          'update',
+          'weekly_matrix',
+          `Đồng bộ cấu hình hiển thị/sắp xếp bảng lịch tuần`
+        );
+        onNotify('success', 'Đã lưu và đồng bộ cấu hình nhân sự lên hệ thống.');
+      } catch (err) {
+        onNotify(
+          'error',
+          formatScheduleFirestoreError(err, 'Không thể lưu cấu hình bảng lịch tuần')
+        );
+      }
     },
     [canEdit, actorUid, currentUser.displayName, onScheduleActivity, onNotify]
   );
@@ -836,6 +1033,48 @@ export function WorkScheduleTab({
         </div>
       </div>
 
+      {/* Email Mismatch or Firestore Sync Warning Banners */}
+      {hasEmailMismatch && (
+        <div
+          role="alert"
+          className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 text-xs sm:text-sm text-amber-900">
+            <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">
+                Tài khoản Google đang kết nối ({firebaseUser.email}) khác với tài khoản đăng nhập ứng dụng ({currentUser.email}).
+              </p>
+              <p className="text-xs text-amber-800 mt-0.5">
+                Hệ thống phân quyền Lịch làm việc kiểm tra theo Gmail kết nối Google Auth. Vui lòng kết nối lại đúng Gmail được cấp quyền.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={signingInGoogle}
+            onClick={() => void handleConnectGoogleAuth()}
+            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-medium hover:bg-amber-700 disabled:opacity-50 inline-flex items-center gap-1.5 shrink-0"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${signingInGoogle ? 'animate-spin' : ''}`} />
+            <span>Kết nối lại bằng {currentUser.email}</span>
+          </button>
+        </div>
+      )}
+
+      {!hasEmailMismatch && firestoreAccessIssue && (
+        <div
+          role="alert"
+          className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex items-start gap-2.5 text-xs sm:text-sm text-amber-900"
+        >
+          <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Chưa đồng bộ đủ quyền Lịch làm việc trên Firestore</p>
+            <p className="text-xs text-amber-800 mt-0.5">{firestoreAccessIssue}</p>
+          </div>
+        </div>
+      )}
+
       {/* Active Sub-Tab Body */}
       {subTab === 'register' ? (
         <RegistrationTab
@@ -843,6 +1082,12 @@ export function WorkScheduleTab({
           currentName={currentUser.displayName || 'Nhân viên'}
           currentDepartment={departmentLabel || 'Nhân viên'}
           scheduleLevel={scheduleLevel}
+          canCreate={canCreateSchedule}
+          firestoreAccessIssue={
+            hasEmailMismatch
+              ? `Tài khoản Google (${firebaseUser.email}) khác với tài khoản ứng dụng (${currentUser.email}).`
+              : firestoreAccessIssue
+          }
           registrations={registrations}
           officialSchedules={officialSchedules}
           loading={regsLoading}
