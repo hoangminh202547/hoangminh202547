@@ -232,6 +232,9 @@ export function GoodsReturnTab({
   const supplierComboRef = useRef<HTMLDivElement | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editingRecord, setEditingRecord] = useState<ReturnRecordItem | null>(null);
+  const [expandedMobilePolicyIds, setExpandedMobilePolicyIds] = useState<Set<string>>(
+    () => new Set()
+  );
 
   const [supplierFilter, setSupplierFilter] = useState('');
   const [itemFilter, setItemFilter] = useState('');
@@ -1606,133 +1609,174 @@ export function GoodsReturnTab({
       </div>
 
       {/* Desktop Table & Mobile Vertical Cards */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="hidden md:block overflow-x-auto">
+      <div className="bg-white border border-black/25 rounded-xl">
+        <div className="hidden md:block overflow-x-auto lg:overflow-visible rounded-t-xl">
           <table className="w-full text-left border-collapse text-sm">
             <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                <th className="py-3 px-3">STT</th>
-                <th className="py-3 px-3">Người PT</th>
-                <th className="py-3 px-3">Tên NCC HT</th>
-                <th className="py-3 px-3">Hàng đổi trả</th>
-                <th className="py-3 px-3">Hình thức</th>
-                <th className="py-3 px-3">Chính sách đổi trả</th>
-                <th className="py-3 px-3">Tiến độ &amp; Ngày xử lý</th>
-                <th className="py-3 px-3">Ngày báo</th>
-                <th className="py-3 px-3 text-right">Thao tác</th>
+              <tr className="bg-slate-100/90 text-xs font-semibold text-slate-700">
+                <th className="py-3 px-3 border-b border-r border-black/25 w-12 text-center">
+                  STT
+                </th>
+                <th className="py-3 px-3 border-b border-r border-black/25 whitespace-nowrap">
+                  Người PT
+                </th>
+                <th className="py-3 px-3 border-b border-r border-black/25">Tên NCC HT</th>
+                <th className="py-3 px-3 border-b border-r border-black/25">Hàng đổi trả</th>
+                <th className="py-3 px-3 border-b border-r border-black/25">Hình thức</th>
+                <th className="py-3 px-3 border-b border-r border-black/25 whitespace-nowrap">
+                  Chính sách đổi trả
+                </th>
+                <th className="py-3 px-3 border-b border-r border-black/25 whitespace-nowrap">
+                  Tiến độ &amp; Ngày xử lý
+                </th>
+                <th className="py-3 px-3 border-b border-r border-black/25 whitespace-nowrap">
+                  Ngày báo
+                </th>
+                <th className="py-3 px-3 border-b border-black/25 text-right whitespace-nowrap">
+                  Thao tác
+                </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={9} className="py-8 text-center text-slate-500">
+                  <td
+                    colSpan={9}
+                    className="py-8 text-center text-slate-500 border-b border-black/20"
+                  >
                     Đang tải hồ sơ đổi trả...
                   </td>
                 </tr>
               ) : visibleRows.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-10 text-center text-slate-500">
+                  <td
+                    colSpan={9}
+                    className="py-10 text-center text-slate-500 border-b border-black/20"
+                  >
                     Không có hồ sơ đổi trả nào phù hợp bộ lọc.
                   </td>
                 </tr>
               ) : (
-                visibleRows.map((item, idx) => (
-                  <tr key={item.id} className="hover:bg-slate-50/70">
-                    <td className="py-3 px-3 font-mono text-xs text-slate-500 tabular-nums">
-                      {(page - 1) * pageSize + idx + 1}
-                    </td>
-                    <td className="py-3 px-3 text-xs font-semibold text-slate-800 whitespace-nowrap">
-                      {extractShortStaffName(item.ptCode) || '—'}
-                    </td>
-                    <td className="py-3 px-3 font-bold text-slate-900">
-                      {item.supplierSystemName}
-                    </td>
-                    <td className="py-3 px-3 text-slate-900 whitespace-pre-line leading-snug">
-                      {item.productSummary}
-                    </td>
-                    <td className="py-3 px-3 text-xs text-slate-700">{item.returnMethod}</td>
-                    <td className="py-3 px-3 text-xs text-slate-700 max-w-[220px]">
-                      {item.returnPolicy ? (
-                        <span className="inline-block font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded-md px-2 py-0.5 leading-snug">
-                          {item.returnPolicy}
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">—</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-3">
-                      <div className="space-y-1">
-                        <select
-                          value={item.progress}
-                          onChange={(e) =>
-                            handleProgressSelectChange(
-                              item,
-                              e.target.value as 'processing' | 'completed'
-                            )
-                          }
-                          aria-label={`Tiến độ ${item.productSummary}`}
-                          className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer ${
-                            item.progress === 'completed'
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                              : 'bg-amber-50 border-amber-200 text-amber-800'
-                          }`}
-                        >
-                          <option value="processing">Đang xử lý</option>
-                          <option value="completed">Đã xử lý</option>
-                        </select>
-
-                        {item.progress === 'completed' && (
-                          <div className="flex items-center gap-2 text-xs text-emerald-700 font-mono tabular-nums">
-                            <span>Ngày xử lý: {formatViDdMmYyyy(item.completedDate)}</span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setCompleteTarget(item);
-                                setCompleteDateInput(item.completedDate || todayStr);
-                              }}
-                              className="font-sans text-[11px] font-medium text-blue-600 hover:underline"
+                visibleRows.map((item, idx) => {
+                  const openUpward =
+                    visibleRows.length > 2 && idx >= visibleRows.length - 2;
+                  return (
+                    <tr key={item.id} className="hover:bg-slate-50/80 transition-colors">
+                      <td className="py-2.5 px-3 border-b border-r border-black/25 font-mono text-xs text-slate-600 tabular-nums text-center">
+                        {(page - 1) * pageSize + idx + 1}
+                      </td>
+                      <td className="py-2.5 px-3 border-b border-r border-black/25 text-xs font-semibold text-slate-800 whitespace-nowrap">
+                        {extractShortStaffName(item.ptCode) || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 border-b border-r border-black/25 font-bold text-slate-900">
+                        {item.supplierSystemName}
+                      </td>
+                      <td className="py-2.5 px-3 border-b border-r border-black/25 text-slate-900 whitespace-pre-line leading-snug">
+                        {item.productSummary}
+                      </td>
+                      <td className="py-2.5 px-3 border-b border-r border-black/25 text-xs text-slate-700">
+                        {item.returnMethod}
+                      </td>
+                      <td className="py-2.5 px-3 border-b border-r border-black/25 text-xs text-slate-700 max-w-[175px]">
+                        {item.returnPolicy ? (
+                          <div
+                            tabIndex={0}
+                            title={item.returnPolicy}
+                            className="relative group/policy inline-block max-w-full align-middle focus:outline-none"
+                          >
+                            <span className="block max-w-[158px] truncate font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded-md px-2 py-1 cursor-help">
+                              {item.returnPolicy}
+                            </span>
+                            <div
+                              role="tooltip"
+                              className={`hidden group-hover/policy:block group-focus-within/policy:block absolute left-0 z-40 w-72 sm:w-80 rounded-lg border border-slate-700 bg-slate-900 text-white text-xs p-2.5 shadow-xl whitespace-pre-line leading-relaxed pointer-events-none ${
+                                openUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+                              }`}
                             >
-                              Đổi ngày
-                            </button>
+                              <p className="text-[11px] font-semibold text-blue-300 mb-1">
+                                Chính sách · {item.supplierSystemName}
+                              </p>
+                              <p className="text-white">{item.returnPolicy}</p>
+                            </div>
                           </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
                         )}
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
-                      {formatViDdMmYyyy(item.reportedDate)}
-                    </td>
-                    <td className="py-3 px-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => startEditRecord(item)}
-                          title="Điều chỉnh phiếu đổi trả"
-                          aria-label="Điều chỉnh"
-                          className="h-8 w-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center"
-                        >
-                          <Pencil className="h-4 w-4" />
-                        </button>
-                        {canDelete && (
+                      </td>
+                      <td className="py-2.5 px-3 border-b border-r border-black/25">
+                        <div className="space-y-1">
+                          <select
+                            value={item.progress}
+                            onChange={(e) =>
+                              handleProgressSelectChange(
+                                item,
+                                e.target.value as 'processing' | 'completed'
+                              )
+                            }
+                            aria-label={`Tiến độ ${item.productSummary}`}
+                            className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer ${
+                              item.progress === 'completed'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-amber-50 border-amber-200 text-amber-800'
+                            }`}
+                          >
+                            <option value="processing">Đang xử lý</option>
+                            <option value="completed">Đã xử lý</option>
+                          </select>
+
+                          {item.progress === 'completed' && (
+                            <div className="flex items-center gap-2 text-xs text-emerald-700 font-mono tabular-nums">
+                              <span>Ngày xử lý: {formatViDdMmYyyy(item.completedDate)}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCompleteTarget(item);
+                                  setCompleteDateInput(item.completedDate || todayStr);
+                                }}
+                                className="font-sans text-[11px] font-medium text-blue-600 hover:underline"
+                              >
+                                Đổi ngày
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 border-b border-r border-black/25 font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
+                        {formatViDdMmYyyy(item.reportedDate)}
+                      </td>
+                      <td className="py-2.5 px-3 border-b border-black/25 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => setDeleteTarget(item)}
-                            className="min-h-[34px] p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
-                            title="Xóa phiếu đổi trả"
+                            onClick={() => startEditRecord(item)}
+                            title="Điều chỉnh phiếu đổi trả"
+                            aria-label="Điều chỉnh"
+                            className="h-8 w-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center"
                           >
-                            <Trash2 className="h-4 w-4" />
+                            <Pencil className="h-4 w-4" />
                           </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))
+                          {canDelete && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(item)}
+                              className="min-h-[34px] p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
+                              title="Xóa phiếu đổi trả"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
 
         {/* Mobile Portrait Vertical Cards */}
-        <div className="md:hidden divide-y divide-slate-200">
+        <div className="md:hidden divide-y divide-black/20">
           {loading ? (
             <div className="p-6 text-center text-sm text-slate-500">Đang tải hồ sơ đổi trả...</div>
           ) : visibleRows.length === 0 ? (
@@ -1740,104 +1784,125 @@ export function GoodsReturnTab({
               Không có hồ sơ đổi trả nào phù hợp bộ lọc.
             </div>
           ) : (
-            visibleRows.map((item, idx) => (
-              <div key={item.id} className="p-4 space-y-2.5 text-[15px]">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <span className="font-mono text-xs text-slate-500 mr-2 tabular-nums">
-                      #{(page - 1) * pageSize + idx + 1}
-                    </span>
-                    <span className="font-bold text-slate-900">{item.supplierSystemName}</span>
-                  </div>
-                  <div className="inline-flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => startEditRecord(item)}
-                      title="Điều chỉnh phiếu đổi trả"
-                      aria-label="Điều chỉnh"
-                      className="h-8 w-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center"
-                    >
-                      <Pencil className="h-4 w-4" />
-                    </button>
-                    {canDelete && (
+            visibleRows.map((item, idx) => {
+              const policyExpanded = expandedMobilePolicyIds.has(item.id);
+              return (
+                <div key={item.id} className="p-4 space-y-2.5 text-[15px]">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-mono text-xs text-slate-500 mr-2 tabular-nums">
+                        #{(page - 1) * pageSize + idx + 1}
+                      </span>
+                      <span className="font-bold text-slate-900">{item.supplierSystemName}</span>
+                    </div>
+                    <div className="inline-flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => setDeleteTarget(item)}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 shrink-0"
-                        aria-label="Xóa phiếu"
+                        onClick={() => startEditRecord(item)}
+                        title="Điều chỉnh phiếu đổi trả"
+                        aria-label="Điều chỉnh"
+                        className="h-8 w-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center"
                       >
-                        <Trash2 className="h-4 w-4" />
+                        <Pencil className="h-4 w-4" />
                       </button>
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(item)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 shrink-0"
+                          aria-label="Xóa phiếu"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <p className="font-medium text-slate-900 leading-snug whitespace-pre-line">
+                    {item.productSummary}
+                  </p>
+
+                  <div className="rounded-lg bg-slate-50 border border-black/20 overflow-hidden divide-y divide-black/15 text-sm">
+                    <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+                      <span className="text-slate-500">Người PT:</span>
+                      <span className="font-semibold text-slate-900">
+                        {extractShortStaffName(item.ptCode) || '—'}
+                      </span>
+                    </div>
+                    <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+                      <span className="text-slate-500">Hình thức:</span>
+                      <span className="text-slate-800 text-right">{item.returnMethod || '—'}</span>
+                    </div>
+                    <div className="px-3 py-1.5 flex items-start justify-between gap-2">
+                      <span className="text-slate-500 shrink-0">Chính sách đổi trả:</span>
+                      {item.returnPolicy ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedMobilePolicyIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(item.id)) next.delete(item.id);
+                              else next.add(item.id);
+                              return next;
+                            })
+                          }
+                          className={`text-blue-800 font-medium text-right max-w-[65%] ${
+                            policyExpanded ? 'whitespace-pre-line' : 'truncate'
+                          }`}
+                          title="Chạm để xem đầy đủ chính sách đổi trả"
+                        >
+                          {item.returnPolicy}
+                        </button>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </div>
+                    <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+                      <span className="text-slate-500">Ngày báo:</span>
+                      <span className="font-mono text-slate-800 tabular-nums">
+                        {formatViDdMmYyyy(item.reportedDate)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <select
+                      value={item.progress}
+                      onChange={(e) =>
+                        handleProgressSelectChange(
+                          item,
+                          e.target.value as 'processing' | 'completed'
+                        )
+                      }
+                      className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-sm font-semibold ${
+                        item.progress === 'completed'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-800'
+                      }`}
+                    >
+                      <option value="processing">Đang xử lý</option>
+                      <option value="completed">Đã xử lý</option>
+                    </select>
+
+                    {item.progress === 'completed' && (
+                      <div className="flex items-center gap-2 text-xs text-emerald-700 font-mono tabular-nums">
+                        <span>Đã xử lý: {formatViDdMmYyyy(item.completedDate)}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCompleteTarget(item);
+                            setCompleteDateInput(item.completedDate || todayStr);
+                          }}
+                          className="font-sans font-semibold text-blue-600 underline"
+                        >
+                          Sửa ngày
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>
-
-                <p className="font-medium text-slate-900 leading-snug whitespace-pre-line">
-                  {item.productSummary}
-                </p>
-
-                <div className="rounded-lg bg-slate-50 p-3 space-y-1.5 text-sm">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">Người PT:</span>
-                    <span className="font-semibold text-slate-900">
-                      {extractShortStaffName(item.ptCode) || '—'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">Hình thức:</span>
-                    <span className="text-slate-800 text-right">{item.returnMethod || '—'}</span>
-                  </div>
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="text-slate-500 shrink-0">Chính sách đổi trả:</span>
-                    <span className="text-blue-800 font-medium text-right">
-                      {item.returnPolicy || '—'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">Ngày báo:</span>
-                    <span className="font-mono text-slate-800 tabular-nums">
-                      {formatViDdMmYyyy(item.reportedDate)}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <select
-                    value={item.progress}
-                    onChange={(e) =>
-                      handleProgressSelectChange(
-                        item,
-                        e.target.value as 'processing' | 'completed'
-                      )
-                    }
-                    className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-sm font-semibold ${
-                      item.progress === 'completed'
-                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                        : 'bg-amber-50 border-amber-200 text-amber-800'
-                    }`}
-                  >
-                    <option value="processing">Đang xử lý</option>
-                    <option value="completed">Đã xử lý</option>
-                  </select>
-
-                  {item.progress === 'completed' && (
-                    <div className="flex items-center gap-2 text-xs text-emerald-700 font-mono tabular-nums">
-                      <span>Đã xử lý: {formatViDdMmYyyy(item.completedDate)}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCompleteTarget(item);
-                          setCompleteDateInput(item.completedDate || todayStr);
-                        }}
-                        className="font-sans font-semibold text-blue-600 underline"
-                      >
-                        Sửa ngày
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 
