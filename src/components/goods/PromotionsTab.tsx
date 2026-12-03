@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  CalendarCheck,
   CheckCircle2,
   Download,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
   X,
@@ -25,7 +28,7 @@ import {
 import type { ExportOrientation } from '../../lib/media';
 import type { StructuredExportSpec } from '../../lib/exportEngine';
 import { extractShortStaffName } from '../../lib/permissions';
-import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
+import { formatViDate } from '../../lib/scheduleMeta';
 import {
   batchSyncActivePromotions,
   deleteAllPromotions,
@@ -35,10 +38,12 @@ import {
   fetchAllPromotionsForSync,
   fetchAuthorizedStaffOptions,
   fetchPromotionsPage,
+  fetchPromotionSummaryStats,
   lookupCatalogItemDirect,
   upsertPromotionItem,
   useScopedRealtime,
   type AuthorizedStaffOption,
+  type PromotionSummaryStats,
 } from '../../lib/supabaseOps';
 import type {
   AuthenticatedUser,
@@ -78,6 +83,16 @@ function normalizePromoLookupKey(val: string | undefined | null): string {
 function calcPromoPrice(regularPrice: number, discountRate: number): number {
   const rate = Math.max(0, Math.min(100, Number(discountRate) || 0));
   return Math.round(Math.max(0, Number(regularPrice) || 0) * (1 - rate / 100));
+}
+
+function formatRealtimeStamp(date: Date): string {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const mo = String(date.getMonth() + 1).padStart(2, '0');
+  const yyyy = date.getFullYear();
+  return `${hh}:${mm}:${ss} · ${dd}/${mo}/${yyyy}`;
 }
 
 interface PromoSyncUpdateItem {
@@ -167,6 +182,9 @@ export function PromotionsTab({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [deletingAll, setDeletingAll] = useState(false);
+  const [promoStats, setPromoStats] = useState<PromotionSummaryStats | null>(null);
+  const [realtimeRefreshing, setRealtimeRefreshing] = useState(false);
+  const [lastRealtimeSyncedAt, setLastRealtimeSyncedAt] = useState<Date>(() => new Date());
 
   // Idle auto-reset filters ONLY when user is NOT actively typing/interacting
   const lastInteractionRef = useRef<number>(Date.now());
@@ -202,12 +220,14 @@ export function PromotionsTab({
 
   const loadAuxCaches = useCallback(async () => {
     if (!client) return;
-    const [cats, staff] = await Promise.all([
+    const [cats, staff, statsRes] = await Promise.all([
       fetchAllCatalogForCache(client),
       fetchAuthorizedStaffOptions(client, authorizedMembers),
+      fetchPromotionSummaryStats(client),
     ]);
     setCatalogCache(cats);
     setStaffOptions(staff);
+    setPromoStats(statsRes);
   }, [client, authorizedMembers]);
 
   useEffect(() => {
@@ -279,6 +299,7 @@ export function PromotionsTab({
     else {
       setRows(res.rows);
       setTotal(res.total);
+      setLastRealtimeSyncedAt(new Date());
       if (res.clampedPage && res.clampedPage !== page) {
         setPage(res.clampedPage);
       }
@@ -290,9 +311,23 @@ export function PromotionsTab({
     void loadRows();
   }, [loadRows]);
 
+  const handleRealtimeRefresh = async () => {
+    if (!client || realtimeRefreshing) return;
+    const clickedAt = new Date();
+    setRealtimeRefreshing(true);
+    await Promise.all([loadAuxCaches(), loadRows()]);
+    setLastRealtimeSyncedAt(clickedAt);
+    setRealtimeRefreshing(false);
+    onNotify(
+      'success',
+      `Đã cập nhật chương trình khuyến mãi theo thời gian thực lúc ${formatRealtimeStamp(clickedAt)}`
+    );
+  };
+
   useScopedRealtime(client, Boolean(client), ['promotions', 'product_catalog'], () => {
     void loadAuxCaches();
     void loadRows();
+    setLastRealtimeSyncedAt(new Date());
   });
 
   const resetForm = () => {
@@ -417,6 +452,7 @@ export function PromotionsTab({
     setFormOpen(false);
     resetForm();
     void loadRows();
+    void loadAuxCaches();
   };
 
   const handleInlineStatusChange = async (
@@ -446,6 +482,7 @@ export function PromotionsTab({
     onNotify('success', `Đã chuyển trạng thái mã ${item.productCode} sang "${label}".`);
     onLogActivity('update', item.id, `Đổi trạng thái KM ${item.productCode} -> ${label}`);
     void loadRows();
+    void loadAuxCaches();
   };
 
   const handlePromoSyncUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -684,6 +721,7 @@ export function PromotionsTab({
     );
     setPromoSyncPreview(null);
     void loadRows();
+    void loadAuxCaches();
   };
 
   const previewPromoPrice = Math.round(
@@ -837,6 +875,126 @@ export function PromotionsTab({
 
   return (
     <div className="space-y-4" onMouseMove={markInteraction} onKeyDown={markInteraction}>
+      {/* Top Realtime Status Banner */}
+      <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 shrink-0 animate-pulse" />
+          <p className="text-xs sm:text-sm font-medium text-emerald-950">
+            Đã cập nhật chương trình khuyến mãi theo thời gian thực lúc{' '}
+            <span className="font-mono font-bold tabular-nums text-emerald-800">
+              {formatRealtimeStamp(lastRealtimeSyncedAt)}
+            </span>
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void handleRealtimeRefresh()}
+          disabled={!client || realtimeRefreshing}
+          className="min-h-[34px] px-3 py-1 rounded-lg border border-emerald-300 bg-white text-xs font-semibold text-emerald-800 hover:bg-emerald-100/70 disabled:opacity-60 inline-flex items-center gap-1.5 transition-colors shrink-0"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${realtimeRefreshing ? 'animate-spin' : ''}`}
+          />
+          <span>{realtimeRefreshing ? 'Đang cập nhật...' : 'Cập nhật ngay'}</span>
+        </button>
+      </div>
+
+      {/* Weekly / Monthly Promotion Alert Bar */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            markInteraction();
+            setStatusFilter('active');
+            setPage(1);
+          }}
+          className={`text-left rounded-xl border p-3.5 transition-colors flex items-center justify-between gap-3 ${
+            statusFilter === 'active'
+              ? 'border-emerald-300 bg-emerald-50/90 ring-1 ring-emerald-200'
+              : 'border-emerald-200 bg-emerald-50/50 hover:bg-emerald-50'
+          }`}
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-emerald-800">
+              CTKM Đang áp dụng
+            </p>
+            <p className="mt-0.5 text-2xl font-bold text-emerald-900 tabular-nums">
+              {promoStats ? promoStats.activeTotal : '—'}
+              <span className="ml-1.5 text-xs font-medium text-emerald-700">mã</span>
+            </p>
+            <p className="mt-0.5 text-[11px] text-emerald-800/80 tabular-nums">
+              Tuần này: {promoStats ? promoStats.activeThisWeek : '—'} · Tháng{' '}
+              {promoStats?.monthLabel || ''}: {promoStats ? promoStats.activeThisMonth : '—'}
+              {promoStats && promoStats.activeExpiringThisWeek > 0
+                ? ` · HSD tuần này: ${promoStats.activeExpiringThisWeek}`
+                : ''}
+            </p>
+          </div>
+          <div className="h-10 w-10 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+            <Tag className="h-5 w-5" />
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            markInteraction();
+            setStatusFilter('ended');
+            setPage(1);
+          }}
+          className={`text-left rounded-xl border p-3.5 transition-colors flex items-center justify-between gap-3 ${
+            statusFilter === 'ended'
+              ? 'border-amber-300 bg-amber-50/90 ring-1 ring-amber-200'
+              : 'border-amber-200 bg-amber-50/50 hover:bg-amber-50'
+          }`}
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-amber-800">
+              CTKM đã kết thúc (Tuần)
+            </p>
+            <p className="mt-0.5 text-2xl font-bold text-amber-900 tabular-nums">
+              {promoStats ? promoStats.endedThisWeek : '—'}
+              <span className="ml-1.5 text-xs font-medium text-amber-700">mã</span>
+            </p>
+            <p className="mt-0.5 text-[11px] text-amber-800/80 tabular-nums">
+              {promoStats
+                ? `${formatViDate(promoStats.weekStart)} – ${formatViDate(promoStats.weekEnd)}`
+                : 'Tuần hiện tại'}
+            </p>
+          </div>
+          <div className="h-10 w-10 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+            <CheckCircle2 className="h-5 w-5" />
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            markInteraction();
+            setStatusFilter('ended');
+            setPage(1);
+          }}
+          className="text-left rounded-xl border border-slate-200 bg-slate-50/80 hover:bg-slate-100/80 p-3.5 transition-colors flex items-center justify-between gap-3"
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-slate-700">
+              CTKM đã kết thúc (Tháng)
+            </p>
+            <p className="mt-0.5 text-2xl font-bold text-slate-900 tabular-nums">
+              {promoStats ? promoStats.endedThisMonth : '—'}
+              <span className="ml-1.5 text-xs font-medium text-slate-600">mã</span>
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-600 tabular-nums">
+              Tháng {promoStats?.monthLabel || 'hiện tại'} · Tổng đã kết thúc:{' '}
+              {promoStats ? promoStats.endedTotal : '—'}
+            </p>
+          </div>
+          <div className="h-10 w-10 rounded-lg bg-slate-200/80 text-slate-700 flex items-center justify-center shrink-0">
+            <CalendarCheck className="h-5 w-5" />
+          </div>
+        </button>
+      </div>
+
       {/* Toolbar */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1785,6 +1943,7 @@ export function PromotionsTab({
             onLogActivity('delete', 'promo_batch', `Xóa ${selectedIds.size} dòng KM`);
             setSelectedIds(new Set());
             void loadRows();
+            void loadAuxCaches();
           }
           setConfirmDelete(false);
         }}
@@ -1817,6 +1976,7 @@ export function PromotionsTab({
             setSelectedIds(new Set());
             setPage(1);
             void loadRows();
+            void loadAuxCaches();
           }
           setConfirmDeleteAll(false);
         }}

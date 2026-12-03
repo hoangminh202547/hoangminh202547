@@ -1,29 +1,48 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  AlertTriangle,
+  ArrowUpDown,
   CalendarCheck,
+  CheckCircle2,
+  ChevronDown,
+  Download,
   Filter,
   Pencil,
   Plus,
+  RefreshCw,
+  Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
-import { useDebouncedValue } from '../../lib/cache';
-import { exportReturnsToExcel } from '../../lib/excel';
+import { appCache, useDebouncedValue } from '../../lib/cache';
+import {
+  buildColumnIndexResolver,
+  downloadReturnTemplate,
+  exportReturnsToExcel,
+  normalizeCellString,
+  normalizeExcelDate,
+  readExcelSheetRows,
+} from '../../lib/excel';
 import type { ExportOrientation } from '../../lib/media';
 import type { StructuredExportSpec } from '../../lib/exportEngine';
 import { extractShortStaffName } from '../../lib/permissions';
 import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
 import {
+  batchUpsertReturnRecords,
   deleteReturnRecords,
   fetchAllPoliciesForCache,
   fetchAllReturnsForExport,
   fetchAuthorizedStaffOptions,
   fetchReturnFilterOptions,
   fetchReturnsPage,
+  fetchReturnSummaryStats,
   upsertReturnRecord,
   useScopedRealtime,
   type AuthorizedStaffOption,
+  type ReturnSortOption,
+  type ReturnSummaryStats,
 } from '../../lib/supabaseOps';
 import type {
   AuthenticatedUser,
@@ -65,6 +84,83 @@ function formatViDdMmYyyy(ymd: string): string {
   return formatViDate(ymd);
 }
 
+function formatRealtimeStamp(date: Date): string {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const mo = String(date.getMonth() + 1).padStart(2, '0');
+  const yyyy = date.getFullYear();
+  return `${hh}:${mm}:${ss} · ${dd}/${mo}/${yyyy}`;
+}
+
+function normalizeSearchFold(value: string | undefined | null): string {
+  return (value || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ');
+}
+
+function normalizeLookupKey(value: string | undefined | null): string {
+  return (value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function formatPolicyDisplayText(pol: SupplierPolicyItem | null | undefined): string {
+  if (!pol) return '';
+  const text = pol.returnPolicy?.trim() || '';
+  if (text) return text;
+  return pol.warnMonthsBefore > 0 ? `Báo trước ${pol.warnMonthsBefore} tháng` : '';
+}
+
+function parseProgressAndCompletedDate(
+  rawCell: unknown,
+  fallbackDateCell: unknown,
+  todayStr: string
+): { progress: 'processing' | 'completed'; completedDate: string } {
+  if (rawCell instanceof Date && !Number.isNaN(rawCell.getTime())) {
+    return {
+      progress: 'completed',
+      completedDate: normalizeExcelDate(rawCell) || todayStr,
+    };
+  }
+
+  const rawText = normalizeCellString(rawCell);
+  const ascii = rawText
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const fallbackDate = normalizeExcelDate(fallbackDateCell);
+  const isCompleted =
+    /da xu ly|hoan tat|hoan thanh|completed|da xong|^xong$/i.test(ascii) ||
+    (!ascii && Boolean(fallbackDate));
+
+  if (!isCompleted) {
+    return { progress: 'processing', completedDate: '' };
+  }
+
+  const isoMatch = /(\d{4}-\d{2}-\d{2})/.exec(rawText);
+  if (isoMatch) {
+    return { progress: 'completed', completedDate: isoMatch[1] };
+  }
+
+  const dmyMatch = /(\d{1,2})[/-](\d{1,2})[/-](\d{4})/.exec(rawText);
+  if (dmyMatch) {
+    const parsed = `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
+    return { progress: 'completed', completedDate: parsed };
+  }
+
+  return {
+    progress: 'completed',
+    completedDate: fallbackDate || todayStr,
+  };
+}
+
 export function GoodsReturnTab({
   client,
   user,
@@ -89,7 +185,11 @@ export function GoodsReturnTab({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
   const [loading, setLoading] = useState(true);
+  const [importing, setImporting] = useState(false);
+  const [realtimeRefreshing, setRealtimeRefreshing] = useState(false);
+  const [lastRealtimeSyncedAt, setLastRealtimeSyncedAt] = useState<Date>(() => new Date());
 
+  const [stats, setStats] = useState<ReturnSummaryStats | null>(null);
   const [staffOptions, setStaffOptions] = useState<AuthorizedStaffOption[]>([]);
   const [policyCache, setPolicyCache] = useState<SupplierPolicyItem[]>([]);
   const [tableFilterOptions, setTableFilterOptions] = useState<{
@@ -99,6 +199,8 @@ export function GoodsReturnTab({
   }>({ suppliers: [], methods: [], ptCodes: [] });
 
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [supplierComboOpen, setSupplierComboOpen] = useState(false);
+  const supplierComboRef = useRef<HTMLDivElement | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editingRecord, setEditingRecord] = useState<ReturnRecordItem | null>(null);
 
@@ -107,7 +209,9 @@ export function GoodsReturnTab({
   const [methodFilter, setMethodFilter] = useState('');
   const [ptFilter, setPtFilter] = useState('');
   const [progressFilter, setProgressFilter] = useState<'ALL' | 'processing' | 'completed'>('processing');
+  const [sortBy, setSortBy] = useState<ReturnSortOption>('supplier_asc');
 
+  const dSupplier = useDebouncedValue(supplierFilter, 260);
   const dItem = useDebouncedValue(itemFilter, 380);
 
   const [exportOrientation, setExportOrientation] = useState<ExportOrientation>('landscape');
@@ -132,21 +236,71 @@ export function GoodsReturnTab({
 
   const [deleteTarget, setDeleteTarget] = useState<ReturnRecordItem | null>(null);
 
-  const loadAuxOptions = useCallback(async () => {
+  const loadAuxOptions = useCallback(async (forcePolicyRefresh = false) => {
     if (!client) return;
-    const [staff, pols, fOpts] = await Promise.all([
+    if (forcePolicyRefresh) {
+      appCache.invalidatePrefix('policies:');
+    }
+    const [staff, pols, fOpts, summaryStats] = await Promise.all([
       fetchAuthorizedStaffOptions(client, authorizedMembers),
       fetchAllPoliciesForCache(client),
       fetchReturnFilterOptions(client),
+      fetchReturnSummaryStats(client),
     ]);
     setStaffOptions(staff);
     setPolicyCache(pols);
     setTableFilterOptions(fOpts);
+    setStats(summaryStats);
   }, [client, authorizedMembers]);
 
   useEffect(() => {
-    void loadAuxOptions();
+    void loadAuxOptions(false);
   }, [loadAuxOptions]);
+
+  const lookupReturnPolicyText = useCallback(
+    (supName: string, productSummary = ''): string => {
+      const supKey = normalizeLookupKey(supName);
+      if (!supKey) return '';
+
+      const matching = policyCache.filter(
+        (p) =>
+          normalizeLookupKey(p.supplierSystemName) === supKey ||
+          normalizeLookupKey(p.supplierName) === supKey
+      );
+      if (matching.length === 0) return '';
+
+      const isWildcardProduct = (name: string) => {
+        const k = normalizeLookupKey(name);
+        return !k || k === 'tất cả' || k === 'tat ca' || k === 'all' || k === '*';
+      };
+
+      const summaryKey = normalizeLookupKey(productSummary);
+      if (summaryKey) {
+        const specificHit = matching.find((p) => {
+          const pk = normalizeLookupKey(p.productName);
+          return pk && !isWildcardProduct(p.productName) && summaryKey.includes(pk);
+        });
+        const specificText = formatPolicyDisplayText(specificHit);
+        if (specificText) return specificText;
+      }
+
+      const wildcard = matching.find((p) => isWildcardProduct(p.productName));
+      const wildcardText = formatPolicyDisplayText(wildcard);
+      if (wildcardText) return wildcardText;
+
+      const uniqueTexts: string[] = [];
+      const seen = new Set<string>();
+      for (const p of matching) {
+        const t = formatPolicyDisplayText(p);
+        if (t && !seen.has(t.toLowerCase())) {
+          seen.add(t.toLowerCase());
+          uniqueTexts.push(t);
+        }
+      }
+      return uniqueTexts.join(' · ');
+    },
+    [policyCache]
+  );
 
   const supplierSuggestions = useMemo(() => {
     const uniq = new Set<string>();
@@ -156,16 +310,41 @@ export function GoodsReturnTab({
     return Array.from(uniq).sort((a, b) => a.localeCompare(b, 'vi'));
   }, [policyCache]);
 
+  // Distinct NCC HT currently existing in the Đổi trả table for filter search + suggestions
   const supplierFilterOptions = useMemo(() => {
     const map = new Map<string, string>();
-    for (const s of [...tableFilterOptions.suppliers, ...supplierSuggestions]) {
+    for (const s of [
+      ...tableFilterOptions.suppliers,
+      ...rows.map((r) => r.supplierSystemName),
+    ]) {
       const clean = s.trim();
       if (clean && !map.has(clean.toLowerCase())) {
         map.set(clean.toLowerCase(), clean);
       }
     }
     return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'vi'));
-  }, [tableFilterOptions.suppliers, supplierSuggestions]);
+  }, [tableFilterOptions.suppliers, rows]);
+
+  const filteredSupplierSuggestions = useMemo(() => {
+    const q = normalizeSearchFold(supplierFilter);
+    if (!q) return supplierFilterOptions;
+    return supplierFilterOptions.filter((s) =>
+      normalizeSearchFold(s).includes(q)
+    );
+  }, [supplierFilterOptions, supplierFilter]);
+
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        supplierComboRef.current &&
+        !supplierComboRef.current.contains(event.target as Node)
+      ) {
+        setSupplierComboOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
 
   const methodFilterOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -201,31 +380,86 @@ export function GoodsReturnTab({
     const res = await fetchReturnsPage(client, {
       page,
       pageSize,
-      supplierFilter,
+      supplierFilter: dSupplier,
       itemFilter: dItem,
       methodFilter,
       ptFilter,
       progressFilter,
+      sortBy,
     });
     if (res.error) onNotify('error', res.error);
     else {
       setRows(res.rows);
       setTotal(res.total);
+      setLastRealtimeSyncedAt(new Date());
       if (res.clampedPage && res.clampedPage !== page) {
         setPage(res.clampedPage);
       }
     }
     setLoading(false);
-  }, [client, page, pageSize, supplierFilter, dItem, methodFilter, ptFilter, progressFilter, onNotify]);
+  }, [
+    client,
+    page,
+    pageSize,
+    dSupplier,
+    dItem,
+    methodFilter,
+    ptFilter,
+    progressFilter,
+    sortBy,
+    onNotify,
+  ]);
 
   useEffect(() => {
     void loadRows();
   }, [loadRows]);
 
+  const handleRealtimeRefresh = async () => {
+    if (!client || realtimeRefreshing) return;
+    const clickedAt = new Date();
+    setRealtimeRefreshing(true);
+    await Promise.all([loadRows(), loadAuxOptions(true)]);
+    setLastRealtimeSyncedAt(clickedAt);
+    setRealtimeRefreshing(false);
+    onNotify(
+      'success',
+      `Đã cập nhật đổi trả hàng hoá theo thời gian thực lúc ${formatRealtimeStamp(clickedAt)}`
+    );
+  };
+
   useScopedRealtime(client, Boolean(client), ['return_records'], () => {
     void loadRows();
-    void fetchReturnFilterOptions(client!).then(setTableFilterOptions);
+    if (client) {
+      void fetchReturnFilterOptions(client).then(setTableFilterOptions);
+      void fetchReturnSummaryStats(client).then(setStats);
+    }
+    setLastRealtimeSyncedAt(new Date());
   });
+
+  useScopedRealtime(client, Boolean(client), ['supplier_policies'], () => {
+    appCache.invalidatePrefix('policies:');
+    if (client) {
+      void fetchAllPoliciesForCache(client).then(setPolicyCache);
+    }
+    setLastRealtimeSyncedAt(new Date());
+  });
+
+  const visibleRows = useMemo(
+    () =>
+      rows.map((item) => ({
+        ...item,
+        returnPolicy: lookupReturnPolicyText(
+          item.supplierSystemName,
+          item.productSummary
+        ),
+      })),
+    [rows, lookupReturnPolicyText]
+  );
+
+  const formMatchedPolicy = useMemo(
+    () => lookupReturnPolicyText(form.supplierSystemName, form.productSummary),
+    [form.supplierSystemName, form.productSummary, lookupReturnPolicyText]
+  );
 
   const resetForm = () => {
     setEditingRecord(null);
@@ -285,7 +519,155 @@ export function GoodsReturnTab({
     resetForm();
     setFormOpen(false);
     void loadRows();
-    void loadAuxOptions();
+    void loadAuxOptions(false);
+  };
+
+  const handleImportExcel = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !client) return;
+
+    setImporting(true);
+    try {
+      const sheet = await readExcelSheetRows(file);
+      if (sheet.length <= 1) {
+        onNotify('error', 'File Excel không có dòng dữ liệu.');
+        return;
+      }
+
+      const headerRow = sheet[0];
+      const col = buildColumnIndexResolver(headerRow);
+
+      const idxPt = col([/nguoi pt|pt.?code|phu trach/i], 1);
+      const idxSupplier = col([/ten ncc ht|ncc ht|nha cung cap|^ncc$/i], 2);
+      const idxProduct = col([/hang doi tra|ten hang|san pham/i], 3);
+      const idxMethod = col([/hinh thuc|phuong thuc/i], 4);
+      const idxProgressCombo = col([/tien do.*ngay xu ly|tien do/i], 5);
+      const idxCompletedFallback = col([/^ngay xu ly$/i], -1);
+      const idxReported = col([/ngay bao|bao doi tra/i], 6);
+
+      const existingRes = await fetchAllReturnsForExport(client, {
+        supplierFilter: '',
+        itemFilter: '',
+        methodFilter: '',
+        ptFilter: '',
+        progressFilter: 'ALL',
+      });
+      if (existingRes.error) {
+        onNotify('error', existingRes.error);
+        return;
+      }
+
+      const exactMap = new Map<string, ReturnRecordItem>();
+      const supProdCandidates = new Map<string, ReturnRecordItem[]>();
+      for (const rec of existingRes.rows) {
+        const supKey = normalizeLookupKey(rec.supplierSystemName);
+        const prodKey = normalizeLookupKey(rec.productSummary);
+        const exactKey = `${supKey}||${prodKey}||${rec.reportedDate || ''}`;
+        if (!exactMap.has(exactKey)) exactMap.set(exactKey, rec);
+
+        const spKey = `${supKey}||${prodKey}`;
+        const list = supProdCandidates.get(spKey) || [];
+        list.push(rec);
+        supProdCandidates.set(spKey, list);
+      }
+
+      const toSave: Array<
+        Omit<ReturnRecordItem, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }
+      > = [];
+      const seenBatchKeys = new Set<string>();
+      let insertedCount = 0;
+      let updatedCount = 0;
+
+      for (const row of sheet.slice(1)) {
+        const supplierSystemName = normalizeCellString(row[idxSupplier]);
+        const productSummary = normalizeCellString(row[idxProduct]).replace(/\r\n/g, '\n');
+        if (!supplierSystemName || !productSummary) continue;
+
+        const rawPt = idxPt >= 0 ? normalizeCellString(row[idxPt]) : '';
+        const ptCode = extractShortStaffName(rawPt) || defaultShortPt;
+        const returnMethod =
+          (idxMethod >= 0 ? normalizeCellString(row[idxMethod]) : '') ||
+          'Thu hồi trực tiếp tại CH';
+        const reportedDate =
+          (idxReported >= 0 ? normalizeExcelDate(row[idxReported]) : '') || todayStr;
+        const { progress, completedDate } = parseProgressAndCompletedDate(
+          idxProgressCombo >= 0 ? row[idxProgressCombo] : '',
+          idxCompletedFallback >= 0 ? row[idxCompletedFallback] : '',
+          todayStr
+        );
+
+        const supKey = normalizeLookupKey(supplierSystemName);
+        const prodKey = normalizeLookupKey(productSummary);
+        const exactKey = `${supKey}||${prodKey}||${reportedDate}`;
+        if (seenBatchKeys.has(exactKey)) continue;
+        seenBatchKeys.add(exactKey);
+
+        let matched = exactMap.get(exactKey);
+        if (!matched) {
+          const candidates = supProdCandidates.get(`${supKey}||${prodKey}`) || [];
+          if (candidates.length === 1) {
+            matched = candidates[0];
+          }
+        }
+
+        if (matched) {
+          updatedCount += 1;
+        } else {
+          insertedCount += 1;
+        }
+
+        const noteText = matched
+          ? `Import Excel cập nhật đổi trả (${supplierSystemName})`
+          : `Import Excel thêm mới đổi trả (${supplierSystemName})`;
+
+        toSave.push({
+          id: matched?.id,
+          ptCode,
+          supplierSystemName,
+          productSummary,
+          returnMethod,
+          progress,
+          reportedDate,
+          completedDate: progress === 'completed' ? completedDate : '',
+          lastUpdateNote: noteText,
+          updatedBy: user.email,
+        });
+      }
+
+      if (toSave.length === 0) {
+        onNotify(
+          'error',
+          'Không tìm thấy dòng hợp lệ (cần ít nhất Tên NCC HT và Hàng đổi trả).'
+        );
+        return;
+      }
+
+      const batchRes = await batchUpsertReturnRecords(client, toSave);
+      if (batchRes.error) {
+        onNotify('error', batchRes.error);
+        return;
+      }
+
+      onNotify(
+        'success',
+        `Đã cập nhật ${batchRes.saved} phiếu đổi trả (thêm mới ${insertedCount}, cập nhật ${updatedCount}).`
+      );
+      onLogActivity(
+        'update',
+        'returns_import',
+        `Cập nhật đổi trả từ Excel (${batchRes.saved} phiếu: +${insertedCount}, ~${updatedCount})`
+      );
+      void loadRows();
+      void loadAuxOptions(false);
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Lỗi import Excel đổi trả hàng hóa.'
+      );
+    } finally {
+      setImporting(false);
+    }
   };
 
   const commitProgressUpdate = async (
@@ -313,6 +695,7 @@ export function GoodsReturnTab({
     onNotify('success', summaryText);
     onLogActivity('update', item.id, summaryText);
     void loadRows();
+    void loadAuxOptions(false);
   };
 
   const handleProgressSelectChange = (
@@ -356,6 +739,7 @@ export function GoodsReturnTab({
         methodFilter,
         ptFilter,
         progressFilter,
+        sortBy,
       });
       if (res.error) {
         onNotify('error', res.error);
@@ -366,16 +750,21 @@ export function GoodsReturnTab({
         return;
       }
 
+      const enrichedRows = res.rows.map((r) => ({
+        ...r,
+        returnPolicy: lookupReturnPolicyText(r.supplierSystemName, r.productSummary),
+      }));
+
       if (format === 'excel') {
-        const f = await exportReturnsToExcel(res.rows, exportOrientation);
-        onNotify('success', `Đã xuất ${f} (${res.rows.length} dòng)`);
-        onLogActivity('export', f, `Xuất Excel Đổi trả (${res.rows.length} dòng)`);
+        const f = await exportReturnsToExcel(enrichedRows, exportOrientation);
+        onNotify('success', `Đã xuất ${f} (${enrichedRows.length} dòng)`);
+        onLogActivity('export', f, `Xuất Excel Đổi trả (${enrichedRows.length} dòng)`);
         return;
       }
 
       let processingCount = 0;
       let completedCount = 0;
-      const exportRows: StructuredExportSpec['rows'] = res.rows.map((r, idx) => {
+      const exportRows: StructuredExportSpec['rows'] = enrichedRows.map((r, idx) => {
         const isDone = r.progress === 'completed';
         if (isDone) completedCount += 1;
         else processingCount += 1;
@@ -394,6 +783,7 @@ export function GoodsReturnTab({
             r.supplierSystemName,
             r.productSummary,
             r.returnMethod || '—',
+            r.returnPolicy || '—',
             {
               text: '',
               badge: isDone
@@ -413,27 +803,35 @@ export function GoodsReturnTab({
             ? 'Đã xử lý'
             : 'Tất cả tiến độ';
 
+      const sortText =
+        sortBy === 'reported_asc'
+          ? 'Ngày báo (Cũ → Mới)'
+          : sortBy === 'reported_desc'
+            ? 'Ngày báo (Mới → Cũ)'
+            : 'Tên NCC HT (A – Z)';
+
       const spec: StructuredExportSpec = {
         title: 'THEO DÕI ĐỔI TRẢ HÀNG HÓA',
-        subtitle: `Tiến độ: ${progressText} · Tổng ${res.rows.length} hồ sơ đổi trả theo bộ lọc`,
+        subtitle: `Tiến độ: ${progressText} · Sắp xếp: ${sortText} · Tổng ${enrichedRows.length} hồ sơ`,
         fileBaseName: 'doi-tra-hang-hoa',
         summaryChips: [
-          { label: 'Tổng hồ sơ', value: String(res.rows.length), tone: 'blue' },
+          { label: 'Tổng hồ sơ', value: String(enrichedRows.length), tone: 'blue' },
           { label: 'Đang xử lý', value: String(processingCount), tone: 'amber' },
           { label: 'Đã xử lý', value: String(completedCount), tone: 'emerald' },
         ],
         columns: [
-          { header: 'STT', width: 42, align: 'center' },
-          { header: 'Người PT', width: 85 },
-          { header: 'Tên NCC HT', width: 140 },
-          { header: 'Hàng đổi trả', width: 225 },
-          { header: 'Hình thức', width: 130 },
-          { header: 'Tiến độ', width: 96, align: 'center' },
-          { header: 'Ngày xử lý', width: 92 },
-          { header: 'Báo đổi trả', width: 92 },
+          { header: 'STT', width: 40, align: 'center' },
+          { header: 'Người PT', width: 80 },
+          { header: 'Tên NCC HT', width: 130 },
+          { header: 'Hàng đổi trả', width: 205 },
+          { header: 'Hình thức', width: 120 },
+          { header: 'Chính sách đổi trả', width: 145 },
+          { header: 'Tiến độ', width: 92, align: 'center' },
+          { header: 'Ngày xử lý', width: 88 },
+          { header: 'Báo đổi trả', width: 88 },
         ],
         rows: exportRows,
-        footerNote: `Theo dõi Đổi trả hàng hóa · ${res.rows.length} hồ sơ`,
+        footerNote: `Theo dõi Đổi trả hàng hóa · ${enrichedRows.length} hồ sơ`,
       };
 
       setPreviewState({
@@ -453,13 +851,127 @@ export function GoodsReturnTab({
     itemFilter.trim() !== '' ||
     methodFilter !== '' ||
     ptFilter !== '' ||
-    progressFilter !== 'processing';
+    progressFilter !== 'processing' ||
+    sortBy !== 'supplier_asc';
 
   const canShowAnyExport =
     canExport && (canExportImage || canExportPdf || canExportExcel);
 
   return (
     <div className="space-y-4">
+      {/* Top Realtime Status Banner */}
+      <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 shrink-0 animate-pulse" />
+          <p className="text-xs sm:text-sm font-medium text-emerald-950">
+            Đã cập nhật đổi trả hàng hoá theo thời gian thực lúc{' '}
+            <span className="font-mono font-bold tabular-nums text-emerald-800">
+              {formatRealtimeStamp(lastRealtimeSyncedAt)}
+            </span>
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void handleRealtimeRefresh()}
+          disabled={!client || realtimeRefreshing}
+          className="min-h-[34px] px-3 py-1 rounded-lg border border-emerald-300 bg-white text-xs font-semibold text-emerald-800 hover:bg-emerald-100/70 disabled:opacity-60 inline-flex items-center gap-1.5 transition-colors shrink-0"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${realtimeRefreshing ? 'animate-spin' : ''}`}
+          />
+          <span>{realtimeRefreshing ? 'Đang cập nhật...' : 'Cập nhật ngay'}</span>
+        </button>
+      </div>
+
+      {/* Weekly / Monthly Status Alert Bar */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            setProgressFilter('processing');
+            setPage(1);
+          }}
+          className={`text-left rounded-xl border p-3.5 transition-colors flex items-center justify-between gap-3 ${
+            progressFilter === 'processing'
+              ? 'border-amber-300 bg-amber-50/90 ring-1 ring-amber-200'
+              : 'border-amber-200 bg-amber-50/50 hover:bg-amber-50'
+          }`}
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-amber-800">
+              Cảnh báo Đang xử lý
+            </p>
+            <p className="mt-0.5 text-2xl font-bold text-amber-900 tabular-nums">
+              {stats ? stats.processingTotal : '—'}
+              <span className="ml-1.5 text-xs font-medium text-amber-700">phiếu</span>
+            </p>
+            <p className="mt-0.5 text-[11px] text-amber-800/80 tabular-nums">
+              Tuần này: {stats ? stats.processingThisWeek : '—'} · Tháng {stats?.monthLabel || ''}:{' '}
+              {stats ? stats.processingThisMonth : '—'}
+            </p>
+          </div>
+          <div className="h-10 w-10 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+            <AlertTriangle className="h-5 w-5" />
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setProgressFilter('completed');
+            setPage(1);
+          }}
+          className={`text-left rounded-xl border p-3.5 transition-colors flex items-center justify-between gap-3 ${
+            progressFilter === 'completed'
+              ? 'border-emerald-300 bg-emerald-50/90 ring-1 ring-emerald-200'
+              : 'border-emerald-200 bg-emerald-50/50 hover:bg-emerald-50'
+          }`}
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-emerald-800">
+              Đã xử lý trong tuần
+            </p>
+            <p className="mt-0.5 text-2xl font-bold text-emerald-900 tabular-nums">
+              {stats ? stats.completedThisWeek : '—'}
+              <span className="ml-1.5 text-xs font-medium text-emerald-700">phiếu</span>
+            </p>
+            <p className="mt-0.5 text-[11px] text-emerald-800/80 tabular-nums">
+              {stats
+                ? `${formatViDdMmYyyy(stats.weekStart)} – ${formatViDdMmYyyy(stats.weekEnd)}`
+                : 'Tuần hiện tại'}
+            </p>
+          </div>
+          <div className="h-10 w-10 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+            <CheckCircle2 className="h-5 w-5" />
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setProgressFilter('completed');
+            setPage(1);
+          }}
+          className="text-left rounded-xl border border-blue-200 bg-blue-50/50 hover:bg-blue-50 p-3.5 transition-colors flex items-center justify-between gap-3"
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-blue-800">
+              Đã xử lý trong tháng
+            </p>
+            <p className="mt-0.5 text-2xl font-bold text-blue-900 tabular-nums">
+              {stats ? stats.completedThisMonth : '—'}
+              <span className="ml-1.5 text-xs font-medium text-blue-700">phiếu</span>
+            </p>
+            <p className="mt-0.5 text-[11px] text-blue-800/80 tabular-nums">
+              Tháng {stats?.monthLabel || 'hiện tại'}
+            </p>
+          </div>
+          <div className="h-10 w-10 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
+            <CalendarCheck className="h-5 w-5" />
+          </div>
+        </button>
+      </div>
+
       {/* Toolbar */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -494,6 +1006,23 @@ export function GoodsReturnTab({
               <option value="ALL">Tất cả tiến độ</option>
             </select>
 
+            <div className="inline-flex items-center gap-1.5 border border-slate-300 rounded-lg bg-white px-2.5 min-h-[40px]">
+              <ArrowUpDown className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+              <select
+                value={sortBy}
+                onChange={(e) => {
+                  setSortBy(e.target.value as ReturnSortOption);
+                  setPage(1);
+                }}
+                aria-label="Sắp xếp danh sách đổi trả"
+                className="py-1.5 text-xs sm:text-sm font-medium bg-transparent text-slate-800 focus:outline-none"
+              >
+                <option value="supplier_asc">Tên NCC HT (A – Z)</option>
+                <option value="reported_asc">Ngày báo (Cũ → Mới)</option>
+                <option value="reported_desc">Ngày báo (Mới → Cũ)</option>
+              </select>
+            </div>
+
             <button
               type="button"
               onClick={() => setFiltersOpen((v) => !v)}
@@ -506,6 +1035,33 @@ export function GoodsReturnTab({
               <Filter className="h-3.5 w-3.5" />
               <span>Bộ lọc{hasActiveFilter ? ' (đang lọc)' : ''}</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                void downloadReturnTemplate(staffOptions.map((s) => s.shortName))
+              }
+              className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Mẫu Excel</span>
+            </button>
+
+            <label
+              className={`min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 ${
+                importing || !client ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+              }`}
+            >
+              <Upload className="h-3.5 w-3.5 text-blue-600" />
+              <span>{importing ? 'Đang cập nhật...' : 'Cập nhật đổi trả'}</span>
+              <input
+                type="file"
+                accept=".xlsx,.xls"
+                disabled={importing || !client}
+                onChange={handleImportExcel}
+                className="hidden"
+              />
+            </label>
           </div>
 
           {canShowAnyExport && (
@@ -524,22 +1080,93 @@ export function GoodsReturnTab({
 
         {filtersOpen && (
           <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <select
-              value={supplierFilter}
-              onChange={(e) => {
-                setSupplierFilter(e.target.value);
-                setPage(1);
-              }}
-              aria-label="Lọc theo Tên NCC HT"
-              className="min-h-[40px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-            >
-              <option value="">Tất cả Tên NCC HT</option>
-              {supplierFilterOptions.map((s) => (
-                <option key={s} value={s}>
-                  {s}
-                </option>
-              ))}
-            </select>
+            <div ref={supplierComboRef} className="relative">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={supplierFilter}
+                onFocus={() => setSupplierComboOpen(true)}
+                onClick={() => setSupplierComboOpen(true)}
+                onChange={(e) => {
+                  setSupplierFilter(e.target.value);
+                  setSupplierComboOpen(true);
+                  setPage(1);
+                }}
+                placeholder="Tìm / chọn Tên NCC HT trong bảng..."
+                aria-label="Lọc theo Tên NCC HT"
+                className="w-full min-h-[40px] pl-8 pr-14 py-1.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+              <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                {supplierFilter && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSupplierFilter('');
+                      setPage(1);
+                      setSupplierComboOpen(true);
+                    }}
+                    aria-label="Xóa lọc Tên NCC HT"
+                    className="p-1 rounded text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSupplierComboOpen((v) => !v)}
+                  aria-label="Mở danh sách Tên NCC HT"
+                  className="p-1 rounded text-slate-400 hover:text-slate-700"
+                >
+                  <ChevronDown className="h-4 w-4" />
+                </button>
+              </div>
+
+              {supplierComboOpen && (
+                <div className="absolute left-0 right-0 top-full mt-1 z-30 max-h-60 overflow-y-auto bg-white border border-slate-200 rounded-lg shadow-lg py-1">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setSupplierFilter('');
+                      setPage(1);
+                      setSupplierComboOpen(false);
+                    }}
+                    className={`w-full text-left px-3 py-2 text-xs sm:text-sm hover:bg-blue-50 ${
+                      !supplierFilter
+                        ? 'font-semibold text-blue-700 bg-blue-50/70'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    Tất cả Tên NCC HT ({supplierFilterOptions.length})
+                  </button>
+                  {filteredSupplierSuggestions.length === 0 ? (
+                    <div className="px-3 py-2 text-xs text-slate-500">
+                      Không có NCC HT phù hợp trong bảng
+                    </div>
+                  ) : (
+                    filteredSupplierSuggestions.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setSupplierFilter(s);
+                          setPage(1);
+                          setSupplierComboOpen(false);
+                        }}
+                        className={`w-full text-left px-3 py-2 text-xs sm:text-sm hover:bg-blue-50 truncate ${
+                          normalizeLookupKey(supplierFilter) === normalizeLookupKey(s)
+                            ? 'font-semibold text-blue-700 bg-blue-50/70'
+                            : 'text-slate-800'
+                        }`}
+                      >
+                        {s}
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
 
             <input
               type="text"
@@ -611,6 +1238,21 @@ export function GoodsReturnTab({
                 {editingRecord ? 'Hủy chỉnh sửa' : 'Thu gọn'}
               </button>
             </div>
+
+            {form.supplierSystemName.trim() && (
+              <div
+                className={`rounded-lg border px-3 py-1.5 text-xs ${
+                  formMatchedPolicy
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : 'border-slate-200 bg-white text-slate-600'
+                }`}
+              >
+                <span className="font-semibold">Chính sách đổi trả NCC: </span>
+                <span>
+                  {formMatchedPolicy || 'Chưa có chính sách cho Tên NCC HT này trong Kho dữ liệu'}
+                </span>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
               <div className="lg:col-span-2">
@@ -743,6 +1385,7 @@ export function GoodsReturnTab({
                 <th className="py-3 px-3">Tên NCC HT</th>
                 <th className="py-3 px-3">Hàng đổi trả</th>
                 <th className="py-3 px-3">Hình thức</th>
+                <th className="py-3 px-3">Chính sách đổi trả</th>
                 <th className="py-3 px-3">Tiến độ &amp; Ngày xử lý</th>
                 <th className="py-3 px-3">Ngày báo</th>
                 <th className="py-3 px-3 text-right">Thao tác</th>
@@ -751,18 +1394,18 @@ export function GoodsReturnTab({
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={8} className="py-8 text-center text-slate-500">
+                  <td colSpan={9} className="py-8 text-center text-slate-500">
                     Đang tải hồ sơ đổi trả...
                   </td>
                 </tr>
-              ) : rows.length === 0 ? (
+              ) : visibleRows.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-10 text-center text-slate-500">
+                  <td colSpan={9} className="py-10 text-center text-slate-500">
                     Không có hồ sơ đổi trả nào phù hợp bộ lọc.
                   </td>
                 </tr>
               ) : (
-                rows.map((item, idx) => (
+                visibleRows.map((item, idx) => (
                   <tr key={item.id} className="hover:bg-slate-50/70">
                     <td className="py-3 px-3 font-mono text-xs text-slate-500 tabular-nums">
                       {(page - 1) * pageSize + idx + 1}
@@ -777,6 +1420,15 @@ export function GoodsReturnTab({
                       {item.productSummary}
                     </td>
                     <td className="py-3 px-3 text-xs text-slate-700">{item.returnMethod}</td>
+                    <td className="py-3 px-3 text-xs text-slate-700 max-w-[220px]">
+                      {item.returnPolicy ? (
+                        <span className="inline-block font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded-md px-2 py-0.5 leading-snug">
+                          {item.returnPolicy}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
                     <td className="py-3 px-3">
                       <div className="space-y-1">
                         <select
@@ -852,12 +1504,12 @@ export function GoodsReturnTab({
         <div className="md:hidden divide-y divide-slate-200">
           {loading ? (
             <div className="p-6 text-center text-sm text-slate-500">Đang tải hồ sơ đổi trả...</div>
-          ) : rows.length === 0 ? (
+          ) : visibleRows.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500">
               Không có hồ sơ đổi trả nào phù hợp bộ lọc.
             </div>
           ) : (
-            rows.map((item, idx) => (
+            visibleRows.map((item, idx) => (
               <div key={item.id} className="p-4 space-y-2.5 text-[15px]">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -903,6 +1555,12 @@ export function GoodsReturnTab({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-500">Hình thức:</span>
                     <span className="text-slate-800 text-right">{item.returnMethod || '—'}</span>
+                  </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="text-slate-500 shrink-0">Chính sách đổi trả:</span>
+                    <span className="text-blue-800 font-medium text-right">
+                      {item.returnPolicy || '—'}
+                    </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-500">Ngày báo:</span>
@@ -1040,6 +1698,7 @@ export function GoodsReturnTab({
             else {
               onNotify('success', 'Đã xóa phiếu đổi trả.');
               void loadRows();
+              void loadAuxOptions(false);
             }
           }
           setDeleteTarget(null);

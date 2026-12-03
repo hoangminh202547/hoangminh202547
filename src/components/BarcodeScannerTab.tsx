@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   Camera,
@@ -12,18 +13,31 @@ import {
   Plus,
   Search,
   Trash2,
+  UserCheck,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { exportBarcodesToCsv, exportBarcodesToExcel } from '../lib/excel';
-import { formatViDateTime } from '../lib/scheduleMeta';
-import type { BarcodeScan } from '../types';
+import { extractShortStaffName, normalizeEmail } from '../lib/permissions';
+import { formatViDateTime, formatYmd } from '../lib/scheduleMeta';
+import {
+  fetchAuthorizedStaffOptions,
+  type AuthorizedStaffOption,
+} from '../lib/supabaseOps';
+import type {
+  AuthenticatedUser,
+  AuthorizedEmail,
+  BarcodeScan,
+} from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ExportToolbar } from './ExportToolbar';
 
 interface BarcodeScannerTabProps {
   scans: BarcodeScan[];
   loading: boolean;
+  client?: SupabaseClient | null;
+  currentUser?: AuthenticatedUser;
+  authorizedMembers?: AuthorizedEmail[];
   canCreate: boolean;
   canEdit: boolean;
   canDelete: boolean;
@@ -90,6 +104,9 @@ function playScanBeep() {
 export function BarcodeScannerTab({
   scans,
   loading,
+  client = null,
+  currentUser,
+  authorizedMembers = [],
   canCreate,
   canEdit,
   canDelete,
@@ -107,14 +124,110 @@ export function BarcodeScannerTab({
   onExportLogged,
   onNotify,
 }: BarcodeScannerTabProps) {
+  const [staffOptions, setStaffOptions] = useState<AuthorizedStaffOption[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    if (!client) return;
+    void fetchAuthorizedStaffOptions(client, authorizedMembers).then((list) => {
+      if (active) setStaffOptions(list);
+    });
+    return () => {
+      active = false;
+    };
+  }, [client, authorizedMembers]);
+
+  const userNameByEmail = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of authorizedMembers) {
+      const em = normalizeEmail(m.email || '');
+      const name = String(m.displayName || '').trim();
+      if (em && name) map.set(em, name);
+    }
+    for (const s of staffOptions) {
+      const em = normalizeEmail(s.email || '');
+      const name = String(s.displayName || '').trim();
+      if (em && name && !map.has(em)) map.set(em, name);
+    }
+    if (currentUser?.email) {
+      const em = normalizeEmail(currentUser.email);
+      const name = String(currentUser.displayName || '').trim();
+      if (em && name) map.set(em, name);
+    }
+    return map;
+  }, [authorizedMembers, staffOptions, currentUser]);
+
+  const currentUserDisplayName = useMemo(() => {
+    const email = normalizeEmail(currentUser?.email || '');
+    return (
+      String(currentUser?.displayName || '').trim() ||
+      (email ? userNameByEmail.get(email) : '') ||
+      extractShortStaffName(currentUser?.displayName, currentUser?.email) ||
+      'User'
+    );
+  }, [currentUser, userNameByEmail]);
+
+  const todayYmd = formatYmd(new Date());
+
   const defaultSessionName = useMemo(() => {
     const d = new Date();
     const day = String(d.getDate()).padStart(2, '0');
     const month = String(d.getMonth() + 1).padStart(2, '0');
-    return `Kiểm kho ${day}/${month}`;
-  }, []);
+    return `${currentUserDisplayName} - Kiểm kho ${day}/${month}`;
+  }, [currentUserDisplayName]);
 
-  const [sessionName, setSessionName] = useState(defaultSessionName);
+  const userSessionStorageKey = useMemo(() => {
+    const idPart =
+      currentUser?.uid ||
+      normalizeEmail(currentUser?.email || '') ||
+      'guest';
+    return `fops_barcode_session_${idPart}`;
+  }, [currentUser?.uid, currentUser?.email]);
+
+  const [sessionName, setSessionName] = useState<string>(() => {
+    try {
+      const raw = localStorage.getItem(userSessionStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { date?: string; sessionName?: string };
+        if (parsed?.date === todayYmd && parsed.sessionName?.trim()) {
+          return parsed.sessionName.trim();
+        }
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return defaultSessionName;
+  });
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(userSessionStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { date?: string; sessionName?: string };
+        if (parsed?.date === todayYmd && parsed.sessionName?.trim()) {
+          setSessionName(parsed.sessionName.trim());
+          return;
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    setSessionName(defaultSessionName);
+  }, [userSessionStorageKey, defaultSessionName, todayYmd]);
+
+  useEffect(() => {
+    try {
+      if (sessionName.trim()) {
+        localStorage.setItem(
+          userSessionStorageKey,
+          JSON.stringify({ date: todayYmd, sessionName: sessionName.trim() })
+        );
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [userSessionStorageKey, todayYmd, sessionName]);
+
   const [manualCode, setManualCode] = useState('');
   const [manualNote, setManualNote] = useState('');
   const [accumulateMode, setAccumulateMode] = useState(true);
@@ -135,9 +248,10 @@ export function BarcodeScannerTab({
   const [torchOn, setTorchOn] = useState(false);
   const [refocusing, setRefocusing] = useState(false);
 
-  // Filter & editing state
+  // Filter & editing state (default ALL, newest to oldest)
   const [searchQuery, setSearchQuery] = useState('');
   const [sessionFilter, setSessionFilter] = useState<string>('ALL');
+  const [userFilter, setUserFilter] = useState<string>('ALL');
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingNoteText, setEditingNoteText] = useState('');
 
@@ -456,27 +570,67 @@ export function BarcodeScannerTab({
     }
   };
 
+  const getScanUserLabel = useCallback(
+    (scan: BarcodeScan): string => {
+      const email = normalizeEmail(scan.ownerEmail || '');
+      if (email && userNameByEmail.has(email)) {
+        return userNameByEmail.get(email) as string;
+      }
+      if (currentUser?.uid && scan.ownerId === currentUser.uid && currentUserDisplayName) {
+        return currentUserDisplayName;
+      }
+      return extractShortStaffName(null, scan.ownerEmail) || 'User';
+    },
+    [userNameByEmail, currentUser?.uid, currentUserDisplayName]
+  );
+
   const uniqueSessions = useMemo(() => {
     const set = new Set<string>();
     for (const s of scans) {
       if (s.sessionName) set.add(s.sessionName);
     }
-    return Array.from(set);
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'vi'));
   }, [scans]);
+
+  const uniqueUsers = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of scans) {
+      const label = getScanUserLabel(s);
+      const key = normalizeEmail(s.ownerEmail || '') || label.toLowerCase();
+      if (key && !map.has(key)) {
+        map.set(key, label);
+      }
+    }
+    return Array.from(map.entries())
+      .map(([key, label]) => ({ key, label }))
+      .sort((a, b) => a.label.localeCompare(b.label, 'vi'));
+  }, [scans, getScanUserLabel]);
 
   const filteredScans = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return scans.filter((item) => {
+    const list = scans.filter((item) => {
       const matchSession =
         sessionFilter === 'ALL' || item.sessionName === sessionFilter;
+      const ownerKey =
+        normalizeEmail(item.ownerEmail || '') || getScanUserLabel(item).toLowerCase();
+      const matchUser = userFilter === 'ALL' || ownerKey === userFilter;
+      const ownerNameLower = getScanUserLabel(item).toLowerCase();
       const matchSearch =
         !q ||
         item.code.toLowerCase().includes(q) ||
         item.note.toLowerCase().includes(q) ||
-        item.sessionName.toLowerCase().includes(q);
-      return matchSession && matchSearch;
+        item.sessionName.toLowerCase().includes(q) ||
+        ownerNameLower.includes(q);
+      return matchSession && matchUser && matchSearch;
     });
-  }, [scans, sessionFilter, searchQuery]);
+
+    // Always sort newest to oldest
+    return [...list].sort((a, b) => {
+      const ta = new Date(a.updatedAt || a.scannedAt || 0).getTime() || 0;
+      const tb = new Date(b.updatedAt || b.scannedAt || 0).getTime() || 0;
+      return tb - ta;
+    });
+  }, [scans, sessionFilter, userFilter, searchQuery, getScanUserLabel]);
 
   const totalItemsQty = useMemo(
     () => filteredScans.reduce((acc, item) => acc + item.quantity, 0),
@@ -778,21 +932,38 @@ export function BarcodeScannerTab({
               </div>
 
               <div>
-                <label
-                  htmlFor="session-name-input"
-                  className="block text-sm font-medium text-slate-700 mb-1.5"
-                >
-                  Tên phiên quét hiện tại
-                </label>
-                <input
-                  id="session-name-input"
-                  type="text"
-                  maxLength={100}
-                  value={sessionName}
-                  onChange={(e) => setSessionName(e.target.value)}
-                  placeholder="VD: Kiểm kho sáng 24/11"
-                  className="w-full min-h-[44px] px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                />
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label
+                    htmlFor="session-name-input"
+                    className="block text-sm font-medium text-slate-700"
+                  >
+                    Phiên quét của User ({currentUserDisplayName})
+                  </label>
+                  {sessionName !== defaultSessionName && (
+                    <button
+                      type="button"
+                      onClick={() => setSessionName(defaultSessionName)}
+                      className="text-xs font-medium text-blue-600 hover:text-blue-700"
+                    >
+                      Mặc định theo tên User
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <UserCheck className="h-4 w-4 text-blue-600 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="session-name-input"
+                    type="text"
+                    maxLength={100}
+                    value={sessionName}
+                    onChange={(e) => setSessionName(e.target.value)}
+                    placeholder={`VD: ${defaultSessionName}`}
+                    className="w-full min-h-[44px] pl-9 pr-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                  />
+                </div>
+                <p className="mt-1 text-xs text-slate-500">
+                  Phiên quét được lưu riêng theo tên <span className="font-medium text-slate-700">{currentUserDisplayName}</span>.
+                </p>
               </div>
 
               {/* Duplicate scan handling segmented control */}
@@ -892,10 +1063,26 @@ export function BarcodeScannerTab({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Tìm mã vạch hoặc ghi chú..."
+                placeholder="Tìm mã vạch, ghi chú, user..."
                 className="w-full min-h-[44px] pl-10 pr-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
             </div>
+
+            {uniqueUsers.length > 0 && (
+              <select
+                value={userFilter}
+                onChange={(e) => setUserFilter(e.target.value)}
+                className="min-h-[44px] px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-700"
+                aria-label="Lọc theo User sử dụng"
+              >
+                <option value="ALL">Tất cả User ({scans.length})</option>
+                {uniqueUsers.map((u) => (
+                  <option key={u.key} value={u.key}>
+                    {u.label}
+                  </option>
+                ))}
+              </select>
+            )}
 
             <select
               value={sessionFilter}
@@ -998,7 +1185,11 @@ export function BarcodeScannerTab({
                           {scan.code}
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">
-                          {showOwnerEmail ? `${scan.ownerEmail} · ` : ''}
+                          <span className="font-medium text-slate-700">
+                            {getScanUserLabel(scan)}
+                          </span>
+                          {showOwnerEmail && scan.ownerEmail ? ` (${scan.ownerEmail})` : ''}
+                          {' · '}
                           <span className="tabular-nums">v{scan.version}</span>
                           {' · '}
                           {scan.syncedToSupabase
@@ -1114,13 +1305,16 @@ export function BarcodeScannerTab({
                         {scan.code}
                       </p>
                       <p className="mt-1 text-xs text-slate-500">
-                        {scan.sessionName} <span aria-hidden="true">·</span>{' '}
+                        <span className="font-semibold text-slate-700">
+                          {getScanUserLabel(scan)}
+                        </span>{' '}
+                        <span aria-hidden="true">·</span> {scan.sessionName}{' '}
+                        <span aria-hidden="true">·</span>{' '}
                         <span className="font-mono">{scan.format}</span>{' '}
                         <span aria-hidden="true">·</span>{' '}
                         <span className="tabular-nums">{formatTime(scan)}</span>{' '}
                         <span aria-hidden="true">·</span>{' '}
                         <span className="tabular-nums">v{scan.version}</span>
-                        {showOwnerEmail ? ` · ${scan.ownerEmail}` : ''}
                       </p>
                     </div>
                     {canDelete && (

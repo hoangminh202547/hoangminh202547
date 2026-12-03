@@ -1202,7 +1202,13 @@ function MainApp() {
         return;
       }
 
-      setScans(res.scans);
+      setScans(
+        [...res.scans].sort((a, b) => {
+          const ta = new Date(a.updatedAt || a.scannedAt || 0).getTime() || 0;
+          const tb = new Date(b.updatedAt || b.scannedAt || 0).getTime() || 0;
+          return tb - ta;
+        })
+      );
       setSchedules(res.schedules);
       if (permissions.role === 'store_manager') {
         setAuthorizedMembers(res.members);
@@ -1278,8 +1284,8 @@ function MainApp() {
             ? prev.map((item) => (item.id === newRow.id ? newRow : item))
             : [newRow, ...prev];
           return [...next].sort((a, b) => {
-            const ta = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
-            const tb = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+            const ta = new Date(a.updatedAt || a.scannedAt || 0).getTime() || 0;
+            const tb = new Date(b.updatedAt || b.scannedAt || 0).getTime() || 0;
             return tb - ta;
           });
         });
@@ -1569,8 +1575,8 @@ function MainApp() {
           };
         });
         list.sort((a, b) => {
-          const ta = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
-          const tb = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+          const ta = new Date(a.updatedAt || a.scannedAt || 0).getTime() || 0;
+          const tb = new Date(b.updatedAt || b.scannedAt || 0).getTime() || 0;
           return tb - ta;
         });
         setScans(list);
@@ -2095,7 +2101,7 @@ function MainApp() {
           (s) =>
             s.code === cleanCode &&
             s.sessionName === cleanSession &&
-            (s.ownerId === currentUser.uid || permissions.scopeAll)
+            s.ownerId === currentUser.uid
         );
         if (existing) {
           const nextQty = Math.min(999999, existing.quantity + 1);
@@ -3296,6 +3302,9 @@ function MainApp() {
               <BarcodeScannerTab
                 scans={scans}
                 loading={scansLoading}
+                client={activeSupabaseClient}
+                currentUser={currentUser}
+                authorizedMembers={authorizedMembers}
                 canCreate={permissions.barcodeCreate}
                 canEdit={permissions.barcodeEdit}
                 canDelete={permissions.barcodeDelete}

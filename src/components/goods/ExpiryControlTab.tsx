@@ -330,13 +330,24 @@ export function ExpiryControlTab({
     [policyCache]
   );
 
+  const catalogMaps = useMemo(() => {
+    const byCode = new Map<string, ProductCatalogItem>();
+    const byBarcode = new Map<string, ProductCatalogItem>();
+    for (const c of catalogCache) {
+      const ck = normalizeLookupKey(c.productCode);
+      const bk = normalizeLookupKey(c.barcode);
+      if (ck) byCode.set(ck, c);
+      if (bk) byBarcode.set(bk, c);
+    }
+    return { byCode, byBarcode };
+  }, [catalogCache]);
+
   const resolveCatalogAndPolicy = useCallback(
     (codeOrBarcode: string) => {
       const clean = normalizeLookupKey(codeOrBarcode);
       if (!clean) return null;
       const cat =
-        catalogCache.find((c) => normalizeLookupKey(c.productCode) === clean) ||
-        catalogCache.find((c) => c.barcode && normalizeLookupKey(c.barcode) === clean);
+        catalogMaps.byCode.get(clean) || catalogMaps.byBarcode.get(clean);
       if (!cat) return null;
 
       const catSup = cat.supplierName.trim();
@@ -355,7 +366,7 @@ export function ExpiryControlTab({
         warnMonthsBefore: warnMonths,
       };
     },
-    [catalogCache, lookupPolicyBySupplier]
+    [catalogMaps, lookupPolicyBySupplier]
   );
 
   const resolveLiveExpiryRow = useCallback(
@@ -1344,36 +1355,16 @@ export function ExpiryControlTab({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Mã hàng / Mã vạch (tự tra kho) *
+                  Mã hàng / Mã vạch (nhập để tự truy xuất) *
                 </label>
                 <input
                   type="text"
                   required
-                  list="expiry-catalog-code-options"
                   value={productCode}
                   onChange={(e) => lookupMasterByCode(e.target.value)}
-                  placeholder="Nhập mã hàng để tự điền..."
+                  placeholder="Nhập mã hàng hoặc mã vạch..."
                   className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
                 />
-                <datalist id="expiry-catalog-code-options">
-                  {catalogCache
-                    .filter((c) => {
-                      const q = normalizeLookupKey(productCode);
-                      if (!q) return true;
-                      return (
-                        normalizeLookupKey(c.productCode).includes(q) ||
-                        normalizeLookupKey(c.barcode).includes(q) ||
-                        normalizeLookupKey(c.name).includes(q)
-                      );
-                    })
-                    .slice(0, 60)
-                    .map((c) => (
-                      <option key={c.id} value={c.productCode}>
-                        {c.name}
-                        {c.supplierName ? ` · ${c.supplierName}` : ''}
-                      </option>
-                    ))}
-                </datalist>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">

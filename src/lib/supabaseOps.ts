@@ -3088,6 +3088,47 @@ function mapReturnRecord(r: Record<string, unknown>): ReturnRecordItem {
   };
 }
 
+export type ReturnSortOption = 'supplier_asc' | 'reported_asc' | 'reported_desc';
+
+export interface ReturnSummaryStats {
+  processingTotal: number;
+  processingThisWeek: number;
+  processingThisMonth: number;
+  completedThisWeek: number;
+  completedThisMonth: number;
+  weekStart: string;
+  weekEnd: string;
+  monthLabel: string;
+}
+
+function sortReturnRecordList(rows: ReturnRecordItem[], sortBy: ReturnSortOption): ReturnRecordItem[] {
+  const copy = [...rows];
+  copy.sort((a, b) => {
+    if (sortBy === 'reported_asc') {
+      const da = a.reportedDate || '9999-12-31';
+      const db = b.reportedDate || '9999-12-31';
+      if (da !== db) return da.localeCompare(db);
+      return a.supplierSystemName.localeCompare(b.supplierSystemName, 'vi', {
+        sensitivity: 'base',
+      });
+    }
+    if (sortBy === 'reported_desc') {
+      const da = a.reportedDate || '';
+      const db = b.reportedDate || '';
+      if (da !== db) return db.localeCompare(da);
+      return a.supplierSystemName.localeCompare(b.supplierSystemName, 'vi', {
+        sensitivity: 'base',
+      });
+    }
+    const supCmp = a.supplierSystemName.localeCompare(b.supplierSystemName, 'vi', {
+      sensitivity: 'base',
+    });
+    if (supCmp !== 0) return supCmp;
+    return (a.reportedDate || '').localeCompare(b.reportedDate || '');
+  });
+  return copy;
+}
+
 export async function fetchReturnsPage(
   client: SupabaseClient,
   params: {
@@ -3098,6 +3139,7 @@ export async function fetchReturnsPage(
     methodFilter: string;
     ptFilter: string;
     progressFilter?: 'ALL' | 'processing' | 'completed';
+    sortBy?: ReturnSortOption;
   }
 ): Promise<{ rows: ReturnRecordItem[]; total: number; clampedPage?: number; error?: string }> {
   recordClientDbOp();
@@ -3106,15 +3148,29 @@ export async function fetchReturnsPage(
   const methodFilter = params.methodFilter.trim();
   const ptFilter = params.ptFilter.trim();
   const progressFilter = params.progressFilter || 'ALL';
+  const sortBy: ReturnSortOption = params.sortBy || 'supplier_asc';
 
   const runWithColumns = (columns: string) =>
     runPagedQueryWithTimeoutFallback(
       (countMode, from, to) => {
         let q = client
           .from('return_records')
-          .select(columns, countMode ? { count: countMode } : undefined)
-          .order('updated_at', { ascending: false })
-          .range(from, to);
+          .select(columns, countMode ? { count: countMode } : undefined);
+
+        if (sortBy === 'reported_asc') {
+          q = q
+            .order('reported_date', { ascending: true })
+            .order('supplier_system_name', { ascending: true });
+        } else if (sortBy === 'reported_desc') {
+          q = q
+            .order('reported_date', { ascending: false })
+            .order('supplier_system_name', { ascending: true });
+        } else {
+          q = q
+            .order('supplier_system_name', { ascending: true })
+            .order('reported_date', { ascending: true });
+        }
+        q = q.range(from, to);
 
         if (progressFilter !== 'ALL') {
           q = q.eq('progress', progressFilter);
@@ -3144,8 +3200,9 @@ export async function fetchReturnsPage(
   }
 
   if (res.error) return { rows: [], total: 0, error: res.error };
+  const mapped = res.rows.map((r) => mapReturnRecord(r));
   return {
-    rows: res.rows.map((r) => mapReturnRecord(r)),
+    rows: sortReturnRecordList(mapped, sortBy),
     total: res.total,
     clampedPage: res.clampedPage,
   };
@@ -3159,6 +3216,7 @@ export async function fetchAllReturnsForExport(
     methodFilter: string;
     ptFilter: string;
     progressFilter?: 'ALL' | 'processing' | 'completed';
+    sortBy?: ReturnSortOption;
   }
 ): Promise<{ rows: ReturnRecordItem[]; error?: string }> {
   recordClientDbOp();
@@ -3167,15 +3225,27 @@ export async function fetchAllReturnsForExport(
   const methodFilter = params.methodFilter.trim();
   const ptFilter = params.ptFilter.trim();
   const progressFilter = params.progressFilter || 'ALL';
+  const sortBy: ReturnSortOption = params.sortBy || 'supplier_asc';
 
   const runChunked = (columns: string) =>
     fetchAllRowsInChunks(
       (from, to) => {
-        let q = client
-          .from('return_records')
-          .select(columns)
-          .order('updated_at', { ascending: false })
-          .range(from, to);
+        let q = client.from('return_records').select(columns);
+
+        if (sortBy === 'reported_asc') {
+          q = q
+            .order('reported_date', { ascending: true })
+            .order('supplier_system_name', { ascending: true });
+        } else if (sortBy === 'reported_desc') {
+          q = q
+            .order('reported_date', { ascending: false })
+            .order('supplier_system_name', { ascending: true });
+        } else {
+          q = q
+            .order('supplier_system_name', { ascending: true })
+            .order('reported_date', { ascending: true });
+        }
+        q = q.range(from, to);
 
         if (progressFilter !== 'ALL') {
           q = q.eq('progress', progressFilter);
@@ -3209,7 +3279,108 @@ export async function fetchAllReturnsForExport(
       error: formatSupabaseReadError(res.error.message, 'xuất Đổi trả hàng hóa'),
     };
   }
-  return { rows: res.rows.map((r) => mapReturnRecord(r)) };
+  return { rows: sortReturnRecordList(res.rows.map((r) => mapReturnRecord(r)), sortBy) };
+}
+
+export async function fetchReturnSummaryStats(
+  client: SupabaseClient
+): Promise<ReturnSummaryStats> {
+  const now = new Date();
+  const toYmd = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+
+  const day = now.getDay();
+  const diffToMon = day === 0 ? -6 : 1 - day;
+  const mon = new Date(now.getFullYear(), now.getMonth(), now.getDate() + diffToMon);
+  const sun = new Date(mon.getFullYear(), mon.getMonth(), mon.getDate() + 6);
+  const weekStart = toYmd(mon);
+  const weekEnd = toYmd(sun);
+
+  const monthStartDate = new Date(now.getFullYear(), now.getMonth(), 1);
+  const monthEndDate = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+  const monthStart = toYmd(monthStartDate);
+  const monthEnd = toYmd(monthEndDate);
+  const monthLabel = `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
+
+  recordClientDbOp();
+  let res = await fetchAllRowsInChunks(
+    (from, to) =>
+      client
+        .from('return_records')
+        .select('progress,reported_date,completed_date,updated_at')
+        .range(from, to),
+    5000,
+    1000
+  );
+
+  if (res.error && isMissingColumnError(res.error.message, res.error.code)) {
+    recordClientDbOp();
+    res = await fetchAllRowsInChunks(
+      (from, to) =>
+        client
+          .from('return_records')
+          .select('progress,reported_date,updated_at')
+          .range(from, to),
+      5000,
+      1000
+    );
+  }
+
+  const toLocalYmd = (rawVal: unknown): string => {
+    const raw = String(rawVal || '').trim();
+    if (!raw) return '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+    if (/^\d{4}-\d{2}-\d{2}/.test(raw) && !raw.includes('T') && !raw.includes('Z')) {
+      return raw.slice(0, 10);
+    }
+    const parsed = new Date(raw);
+    if (!Number.isNaN(parsed.getTime())) {
+      return toYmd(parsed);
+    }
+    return raw.slice(0, 10);
+  };
+
+  let processingTotal = 0;
+  let processingThisWeek = 0;
+  let processingThisMonth = 0;
+  let completedThisWeek = 0;
+  let completedThisMonth = 0;
+
+  if (!res.error) {
+    for (const r of res.rows) {
+      const progress = r.progress === 'completed' ? 'completed' : 'processing';
+      const reported = toLocalYmd(r.reported_date);
+      const completedRaw = toLocalYmd(r.completed_date);
+      const updatedRaw = toLocalYmd(r.updated_at);
+      const effectiveCompleted = completedRaw || reported || updatedRaw;
+
+      if (progress === 'processing') {
+        processingTotal += 1;
+        if (reported >= weekStart && reported <= weekEnd) processingThisWeek += 1;
+        if (reported >= monthStart && reported <= monthEnd) processingThisMonth += 1;
+      } else if (effectiveCompleted) {
+        if (effectiveCompleted >= weekStart && effectiveCompleted <= weekEnd) {
+          completedThisWeek += 1;
+        }
+        if (effectiveCompleted >= monthStart && effectiveCompleted <= monthEnd) {
+          completedThisMonth += 1;
+        }
+      }
+    }
+  }
+
+  return {
+    processingTotal,
+    processingThisWeek,
+    processingThisMonth,
+    completedThisWeek,
+    completedThisMonth,
+    weekStart,
+    weekEnd,
+    monthLabel,
+  };
 }
 
 export async function fetchReturnFilterOptions(
@@ -3305,6 +3476,84 @@ export async function upsertReturnRecord(
   }
   appCache.invalidatePrefix('overview:');
   return {};
+}
+
+export async function batchUpsertReturnRecords(
+  client: SupabaseClient,
+  items: Array<Omit<ReturnRecordItem, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }>
+): Promise<{ saved: number; error?: string }> {
+  if (items.length === 0) return { saved: 0 };
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) return { saved: 0, error: authCheck.error };
+
+  const actorEmail = authCheck.email;
+  const nowIso = new Date().toISOString();
+  const buildPayloads = (includeCompletedDate: boolean) =>
+    items.map((item, idx) => {
+      const base = {
+        id:
+          item.id ||
+          `ret-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        pt_code: item.ptCode.trim(),
+        supplier_system_name: item.supplierSystemName.trim(),
+        product_summary: item.productSummary.trim(),
+        return_method: item.returnMethod.trim(),
+        progress: item.progress,
+        reported_date: item.reportedDate.trim(),
+        last_update_note: item.lastUpdateNote.trim(),
+        updated_by: actorEmail || normalizeEmail(item.updatedBy),
+        updated_at: nowIso,
+      };
+      return includeCompletedDate
+        ? {
+            ...base,
+            completed_date:
+              item.progress === 'completed' ? item.completedDate.trim() : '',
+          }
+        : base;
+    });
+
+  let useCompletedDate = true;
+  let saved = 0;
+  let chunkSize = 100;
+  let idx = 0;
+
+  while (idx < items.length) {
+    const slice = buildPayloads(useCompletedDate).slice(idx, idx + chunkSize);
+    recordClientDbOp();
+    const { error } = await client
+      .from('return_records')
+      .upsert(slice, { onConflict: 'id' });
+
+    if (error) {
+      if (
+        useCompletedDate &&
+        isMissingColumnError(error.message, (error as { code?: string }).code)
+      ) {
+        useCompletedDate = false;
+        continue;
+      }
+      if (isStatementTimeoutError(error.message) && chunkSize > 25) {
+        chunkSize = 25;
+        continue;
+      }
+      if (saved > 0) appCache.invalidatePrefix('overview:');
+      return {
+        saved,
+        error: formatSupabaseWriteError(
+          error.message,
+          'return_records',
+          'Không thể lưu hàng loạt hồ sơ đổi trả hàng hóa.'
+        ),
+      };
+    }
+
+    saved += slice.length;
+    idx += slice.length;
+  }
+
+  appCache.invalidatePrefix('overview:');
+  return { saved };
 }
 
 export async function deleteReturnRecords(
@@ -3471,6 +3720,124 @@ export async function fetchAllPromotionsForSync(
     statusFilter: 'ALL',
     onlyBBadge: 'ALL',
   });
+}
+
+export interface PromotionSummaryStats {
+  activeTotal: number;
+  activeThisWeek: number;
+  activeThisMonth: number;
+  activeExpiringThisWeek: number;
+  activeExpiringThisMonth: number;
+  endedTotal: number;
+  endedThisWeek: number;
+  endedThisMonth: number;
+  weekStart: string;
+  weekEnd: string;
+  monthLabel: string;
+}
+
+export async function fetchPromotionSummaryStats(
+  client: SupabaseClient
+): Promise<PromotionSummaryStats> {
+  const now = new Date();
+  const toYmd = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+
+  const toLocalYmd = (rawVal: unknown): string => {
+    const raw = String(rawVal || '').trim();
+    if (!raw) return '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+    if (/^\d{4}-\d{2}-\d{2}/.test(raw) && !raw.includes('T') && !raw.includes('Z')) {
+      return raw.slice(0, 10);
+    }
+    const parsed = new Date(raw);
+    if (!Number.isNaN(parsed.getTime())) {
+      return toYmd(parsed);
+    }
+    return raw.slice(0, 10);
+  };
+
+  const day = now.getDay();
+  const diffToMon = day === 0 ? -6 : 1 - day;
+  const mon = new Date(now.getFullYear(), now.getMonth(), now.getDate() + diffToMon);
+  const sun = new Date(mon.getFullYear(), mon.getMonth(), mon.getDate() + 6);
+  const weekStart = toYmd(mon);
+  const weekEnd = toYmd(sun);
+
+  const monthStartDate = new Date(now.getFullYear(), now.getMonth(), 1);
+  const monthEndDate = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+  const monthStart = toYmd(monthStartDate);
+  const monthEnd = toYmd(monthEndDate);
+  const monthLabel = `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
+
+  recordClientDbOp();
+  const res = await fetchAllRowsInChunks(
+    (from, to) =>
+      client
+        .from('promotions')
+        .select('status,exp_date,created_at,updated_at')
+        .range(from, to),
+    10000,
+    1000
+  );
+
+  let activeTotal = 0;
+  let activeThisWeek = 0;
+  let activeThisMonth = 0;
+  let activeExpiringThisWeek = 0;
+  let activeExpiringThisMonth = 0;
+  let endedTotal = 0;
+  let endedThisWeek = 0;
+  let endedThisMonth = 0;
+
+  if (!res.error) {
+    for (const r of res.rows) {
+      const status = String(r.status || 'active');
+      const expYmd = toLocalYmd(r.exp_date);
+      const activityYmd = toLocalYmd(r.updated_at) || toLocalYmd(r.created_at) || expYmd;
+
+      if (status === 'active') {
+        activeTotal += 1;
+        if (activityYmd >= weekStart && activityYmd <= weekEnd) {
+          activeThisWeek += 1;
+        }
+        if (activityYmd >= monthStart && activityYmd <= monthEnd) {
+          activeThisMonth += 1;
+        }
+        if (expYmd >= weekStart && expYmd <= weekEnd) {
+          activeExpiringThisWeek += 1;
+        }
+        if (expYmd >= monthStart && expYmd <= monthEnd) {
+          activeExpiringThisMonth += 1;
+        }
+      } else if (status === 'ended') {
+        endedTotal += 1;
+        const endedRefYmd = toLocalYmd(r.updated_at) || expYmd || toLocalYmd(r.created_at);
+        if (endedRefYmd >= weekStart && endedRefYmd <= weekEnd) {
+          endedThisWeek += 1;
+        }
+        if (endedRefYmd >= monthStart && endedRefYmd <= monthEnd) {
+          endedThisMonth += 1;
+        }
+      }
+    }
+  }
+
+  return {
+    activeTotal,
+    activeThisWeek,
+    activeThisMonth,
+    activeExpiringThisWeek,
+    activeExpiringThisMonth,
+    endedTotal,
+    endedThisWeek,
+    endedThisMonth,
+    weekStart,
+    weekEnd,
+    monthLabel,
+  };
 }
 
 export async function upsertPromotionItem(

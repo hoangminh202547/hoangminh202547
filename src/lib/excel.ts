@@ -753,8 +753,56 @@ export async function exportExpiryToExcel(
 }
 
 // ============================================================================
-// Returns Export via SheetJS
+// Returns: Import Template + Export via SheetJS
 // ============================================================================
+export async function downloadReturnTemplate(
+  shortStaffNames: string[] = []
+): Promise<string> {
+  const header = [
+    'STT',
+    'Người PT',
+    'Tên NCC HT',
+    'Hàng đổi trả',
+    'Hình thức',
+    'Tiến độ & Ngày xử lý',
+    'Ngày báo',
+  ];
+  const sampleStaff = extractShortStaffName(shortStaffNames[0] || '') || 'Minh';
+  const todayVi = formatViDate(formatYmd(new Date()));
+  const sampleRows: Array<Array<string | number>> = [
+    [
+      1,
+      sampleStaff,
+      'NCC_DUOC_A',
+      'Canxi D3 x 5 hộp (HSD 08/2026)',
+      'Thu hồi trực tiếp tại CH',
+      'Đang xử lý',
+      todayVi,
+    ],
+    [
+      2,
+      sampleStaff,
+      'NCC_DUOC_B',
+      'Vitamin C x 2 hộp (HSD 09/2026)',
+      'Đổi hàng date mới 1:1',
+      `Đã xử lý - ${todayVi}`,
+      todayVi,
+    ],
+  ];
+  const fileName = 'Mau_CapNhatDoiTra.xlsx';
+  saveSheetJsWorkbook(
+    [
+      {
+        name: 'Đổi trả hàng hóa',
+        aoa: [header, ...sampleRows],
+        colWidths: [6, 16, 22, 34, 24, 24, 14],
+      },
+    ],
+    fileName
+  );
+  return fileName;
+}
+
 export async function exportReturnsToExcel(
   items: ReturnRecordItem[],
   _orientation: ExportOrientation = 'landscape'
@@ -765,6 +813,7 @@ export async function exportReturnsToExcel(
     'Tên NCC HT',
     'Hàng đổi trả',
     'Hình thức',
+    'Chính sách đổi trả',
     'Tiến độ',
     'Ngày xử lý',
     'Báo đổi trả',
@@ -776,6 +825,7 @@ export async function exportReturnsToExcel(
     item.supplierSystemName,
     item.productSummary,
     item.returnMethod,
+    item.returnPolicy || '',
     item.progress === 'completed' ? 'Đã xử lý' : 'Đang xử lý',
     item.completedDate ? formatViDate(item.completedDate) : '',
     item.reportedDate ? formatViDate(item.reportedDate) : '',
@@ -787,7 +837,7 @@ export async function exportReturnsToExcel(
       {
         name: 'Đổi trả hàng hóa',
         aoa: [header, ...rows],
-        colWidths: [6, 16, 22, 34, 24, 16, 14, 14, 30],
+        colWidths: [6, 16, 22, 34, 24, 28, 16, 14, 14, 30],
       },
     ],
     fileName

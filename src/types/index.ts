@@ -379,6 +379,7 @@ export interface ReturnRecordItem {
   supplierSystemName: string;
   productSummary: string;
   returnMethod: string;
+  returnPolicy?: string;
   progress: 'processing' | 'completed';
   reportedDate: string;
   completedDate: string;

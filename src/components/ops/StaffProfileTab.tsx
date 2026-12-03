@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { Camera, Phone, Save, Search, UserCircle, Users } from 'lucide-react';
+import { Calendar, Camera, Phone, Save, Search, UserCircle, Users, X } from 'lucide-react';
 import { db } from '../../lib/firebase';
 import { compressImageToWebP } from '../../lib/media';
 import { ROLE_LABELS } from '../../lib/permissions';
+import { formatViDate } from '../../lib/scheduleMeta';
 import {
   fetchUserProfiles,
   updateMyProfileDetails,
@@ -49,6 +50,20 @@ export function StaffProfileTab({
   const [avatarPath, setAvatarPath] = useState('');
   const [saving, setSaving] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [avatarPreview, setAvatarPreview] = useState<{
+    url: string;
+    name: string;
+    role?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!avatarPreview) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAvatarPreview(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [avatarPreview]);
 
   const loadProfiles = useCallback(async (forceRefresh = false) => {
     if (!client) {
@@ -245,7 +260,8 @@ export function StaffProfileTab({
         !q ||
         r.displayName.toLowerCase().includes(q) ||
         r.email.toLowerCase().includes(q) ||
-        r.phone.toLowerCase().includes(q)
+        r.phone.toLowerCase().includes(q) ||
+        formatViDate(r.birthDate).toLowerCase().includes(q)
     );
   }, [profiles, members, search]);
 
@@ -286,7 +302,13 @@ export function StaffProfileTab({
                 client={client}
                 thumbPath={avatarPath}
                 alt={displayName}
-                className="h-16 w-16 rounded-full object-cover border border-slate-200"
+                className="h-16 w-16 rounded-full object-cover border border-slate-200 cursor-zoom-in hover:ring-2 hover:ring-blue-400 transition"
+                onOpenFull={(url) =>
+                  setAvatarPreview({
+                    url,
+                    name: displayName || user.displayName,
+                  })
+                }
               />
             ) : (
               <div className="h-16 w-16 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center border border-blue-200">
@@ -411,10 +433,36 @@ export function StaffProfileTab({
                       client={client}
                       thumbPath={person.avatarPath}
                       alt={person.displayName}
-                      className="h-11 w-11 rounded-full object-cover border border-slate-200 shrink-0"
+                      className="h-12 w-12 rounded-full object-cover border border-slate-200 shrink-0 cursor-zoom-in hover:ring-2 hover:ring-blue-500 transition"
+                      onOpenFull={(url) =>
+                        setAvatarPreview({
+                          url,
+                          name: person.displayName,
+                          role: person.roleLabel,
+                        })
+                      }
                     />
+                  ) : person.avatarUrl ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAvatarPreview({
+                          url: person.avatarUrl,
+                          name: person.displayName,
+                          role: person.roleLabel,
+                        })
+                      }
+                      title="Xem ảnh đại diện"
+                      className="shrink-0 rounded-full focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-zoom-in"
+                    >
+                      <img
+                        src={person.avatarUrl}
+                        alt={person.displayName}
+                        className="h-12 w-12 rounded-full object-cover border border-slate-200 hover:ring-2 hover:ring-blue-500 transition"
+                      />
+                    </button>
                   ) : (
-                    <div className="h-11 w-11 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center shrink-0">
+                    <div className="h-12 w-12 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center shrink-0">
                       <UserCircle className="h-6 w-6" />
                     </div>
                   )}
@@ -422,7 +470,7 @@ export function StaffProfileTab({
                     <div className="flex items-center justify-between gap-2">
                       <p className="font-bold text-sm text-slate-900 truncate">{person.displayName}</p>
                       <span
-                        className={`text-[11px] font-medium ${
+                        className={`text-[11px] font-medium shrink-0 ${
                           person.active ? 'text-emerald-700' : 'text-slate-400'
                         }`}
                       >
@@ -431,17 +479,71 @@ export function StaffProfileTab({
                     </div>
                     <p className="text-xs font-medium text-blue-700">{person.roleLabel}</p>
                     <p className="text-xs font-mono text-slate-500 truncate mt-0.5">{person.email}</p>
-                    {person.phone && (
-                      <p className="mt-1 text-xs text-slate-600 inline-flex items-center gap-1 font-mono">
-                        <Phone className="h-3 w-3 text-slate-400" />
-                        <span>{person.phone}</span>
-                      </p>
-                    )}
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+                      <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                        <Calendar className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                        <span>
+                          {person.birthDate
+                            ? `Sinh: ${formatViDate(person.birthDate)}`
+                            : 'Sinh: Chưa cập nhật'}
+                        </span>
+                      </span>
+                      {person.phone && (
+                        <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                          <Phone className="h-3 w-3 text-slate-400 shrink-0" />
+                          <span>{person.phone}</span>
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Avatar Lightbox Modal */}
+      {avatarPreview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Ảnh đại diện ${avatarPreview.name}`}
+          onClick={() => setAvatarPreview(null)}
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-lg w-full bg-white rounded-2xl overflow-hidden shadow-2xl border border-slate-200"
+          >
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-slate-900 truncate">
+                  {avatarPreview.name}
+                </p>
+                {avatarPreview.role && (
+                  <p className="text-xs font-medium text-blue-700 truncate">
+                    {avatarPreview.role}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setAvatarPreview(null)}
+                aria-label="Đóng ảnh đại diện"
+                className="h-9 w-9 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100 inline-flex items-center justify-center shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="bg-slate-900 flex items-center justify-center p-4 max-h-[75vh]">
+              <img
+                src={avatarPreview.url}
+                alt={avatarPreview.name}
+                className="max-h-[68vh] w-auto max-w-full rounded-xl object-contain"
+              />
+            </div>
+          </div>
         </div>
       )}
     </div>
