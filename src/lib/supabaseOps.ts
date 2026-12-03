@@ -3428,6 +3428,43 @@ export async function fetchReturnFilterOptions(
   };
 }
 
+export async function fetchReturnKeysForSmartFilter(
+  client: SupabaseClient
+): Promise<{
+  keys: Array<{
+    supplierSystemName: string;
+    productSummary: string;
+    reportedDate: string;
+  }>;
+  error?: string;
+}> {
+  recordClientDbOp();
+  const res = await fetchAllRowsInChunks(
+    (from, to) =>
+      client
+        .from('return_records')
+        .select('supplier_system_name,product_summary,reported_date')
+        .range(from, to),
+    10000,
+    1000
+  );
+
+  if (res.error) {
+    return {
+      keys: [],
+      error: formatSupabaseReadError(res.error.message, 'kiểm tra trùng lặp Đổi trả hàng hóa'),
+    };
+  }
+
+  return {
+    keys: res.rows.map((r) => ({
+      supplierSystemName: String(r.supplier_system_name || ''),
+      productSummary: String(r.product_summary || ''),
+      reportedDate: String(r.reported_date || ''),
+    })),
+  };
+}
+
 export async function upsertReturnRecord(
   client: SupabaseClient,
   item: Omit<ReturnRecordItem, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }

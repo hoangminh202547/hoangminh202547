@@ -12,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -36,6 +37,7 @@ import {
   fetchAllReturnsForExport,
   fetchAuthorizedStaffOptions,
   fetchReturnFilterOptions,
+  fetchReturnKeysForSmartFilter,
   fetchReturnsPage,
   fetchReturnSummaryStats,
   upsertReturnRecord,
@@ -161,6 +163,31 @@ function parseProgressAndCompletedDate(
   };
 }
 
+interface ReturnSyncPreviewItem {
+  ptCode: string;
+  supplierSystemName: string;
+  productSummary: string;
+  returnMethod: string;
+  progress: 'processing' | 'completed';
+  completedDate: string;
+  reportedDate: string;
+}
+
+interface ReturnDuplicateWarningItem {
+  rowNumber: number;
+  supplierSystemName: string;
+  productSummary: string;
+  reportedDate: string;
+  reason: 'Trùng trong file Excel' | 'Đã có trong bảng';
+}
+
+interface ReturnSyncPreview {
+  fileName: string;
+  totalRows: number;
+  toInsert: ReturnSyncPreviewItem[];
+  duplicates: ReturnDuplicateWarningItem[];
+}
+
 export function GoodsReturnTab({
   client,
   user,
@@ -186,6 +213,8 @@ export function GoodsReturnTab({
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
+  const [returnSyncPreview, setReturnSyncPreview] = useState<ReturnSyncPreview | null>(null);
+  const [showDuplicatesList, setShowDuplicatesList] = useState(false);
   const [realtimeRefreshing, setRealtimeRefreshing] = useState(false);
   const [lastRealtimeSyncedAt, setLastRealtimeSyncedAt] = useState<Date>(() => new Date());
 
@@ -546,43 +575,35 @@ export function GoodsReturnTab({
       const idxCompletedFallback = col([/^ngay xu ly$/i], -1);
       const idxReported = col([/ngay bao|bao doi tra/i], 6);
 
-      const existingRes = await fetchAllReturnsForExport(client, {
-        supplierFilter: '',
-        itemFilter: '',
-        methodFilter: '',
-        ptFilter: '',
-        progressFilter: 'ALL',
-      });
+      // Lightweight key-only fetch (3 columns) to minimize Supabase traffic
+      const existingRes = await fetchReturnKeysForSmartFilter(client);
       if (existingRes.error) {
         onNotify('error', existingRes.error);
         return;
       }
 
-      const exactMap = new Map<string, ReturnRecordItem>();
-      const supProdCandidates = new Map<string, ReturnRecordItem[]>();
-      for (const rec of existingRes.rows) {
+      const existingExactKeys = new Set<string>();
+      const existingSupProdKeys = new Set<string>();
+      for (const rec of existingRes.keys) {
         const supKey = normalizeLookupKey(rec.supplierSystemName);
         const prodKey = normalizeLookupKey(rec.productSummary);
-        const exactKey = `${supKey}||${prodKey}||${rec.reportedDate || ''}`;
-        if (!exactMap.has(exactKey)) exactMap.set(exactKey, rec);
-
-        const spKey = `${supKey}||${prodKey}`;
-        const list = supProdCandidates.get(spKey) || [];
-        list.push(rec);
-        supProdCandidates.set(spKey, list);
+        if (!supKey || !prodKey) continue;
+        existingExactKeys.add(`${supKey}||${prodKey}||${rec.reportedDate.trim().slice(0, 10)}`);
+        existingSupProdKeys.add(`${supKey}||${prodKey}`);
       }
 
-      const toSave: Array<
-        Omit<ReturnRecordItem, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }
-      > = [];
-      const seenBatchKeys = new Set<string>();
-      let insertedCount = 0;
-      let updatedCount = 0;
+      const toInsert: ReturnSyncPreviewItem[] = [];
+      const duplicates: ReturnDuplicateWarningItem[] = [];
+      const seenBatchExactKeys = new Set<string>();
+      const seenBatchSupProdKeys = new Set<string>();
+      let totalRows = 0;
 
-      for (const row of sheet.slice(1)) {
+      for (let i = 1; i < sheet.length; i += 1) {
+        const row = sheet[i];
         const supplierSystemName = normalizeCellString(row[idxSupplier]);
         const productSummary = normalizeCellString(row[idxProduct]).replace(/\r\n/g, '\n');
         if (!supplierSystemName || !productSummary) continue;
+        totalRows += 1;
 
         const rawPt = idxPt >= 0 ? normalizeCellString(row[idxPt]) : '';
         const ptCode = extractShortStaffName(rawPt) || defaultShortPt;
@@ -599,30 +620,34 @@ export function GoodsReturnTab({
 
         const supKey = normalizeLookupKey(supplierSystemName);
         const prodKey = normalizeLookupKey(productSummary);
-        const exactKey = `${supKey}||${prodKey}||${reportedDate}`;
-        if (seenBatchKeys.has(exactKey)) continue;
-        seenBatchKeys.add(exactKey);
+        const supProdKey = `${supKey}||${prodKey}`;
+        const exactKey = `${supProdKey}||${reportedDate}`;
 
-        let matched = exactMap.get(exactKey);
-        if (!matched) {
-          const candidates = supProdCandidates.get(`${supKey}||${prodKey}`) || [];
-          if (candidates.length === 1) {
-            matched = candidates[0];
-          }
+        if (seenBatchExactKeys.has(exactKey) || seenBatchSupProdKeys.has(supProdKey)) {
+          duplicates.push({
+            rowNumber: i + 1,
+            supplierSystemName,
+            productSummary,
+            reportedDate,
+            reason: 'Trùng trong file Excel',
+          });
+          continue;
+        }
+        seenBatchExactKeys.add(exactKey);
+        seenBatchSupProdKeys.add(supProdKey);
+
+        if (existingExactKeys.has(exactKey) || existingSupProdKeys.has(supProdKey)) {
+          duplicates.push({
+            rowNumber: i + 1,
+            supplierSystemName,
+            productSummary,
+            reportedDate,
+            reason: 'Đã có trong bảng',
+          });
+          continue;
         }
 
-        if (matched) {
-          updatedCount += 1;
-        } else {
-          insertedCount += 1;
-        }
-
-        const noteText = matched
-          ? `Import Excel cập nhật đổi trả (${supplierSystemName})`
-          : `Import Excel thêm mới đổi trả (${supplierSystemName})`;
-
-        toSave.push({
-          id: matched?.id,
+        toInsert.push({
           ptCode,
           supplierSystemName,
           productSummary,
@@ -630,12 +655,10 @@ export function GoodsReturnTab({
           progress,
           reportedDate,
           completedDate: progress === 'completed' ? completedDate : '',
-          lastUpdateNote: noteText,
-          updatedBy: user.email,
         });
       }
 
-      if (toSave.length === 0) {
+      if (totalRows === 0) {
         onNotify(
           'error',
           'Không tìm thấy dòng hợp lệ (cần ít nhất Tên NCC HT và Hàng đổi trả).'
@@ -643,28 +666,67 @@ export function GoodsReturnTab({
         return;
       }
 
-      const batchRes = await batchUpsertReturnRecords(client, toSave);
+      setShowDuplicatesList(false);
+      setReturnSyncPreview({
+        fileName: file.name,
+        totalRows,
+        toInsert,
+        duplicates,
+      });
+
+      if (duplicates.length > 0 && toInsert.length === 0) {
+        onNotify(
+          'info',
+          `Phát hiện ${duplicates.length} dòng trùng/đã có trong bảng. Không có dữ liệu mới cần gửi lên Supabase.`
+        );
+      } else if (duplicates.length > 0) {
+        onNotify(
+          'info',
+          `Đã lọc thông minh: ${toInsert.length} phiếu mới chưa có · bỏ qua ${duplicates.length} dòng trùng/đã có.`
+        );
+      }
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Lỗi đọc file Excel đổi trả hàng hóa.'
+      );
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleConfirmReturnSync = async () => {
+    if (!client || !returnSyncPreview || returnSyncPreview.toInsert.length === 0) return;
+    setImporting(true);
+    try {
+      const payloads = returnSyncPreview.toInsert.map((item) => ({
+        ...item,
+        lastUpdateNote: `Import Excel thêm mới đổi trả (${item.supplierSystemName})`,
+        updatedBy: user.email,
+      }));
+      const batchRes = await batchUpsertReturnRecords(client, payloads);
       if (batchRes.error) {
         onNotify('error', batchRes.error);
         return;
       }
 
+      const skippedCount = returnSyncPreview.duplicates.length;
       onNotify(
         'success',
-        `Đã cập nhật ${batchRes.saved} phiếu đổi trả (thêm mới ${insertedCount}, cập nhật ${updatedCount}).`
+        `Đã thêm mới ${batchRes.saved} phiếu đổi trả chưa có${
+          skippedCount > 0 ? ` (bỏ qua ${skippedCount} dòng trùng/đã có)` : ''
+        }.`
       );
       onLogActivity(
-        'update',
-        'returns_import',
-        `Cập nhật đổi trả từ Excel (${batchRes.saved} phiếu: +${insertedCount}, ~${updatedCount})`
+        'create',
+        'returns_smart_import',
+        `Cập nhật đổi trả thông minh (+${batchRes.saved} mới, bỏ qua ${skippedCount} trùng)`
       );
+      setReturnSyncPreview(null);
+      setShowDuplicatesList(false);
+      setLastRealtimeSyncedAt(new Date());
       void loadRows();
       void loadAuxOptions(false);
-    } catch (err) {
-      onNotify(
-        'error',
-        err instanceof Error ? err.message : 'Lỗi import Excel đổi trả hàng hóa.'
-      );
     } finally {
       setImporting(false);
     }
@@ -1212,6 +1274,175 @@ export function GoodsReturnTab({
                 </option>
               ))}
             </select>
+          </div>
+        )}
+
+        {/* Compact Smart Filter & Duplicate Check Preview */}
+        {returnSyncPreview && (
+          <div className="pt-4 border-t border-blue-200 bg-blue-50/70 -mx-4 px-4 pb-3 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0">
+                <Sparkles className="h-5 w-5 text-blue-600 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-slate-900 truncate">
+                    Bộ lọc thông minh Cập nhật đổi trả — {returnSyncPreview.fileName}
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Đọc <strong>{returnSyncPreview.totalRows}</strong> dòng: Thêm mới{' '}
+                    <strong className="text-emerald-700">
+                      {returnSyncPreview.toInsert.length}
+                    </strong>{' '}
+                    phiếu chưa có · Bỏ qua{' '}
+                    <strong className="text-amber-700">
+                      {returnSyncPreview.duplicates.length}
+                    </strong>{' '}
+                    dòng trùng/đã có trong bảng.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setReturnSyncPreview(null);
+                  setShowDuplicatesList(false);
+                }}
+                className="p-1 text-slate-500 hover:text-slate-800 shrink-0"
+                aria-label="Đóng xem trước"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Duplicate Warning Banner */}
+            {returnSyncPreview.duplicates.length > 0 && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-start gap-2 text-xs text-amber-900">
+                    <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Cảnh báo trùng lặp:</strong> Phát hiện{' '}
+                      <strong>{returnSyncPreview.duplicates.length}</strong> dòng đã có trong bảng
+                      hoặc trùng trong file. Hệ thống tự bỏ qua, không cập nhật lại để giảm tải
+                      thời gian và lưu lượng Supabase.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDuplicatesList((v) => !v)}
+                    className="text-xs font-semibold text-amber-800 hover:text-amber-950 underline shrink-0"
+                  >
+                    {showDuplicatesList
+                      ? 'Thu gọn danh sách trùng'
+                      : `Xem ${returnSyncPreview.duplicates.length} dòng trùng`}
+                  </button>
+                </div>
+
+                {showDuplicatesList && (
+                  <div className="max-h-36 overflow-y-auto bg-white border border-amber-200 rounded-md divide-y divide-amber-100 text-xs">
+                    {returnSyncPreview.duplicates.map((dup, idx) => (
+                      <div
+                        key={`dup-${dup.rowNumber}-${idx}`}
+                        className="px-2.5 py-1.5 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 truncate text-slate-700">
+                          <span className="font-mono text-slate-400 mr-1.5">
+                            Dòng {dup.rowNumber}
+                          </span>
+                          <span className="font-semibold text-slate-900">
+                            {dup.supplierSystemName}
+                          </span>
+                          <span className="text-slate-400 mx-1">·</span>
+                          <span>{dup.productSummary.replace(/\n+/g, ' ')}</span>
+                        </div>
+                        <span className="shrink-0 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium text-[11px]">
+                          {dup.reason}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Compact New Items Preview */}
+            {returnSyncPreview.toInsert.length > 0 ? (
+              <div className="max-h-56 overflow-auto bg-white border border-slate-200 rounded-lg">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 bg-slate-50 z-10">
+                    <tr className="border-b border-slate-200 text-slate-600 font-semibold">
+                      <th className="py-2 px-2.5 w-10 text-center">STT</th>
+                      <th className="py-2 px-2.5 whitespace-nowrap">Tên NCC HT</th>
+                      <th className="py-2 px-2.5 min-w-[180px]">Hàng đổi trả</th>
+                      <th className="py-2 px-2.5 whitespace-nowrap">Tiến độ</th>
+                      <th className="py-2 px-2.5 whitespace-nowrap">Ngày báo</th>
+                      <th className="py-2 px-2.5 whitespace-nowrap">PT</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {returnSyncPreview.toInsert.map((item, i) => (
+                      <tr key={`ret-ins-${i}`} className="hover:bg-emerald-50/40">
+                        <td className="py-1.5 px-2.5 text-center font-mono text-slate-400 tabular-nums">
+                          {i + 1}
+                        </td>
+                        <td className="py-1.5 px-2.5 font-semibold text-slate-900 max-w-[160px] truncate">
+                          {item.supplierSystemName}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-slate-700 max-w-[260px] truncate">
+                          {item.productSummary.replace(/\n+/g, ' · ')}
+                        </td>
+                        <td className="py-1.5 px-2.5 whitespace-nowrap">
+                          {item.progress === 'completed' ? (
+                            <span className="text-emerald-700 font-medium">
+                              Đã xử lý
+                              {item.completedDate ? ` (${formatViDate(item.completedDate)})` : ''}
+                            </span>
+                          ) : (
+                            <span className="text-amber-700 font-medium">Đang xử lý</span>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2.5 font-mono text-slate-600 tabular-nums whitespace-nowrap">
+                          {formatViDate(item.reportedDate)}
+                        </td>
+                        <td className="py-1.5 px-2.5 font-medium text-slate-800 whitespace-nowrap">
+                          {item.ptCode}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="bg-white border border-slate-200 rounded-lg px-3 py-2.5 text-xs text-slate-600">
+                Tất cả dữ liệu trong file đều đã tồn tại trong bảng. Không phát sinh lượt ghi mới lên
+                Supabase.
+              </div>
+            )}
+
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setReturnSyncPreview(null);
+                  setShowDuplicatesList(false);
+                }}
+                className="min-h-[38px] px-4 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm text-slate-700"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={importing || returnSyncPreview.toInsert.length === 0}
+                onClick={() => void handleConfirmReturnSync()}
+                className="min-h-[38px] px-4 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                <span>
+                  {importing
+                    ? 'Đang lưu...'
+                    : `Xác nhận thêm mới (${returnSyncPreview.toInsert.length} phiếu)`}
+                </span>
+              </button>
+            </div>
           </div>
         )}
 
