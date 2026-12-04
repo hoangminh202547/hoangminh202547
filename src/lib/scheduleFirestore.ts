@@ -326,6 +326,28 @@ export async function approveRegistrationsAndPublish(
   }
 }
 
+export async function markShiftRegistrationsApprovedOnly(
+  regIds: string[]
+): Promise<void> {
+  if (regIds.length === 0) return;
+  const chunkSize = 400;
+  for (let i = 0; i < regIds.length; i += chunkSize) {
+    const chunk = regIds.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    for (const regId of chunk) {
+      batch.update(doc(db, 'shiftRegistrations', regId), {
+        status: 'approved',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'shiftRegistrations');
+    }
+  }
+}
+
 export async function rejectShiftRegistration(regId: string): Promise<void> {
   const path = `shiftRegistrations/${regId}`;
   try {

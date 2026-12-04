@@ -1,7 +1,7 @@
 import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
 import { useEffect, useRef } from 'react';
 import { appCache } from './cache';
-import { extractShortStaffName, normalizeEmail } from './permissions';
+import { SUPER_ADMIN_EMAIL, extractShortStaffName, normalizeEmail } from './permissions';
 import {
   formatSupabaseReadError,
   formatSupabaseWriteError,
@@ -267,7 +267,10 @@ export function invalidateCacheForTable(table: string): void {
       appCache.invalidatePrefix('settings:');
       break;
     case 'user_profiles':
+    case 'staff_profile_overrides':
+    case 'user_access':
       appCache.invalidatePrefix('profiles:');
+      appCache.invalidatePrefix('staff:short_options');
       break;
     case 'work_schedules':
     case 'attendance_logs':
@@ -692,7 +695,9 @@ export async function fetchUserProfiles(
   recordClientDbOp();
   let { data, error } = await client
     .from('user_profiles')
-    .select('id,email,display_name,avatar_url,avatar_path,birth_date,gender,phone,updated_at')
+    .select(
+      'id,email,display_name,position,avatar_url,avatar_path,birth_date,gender,phone,updated_at'
+    )
     .order('display_name', { ascending: true })
     .limit(500);
 
@@ -700,28 +705,81 @@ export async function fetchUserProfiles(
     error &&
     isMissingColumnError(error.message, (error as { code?: string }).code)
   ) {
-    const fallback = await client
+    const midFallback = await client
       .from('user_profiles')
-      .select('id,email,display_name,avatar_url,updated_at')
+      .select('id,email,display_name,avatar_url,avatar_path,birth_date,gender,phone,updated_at')
       .order('display_name', { ascending: true })
       .limit(500);
-    data = fallback.data as typeof data;
-    error = fallback.error;
+    data = midFallback.data as typeof data;
+    error = midFallback.error;
+
+    if (
+      error &&
+      isMissingColumnError(error.message, (error as { code?: string }).code)
+    ) {
+      const coreFallback = await client
+        .from('user_profiles')
+        .select('id,email,display_name,avatar_url,updated_at')
+        .order('display_name', { ascending: true })
+        .limit(500);
+      data = coreFallback.data as typeof data;
+      error = coreFallback.error;
+    }
   }
 
-  if (error || !data) return [];
-  const mapped = data.map((r) => ({
-    id: String(r.id),
-    email: normalizeEmail(String(r.email || '')),
-    displayName: String(r.display_name || ''),
-    avatarUrl: String(r.avatar_url || ''),
-    avatarPath: String(r.avatar_path || ''),
-    birthDate: String(r.birth_date || ''),
-    gender: String(r.gender || ''),
-    phone: String(r.phone || ''),
-    updatedAt: r.updated_at ? String(r.updated_at) : null,
-  }));
-  appCache.set('profiles:all', mapped, 60_000);
+  const byEmail = new Map<string, UserProfileRecord>();
+  if (!error && Array.isArray(data)) {
+    for (const r of data as Array<Record<string, unknown>>) {
+      const email = normalizeEmail(String(r.email || ''));
+      const mappedRow: UserProfileRecord = {
+        id: String(r.id),
+        email,
+        displayName: String(r.display_name || ''),
+        position: String(r.position || ''),
+        avatarUrl: String(r.avatar_url || ''),
+        avatarPath: String(r.avatar_path || ''),
+        birthDate: String(r.birth_date || ''),
+        gender: String(r.gender || ''),
+        phone: String(r.phone || ''),
+        updatedAt: r.updated_at ? String(r.updated_at) : null,
+      };
+      byEmail.set(email || mappedRow.id, mappedRow);
+    }
+  }
+
+  try {
+    const { data: ovData, error: ovErr } = await client
+      .from('staff_profile_overrides')
+      .select('email,display_name,position,birth_date,gender,phone,updated_at')
+      .limit(500);
+    if (!ovErr && Array.isArray(ovData)) {
+      for (const r of ovData as Array<Record<string, unknown>>) {
+        const email = normalizeEmail(String(r.email || ''));
+        if (!email || byEmail.has(email)) continue;
+        byEmail.set(email, {
+          id: `override:${email}`,
+          email,
+          displayName: String(r.display_name || ''),
+          position: String(r.position || ''),
+          avatarUrl: '',
+          avatarPath: '',
+          birthDate: String(r.birth_date || ''),
+          gender: String(r.gender || ''),
+          phone: String(r.phone || ''),
+          updatedAt: r.updated_at ? String(r.updated_at) : null,
+        });
+      }
+    }
+  } catch {
+    // Migration 009 not yet applied — ignore overrides table safely
+  }
+
+  const mapped = Array.from(byEmail.values()).sort((a, b) =>
+    (a.displayName || a.email).localeCompare(b.displayName || b.email, 'vi')
+  );
+  if (mapped.length > 0) {
+    appCache.set('profiles:all', mapped, 60_000);
+  }
   return mapped;
 }
 
@@ -730,66 +788,121 @@ export interface AuthorizedStaffOption {
   displayName: string;
   shortName: string;
   role?: string;
+  position?: string;
 }
 
 export async function fetchAuthorizedStaffOptions(
   client: SupabaseClient,
-  fallbackMembers: Array<{ email: string; displayName: string; active: boolean; role?: string }> = []
+  fallbackMembers: Array<{ email: string; displayName: string; active: boolean; role?: string }> = [],
+  forceRefresh = false
 ): Promise<AuthorizedStaffOption[]> {
-  const cached = appCache.get<AuthorizedStaffOption[]>('staff:short_options');
-  if (cached && cached.length > 0) return cached;
+  if (forceRefresh) {
+    appCache.invalidatePrefix('staff:short_options');
+  } else if (fallbackMembers.length === 0) {
+    const cached = appCache.get<AuthorizedStaffOption[]>('staff:short_options');
+    if (cached && cached.length > 0) return cached;
+  }
+
+  const inactiveEmails = new Set<string>();
+  const activeFallbackEmails = new Set<string>();
+  for (const m of fallbackMembers) {
+    const em = normalizeEmail(m.email);
+    if (!em) continue;
+    if (m.active) activeFallbackEmails.add(em);
+    else inactiveEmails.add(em);
+  }
 
   const byEmail = new Map<string, AuthorizedStaffOption>();
-  const register = (emailRaw: string, nameRaw: string, role?: string) => {
+  const register = (
+    emailRaw: string,
+    nameRaw: string,
+    role?: string,
+    preferIncoming = false,
+    positionRaw?: string
+  ) => {
     const email = normalizeEmail(emailRaw);
+    if (email && inactiveEmails.has(email)) return;
+    if (
+      fallbackMembers.length > 0 &&
+      email &&
+      activeFallbackEmails.size > 0 &&
+      !activeFallbackEmails.has(email)
+    ) {
+      return;
+    }
+
     const displayName = String(nameRaw || '').trim();
+    const position = String(positionRaw || '').trim();
     const shortName = extractShortStaffName(displayName, email);
     if (!shortName) return;
     const key = email || shortName.toLowerCase();
     const prev = byEmail.get(key);
-    if (!prev || (!prev.displayName && displayName)) {
+    if (
+      !prev ||
+      preferIncoming ||
+      (!prev.displayName && displayName) ||
+      (!prev.role && role) ||
+      (!prev.position && position)
+    ) {
       byEmail.set(key, {
         email,
-        displayName: displayName || shortName,
-        shortName,
-        role,
+        displayName: displayName || prev?.displayName || shortName,
+        shortName: extractShortStaffName(displayName || prev?.displayName || '', email) || shortName,
+        role: role || prev?.role,
+        position: position || prev?.position || '',
       });
     }
   };
 
+  for (const m of fallbackMembers) {
+    if (m.active) {
+      register(m.email, m.displayName, m.role, true);
+    }
+  }
+
+  let rpcLoaded = false;
+  let rpcHasPositionCol = false;
   try {
     recordClientDbOp();
     const { data, error } = await client.rpc('get_authorized_staff_directory');
     if (!error && Array.isArray(data) && data.length > 0) {
+      rpcLoaded = true;
+      rpcHasPositionCol = Object.prototype.hasOwnProperty.call(data[0], 'position');
       for (const row of data as Array<Record<string, unknown>>) {
+        const incomingName = String(row.display_name || '').trim();
+        const incomingPosition = String(row.position || '').trim();
         register(
           String(row.email || ''),
-          String(row.display_name || ''),
-          String(row.role || '')
+          incomingName,
+          String(row.role || ''),
+          Boolean(incomingName),
+          incomingPosition
         );
       }
     }
   } catch {
-    // RPC 007 not yet applied — fall back seamlessly to user_profiles + fallbackMembers
+    // RPC 007/009 not yet applied — fall back seamlessly to user_profiles + fallbackMembers
   }
 
-  if (byEmail.size === 0) {
-    const profiles = await fetchUserProfiles(client);
+  if (!rpcLoaded || !rpcHasPositionCol || byEmail.size === 0) {
+    const profiles = await fetchUserProfiles(client, forceRefresh);
     for (const p of profiles) {
-      register(p.email, p.displayName);
-    }
-  }
-
-  for (const m of fallbackMembers) {
-    if (m.active) {
-      register(m.email, m.displayName, m.role);
+      const incomingName = (p.displayName || '').trim();
+      const incomingPosition = (p.position || '').trim();
+      register(
+        p.email,
+        incomingName,
+        undefined,
+        Boolean(incomingName),
+        incomingPosition
+      );
     }
   }
 
   const list = Array.from(byEmail.values()).sort((a, b) =>
     a.shortName.localeCompare(b.shortName, 'vi')
   );
-  if (list.length > 0) {
+  if (list.length > 0 && fallbackMembers.length === 0) {
     appCache.set('staff:short_options', list, 60_000);
   }
   return list;
@@ -801,6 +914,7 @@ export async function updateMyProfileDetails(
   email: string,
   updates: {
     displayName: string;
+    position?: string;
     birthDate: string;
     gender: string;
     phone: string;
@@ -812,6 +926,7 @@ export async function updateMyProfileDetails(
   if (!authCheck.ok) return { error: authCheck.error };
 
   const actorEmail = authCheck.email || normalizeEmail(email);
+  const trimmedPosition = (updates.position ?? '').trim().slice(0, 60);
   recordClientDbOp();
   const payload: Record<string, unknown> = {
     id: authCheck.userId,
@@ -822,6 +937,7 @@ export async function updateMyProfileDetails(
     phone: updates.phone.trim().slice(0, 30),
     updated_at: new Date().toISOString(),
   };
+  if (updates.position !== undefined) payload.position = trimmedPosition;
   if (updates.avatarPath !== undefined) payload.avatar_path = updates.avatarPath;
   if (updates.avatarUrl !== undefined) payload.avatar_url = updates.avatarUrl;
 
@@ -830,16 +946,32 @@ export async function updateMyProfileDetails(
     error &&
     isMissingColumnError(error.message, (error as { code?: string }).code)
   ) {
-    const corePayload: Record<string, unknown> = {
-      id: authCheck.userId,
-      email: actorEmail,
-      display_name: updates.displayName.trim().slice(0, 120),
-      updated_at: new Date().toISOString(),
-    };
-    if (updates.avatarUrl !== undefined) corePayload.avatar_url = updates.avatarUrl;
-    const retry = await client
+    if (trimmedPosition && error.message.toLowerCase().includes('position')) {
+      return {
+        error:
+          'Cột Chức vụ chưa được cập nhật trên Supabase. Vui lòng nhờ Quản trị viên chạy script SQL 009_staff_profile_position_and_super_admin.sql trong Quản lý Supabase.',
+      };
+    }
+    const withoutPositionPayload = { ...payload };
+    delete withoutPositionPayload.position;
+    let retry = await client
       .from('user_profiles')
-      .upsert(corePayload, { onConflict: 'id' });
+      .upsert(withoutPositionPayload, { onConflict: 'id' });
+    if (
+      retry.error &&
+      isMissingColumnError(retry.error.message, (retry.error as { code?: string }).code)
+    ) {
+      const corePayload: Record<string, unknown> = {
+        id: authCheck.userId,
+        email: actorEmail,
+        display_name: updates.displayName.trim().slice(0, 120),
+        updated_at: new Date().toISOString(),
+      };
+      if (updates.avatarUrl !== undefined) corePayload.avatar_url = updates.avatarUrl;
+      retry = await client
+        .from('user_profiles')
+        .upsert(corePayload, { onConflict: 'id' });
+    }
     error = retry.error;
   }
   if (error) {
@@ -852,6 +984,71 @@ export async function updateMyProfileDetails(
     };
   }
   appCache.invalidatePrefix('profiles:');
+  appCache.invalidatePrefix('staff:short_options');
+  return {};
+}
+
+export async function adminUpdateStaffProfile(
+  client: SupabaseClient,
+  actorEmail: string,
+  updates: {
+    email: string;
+    displayName: string;
+    position: string;
+    birthDate: string;
+    gender: string;
+    phone: string;
+  }
+): Promise<{ error?: string }> {
+  if (normalizeEmail(actorEmail) !== SUPER_ADMIN_EMAIL) {
+    return {
+      error:
+        'Chỉ tài khoản quản trị gốc hệ thống mới có quyền điều chỉnh hồ sơ nhân sự khác.',
+    };
+  }
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) return { error: authCheck.error };
+
+  const targetEmail = normalizeEmail(updates.email);
+  if (!targetEmail) return { error: 'Email nhân sự không hợp lệ.' };
+  const displayName = updates.displayName.trim().slice(0, 120);
+  if (!displayName) return { error: 'Vui lòng nhập họ và tên nhân sự.' };
+
+  recordClientDbOp();
+  const { error } = await client.rpc('admin_upsert_staff_profile', {
+    p_email: targetEmail,
+    p_display_name: displayName,
+    p_position: updates.position.trim().slice(0, 60),
+    p_birth_date: updates.birthDate.trim(),
+    p_gender: updates.gender.trim(),
+    p_phone: updates.phone.trim().slice(0, 30),
+  });
+
+  if (error) {
+    const msg = String(error.message || '');
+    const lower = msg.toLowerCase();
+    if (
+      error.code === '42883' ||
+      error.code === 'PGRST202' ||
+      lower.includes('could not find the function') ||
+      lower.includes('admin_upsert_staff_profile')
+    ) {
+      return {
+        error:
+          'Chức năng điều chỉnh hồ sơ nhân sự cần chạy script SQL 009_staff_profile_position_and_super_admin.sql trong mục Quản lý Supabase.',
+      };
+    }
+    return {
+      error: formatSupabaseWriteError(
+        msg,
+        'user_profiles',
+        'Không thể điều chỉnh hồ sơ nhân sự.'
+      ),
+    };
+  }
+
+  appCache.invalidatePrefix('profiles:');
+  appCache.invalidatePrefix('staff:short_options');
   return {};
 }
 

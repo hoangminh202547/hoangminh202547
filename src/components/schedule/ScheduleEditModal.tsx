@@ -240,7 +240,9 @@ export function ScheduleEditModal({
                       {editingSchedule.staffName}
                     </option>
                   )}
-                <option value="__custom__">+ Nhập nhân sự khác...</option>
+                {staffList.length === 0 && (
+                  <option value="__custom__">+ Nhập nhân sự khác...</option>
+                )}
               </select>
             </div>
 

@@ -26,6 +26,7 @@ import {
   SUPABASE_MIGRATION_006_SQL,
   SUPABASE_MIGRATION_007_SQL,
   SUPABASE_MIGRATION_008_SQL,
+  SUPABASE_MIGRATION_009_SQL,
   SUPABASE_SCHEMA_SQL,
   extractSupabaseProjectRef,
   fetchSupabaseAuthSettings,
@@ -60,6 +61,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { SyncStatusBadge } from './SyncStatusBadge';
 
 type SqlVersionKey =
+  | 'profile_009'
   | 'sync_008'
   | 'retention_007'
   | 'timeout_fix'
@@ -78,12 +80,20 @@ const SQL_VERSION_OPTIONS: Array<{
   badge: string;
 }> = [
   {
+    id: 'profile_009',
+    version: 'v009',
+    fileName: '009_staff_profile_position_and_super_admin.sql',
+    title: 'Thêm Chức vụ hồ sơ & quyền Quản trị gốc sửa hồ sơ nhân sự',
+    scope: 'Cột position cho user_profiles, đồng bộ chức vụ Lịch tuần & RPC sửa hồ sơ',
+    badge: 'Mới nhất',
+  },
+  {
     id: 'sync_008',
     version: 'v008',
     fileName: '008_expiry_qty_status_and_sync.sql',
     title: 'Bổ sung Số lượng & Trạng thái mã hàng HSD + Index đồng bộ',
     scope: 'Cột quantity & item_status cho Kiểm soát HSD, index bộ lọc Đổi trả',
-    badge: 'Mới nhất',
+    badge: 'Khuyến nghị',
   },
   {
     id: 'retention_007',
@@ -240,7 +250,7 @@ export function SupabasePanel({
     useState<SupabaseConfig | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
   const [showSql, setShowSql] = useState(false);
-  const [sqlTab, setSqlTab] = useState<SqlVersionKey>('sync_008');
+  const [sqlTab, setSqlTab] = useState<SqlVersionKey>('profile_009');
 
   // In-app Supabase Auth activation state
   const [authMethod, setAuthMethod] = useState<'otp' | 'password' | 'google'>(
@@ -550,8 +560,10 @@ export function SupabasePanel({
   };
 
   const activeSqlScript =
-    sqlTab === 'sync_008'
-      ? SUPABASE_MIGRATION_008_SQL
+    sqlTab === 'profile_009'
+      ? SUPABASE_MIGRATION_009_SQL
+      : sqlTab === 'sync_008'
+        ? SUPABASE_MIGRATION_008_SQL
       : sqlTab === 'retention_007'
         ? SUPABASE_MIGRATION_007_SQL
         : sqlTab === 'timeout_fix'
@@ -1420,6 +1432,7 @@ export function SupabasePanel({
                             e.stopPropagation();
                             setSqlTab(opt.id);
                             const scriptMap: Record<SqlVersionKey, string> = {
+                              profile_009: SUPABASE_MIGRATION_009_SQL,
                               sync_008: SUPABASE_MIGRATION_008_SQL,
                               retention_007: SUPABASE_MIGRATION_007_SQL,
                               timeout_fix: SUPABASE_MIGRATION_006_SQL,
@@ -1496,6 +1509,7 @@ export function SupabasePanel({
                         e.stopPropagation();
                         setSqlTab(opt.id);
                         const scriptMap: Record<SqlVersionKey, string> = {
+                          profile_009: SUPABASE_MIGRATION_009_SQL,
                           sync_008: SUPABASE_MIGRATION_008_SQL,
                           retention_007: SUPABASE_MIGRATION_007_SQL,
                           timeout_fix: SUPABASE_MIGRATION_006_SQL,

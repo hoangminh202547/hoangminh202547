@@ -218,6 +218,7 @@ export interface UserProfileRecord {
   id: string;
   email: string;
   displayName: string;
+  position: string;
   avatarUrl: string;
   avatarPath: string;
   birthDate: string;

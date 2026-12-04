@@ -12,6 +12,7 @@ import migration005Sql from '../../supabase/migrations/005_attendance_and_update
 import migration006Sql from '../../supabase/migrations/006_query_optimization_and_timeout_fix.sql?raw';
 import migration007Sql from '../../supabase/migrations/007_ops_enhancements_and_log_retention.sql?raw';
 import migration008Sql from '../../supabase/migrations/008_expiry_qty_status_and_sync.sql?raw';
+import migration009Sql from '../../supabase/migrations/009_staff_profile_position_and_super_admin.sql?raw';
 import type {
   ActivityAction,
   ActivityLog,
@@ -48,6 +49,7 @@ export const SUPABASE_MIGRATION_005_SQL = migration005Sql;
 export const SUPABASE_MIGRATION_006_SQL = migration006Sql;
 export const SUPABASE_MIGRATION_007_SQL = migration007Sql;
 export const SUPABASE_MIGRATION_008_SQL = migration008Sql;
+export const SUPABASE_MIGRATION_009_SQL = migration009Sql;
 
 export const BARCODE_SCAN_COLUMNS =
   'id,owner_id,owner_email,code,format,session_name,quantity,note,version,updated_by,scanned_at,updated_at';
@@ -1542,6 +1544,9 @@ function resolveMigrationFileForMissingColumn(
   }
   if (table === 'return_records' && col === 'completed_date') {
     return '007_ops_enhancements_and_log_retention.sql';
+  }
+  if (table === 'user_profiles' && col === 'position') {
+    return '009_staff_profile_position_and_super_admin.sql';
   }
   if (
     (table === 'user_profiles' &&

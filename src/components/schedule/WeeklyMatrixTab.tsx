@@ -39,6 +39,16 @@ import type {
 const FILTER_OPEN_STORAGE_KEY = 'tpcn_schedule_matrix_filter_open';
 const MATRIX_PREFS_STORAGE_KEY = 'tpcn_schedule_matrix_prefs';
 
+function normalizeSearchFold(value: string | undefined | null): string {
+  return (value || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ');
+}
+
 interface WeeklyMatrixTabProps {
   weekDays: WeekDayInfo[];
   staffDirectory: ScheduleStaffMember[];
@@ -206,7 +216,15 @@ export function WeeklyMatrixTab({
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'vi'));
   }, [staffDirectory]);
 
-  const hiddenSet = useMemo(() => new Set(hiddenUids), [hiddenUids]);
+  const validStaffUidSet = useMemo(
+    () => new Set(staffDirectory.map((st) => st.uid)),
+    [staffDirectory]
+  );
+
+  const hiddenSet = useMemo(
+    () => new Set(hiddenUids.filter((uid) => validStaffUidSet.has(uid))),
+    [hiddenUids, validStaffUidSet]
+  );
 
   const orderedAllStaff = useMemo(() => {
     const list = [...staffDirectory];
@@ -247,7 +265,7 @@ export function WeeklyMatrixTab({
   }, [staffDirectory, customOrder, sortMode, staffWeekMap]);
 
   const visibleRows: MatrixExportRow[] = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = normalizeSearchFold(searchQuery);
     return orderedAllStaff
       .filter((staff) => {
         if (hiddenSet.has(staff.uid)) return false;
@@ -255,8 +273,8 @@ export function WeeklyMatrixTab({
           return false;
         }
         if (q) {
-          const matchName = staff.name.toLowerCase().includes(q);
-          const matchDept = (staff.department || '').toLowerCase().includes(q);
+          const matchName = normalizeSearchFold(staff.name).includes(q);
+          const matchDept = normalizeSearchFold(staff.department || '').includes(q);
           if (!matchName && !matchDept) return false;
         }
         const dayMap = staffWeekMap.get(staff.uid);
@@ -299,10 +317,10 @@ export function WeeklyMatrixTab({
     if (searchQuery.trim()) count += 1;
     if (departmentFilter !== 'ALL') count += 1;
     if (onlyWithShifts) count += 1;
-    if (hiddenUids.length > 0) count += 1;
+    if (hiddenSet.size > 0) count += 1;
     if (sortMode !== 'name_asc') count += 1;
     return count;
-  }, [searchQuery, departmentFilter, onlyWithShifts, hiddenUids.length, sortMode]);
+  }, [searchQuery, departmentFilter, onlyWithShifts, hiddenSet.size, sortMode]);
 
   const handleResetFilters = () => {
     setSearchQuery('');
@@ -360,15 +378,21 @@ export function WeeklyMatrixTab({
   const handleSaveConfig = async () => {
     if (!canEdit) return;
     setSavingConfig(true);
-    const orderToSave =
+    const rawOrder =
       sortMode === 'custom' && customOrder.length > 0
         ? customOrder
         : orderedAllStaff.map((s) => s.uid);
+    const orderToSave = Array.from(
+      new Set(rawOrder.filter((uid) => validStaffUidSet.has(uid)))
+    );
+    const hiddenToSave = Array.from(
+      new Set(hiddenUids.filter((uid) => validStaffUidSet.has(uid)))
+    );
     try {
       await onSaveMatrixConfig({
         sortMode,
         customOrder: orderToSave,
-        hiddenUids,
+        hiddenUids: hiddenToSave,
       });
     } finally {
       setSavingConfig(false);

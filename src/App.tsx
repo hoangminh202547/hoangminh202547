@@ -1330,6 +1330,7 @@ function MainApp() {
 
       onAccessChange: (eventType, newRow, oldId) => {
         if (cancelled) return;
+        appCache.invalidatePrefix('staff:short_options');
         if (permissions.role === 'store_manager') {
           setAuthorizedMembers((prev) => {
             if (eventType === 'DELETE') {
@@ -1876,6 +1877,7 @@ function MainApp() {
         }
 
         const saved = res.data;
+        appCache.invalidatePrefix('staff:short_options');
         setAuthorizedMembers((prev) => {
           const exists = prev.some((m) => m.id === saved.id);
           const next = exists
@@ -2024,6 +2026,7 @@ function MainApp() {
           notify('error', res.error);
           return;
         }
+        appCache.invalidatePrefix('staff:short_options');
         setAuthorizedMembers((prev) => prev.filter((m) => m.id !== member.id));
         if (auth.currentUser) {
           void deleteMemberFromFirestore(member.email || member.id).catch(() => {});
@@ -2668,17 +2671,44 @@ function MainApp() {
     }
   }, [supabaseClient, supabaseSession, firebaseUser]);
 
-  const scheduleTeamMembers = useMemo(
-    () =>
-      authorizedMembers
-        .filter((m) => m.active)
-        .map((m) => ({
+  const scheduleTeamMembers = useMemo(() => {
+    const selfEmail = normalizeEmail(currentUser?.email || '');
+    const selfName = (currentUser?.displayName || '').trim();
+    const activeList = authorizedMembers
+      .filter((m) => m.active)
+      .map((m) => {
+        const cleanMemberEmail = normalizeEmail(m.email);
+        const resolvedName =
+          (selfEmail && cleanMemberEmail === selfEmail && selfName) ||
+          m.displayName ||
+          m.email.split('@')[0];
+        return {
           email: m.email,
-          displayName: m.displayName || m.email.split('@')[0],
+          displayName: resolvedName,
           department: ROLE_LABELS[m.role],
-        })),
-    [authorizedMembers]
-  );
+        };
+      });
+
+    if (
+      permissions.authorized &&
+      selfEmail &&
+      !activeList.some((item) => normalizeEmail(item.email) === selfEmail)
+    ) {
+      activeList.push({
+        email: selfEmail,
+        displayName: selfName || selfEmail.split('@')[0],
+        department: ROLE_LABELS[permissions.role],
+      });
+    }
+
+    return activeList;
+  }, [
+    authorizedMembers,
+    currentUser?.email,
+    currentUser?.displayName,
+    permissions.authorized,
+    permissions.role,
+  ]);
 
   const handleScheduleExportLogged = useCallback(
     (fileName: string, count: number) => {
@@ -3288,6 +3318,7 @@ function MainApp() {
 
             {activeTab === 'schedule' && canSeeTab('schedule') && (
               <WorkScheduleTab
+                supabaseClient={activeSupabaseClient}
                 currentUser={currentUser}
                 firebaseUser={firebaseUser}
                 scheduleLevel={effectiveScheduleLevel}
@@ -3328,6 +3359,7 @@ function MainApp() {
                 firebaseUser={firebaseUser}
                 user={currentUser}
                 members={authorizedMembers}
+                isSuperAdmin={permissions.isSuperAdmin}
                 onProfileUpdated={(newName) => setCustomDisplayName(newName)}
                 onNotify={notify}
               />

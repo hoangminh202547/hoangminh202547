@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
 import {
@@ -18,9 +19,11 @@ import {
 import { db, signInWithGmail } from '../lib/firebase';
 import type { ExportOrientation } from '../lib/media';
 import {
+  ROLE_LABELS,
   SUPER_ADMIN_EMAIL,
   emailToKey,
   normalizeEmail,
+  normalizeRole,
 } from '../lib/permissions';
 import { exportWeeklyMatrixToExcel, type MatrixExportRow } from '../lib/scheduleExport';
 import {
@@ -29,6 +32,7 @@ import {
   createShiftRegistrationsBatch,
   deleteOfficialWorkSchedule,
   deleteShiftRegistration,
+  markShiftRegistrationsApprovedOnly,
   rejectShiftRegistration,
   saveScheduleMatrixConfig,
   subscribeScheduleMatrixConfig,
@@ -36,6 +40,11 @@ import {
   subscribeWorkSchedules,
   updateOfficialWorkSchedule,
 } from '../lib/scheduleFirestore';
+import {
+  fetchAuthorizedStaffOptions,
+  useScopedRealtime,
+  type AuthorizedStaffOption,
+} from '../lib/supabaseOps';
 import {
   canApproveWeekendOverQuotaDo,
   evaluateDoSubmission,
@@ -68,6 +77,7 @@ export interface ScheduleTeamMemberInput {
 }
 
 interface WorkScheduleTabProps {
+  supabaseClient?: SupabaseClient | null;
   currentUser: AuthenticatedUser;
   firebaseUser: FirebaseUser | null;
   scheduleLevel: SchedulePermissionLevel;
@@ -86,6 +96,35 @@ interface WorkScheduleTabProps {
 }
 
 type ScheduleSubTab = 'register' | 'matrix';
+
+function normalizePersonNameFold(value: string | undefined | null): string {
+  return (value || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ');
+}
+
+function toLegacyCustomSlug(name: string): string {
+  return `staff_${name
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '')}`;
+}
+
+function isRealFirebaseUid(uid: string, emailKey = ''): boolean {
+  const clean = uid.trim();
+  if (!clean) return false;
+  if (emailKey && clean === emailKey) return false;
+  if (clean.startsWith('staff_') || clean.includes('_at_')) return false;
+  return true;
+}
 
 function formatScheduleFirestoreError(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : String(err || '');
@@ -127,6 +166,7 @@ function formatScheduleFirestoreError(err: unknown, fallback: string): string {
 }
 
 export function WorkScheduleTab({
+  supabaseClient = null,
   currentUser,
   firebaseUser,
   scheduleLevel,
@@ -154,6 +194,10 @@ export function WorkScheduleTab({
   const [firestoreAccessIssue, setFirestoreAccessIssue] = useState<string | null>(null);
   const [firestoreAccessEpoch, setFirestoreAccessEpoch] = useState(0);
 
+  // Active authorized staff directory synced from Supabase user_access for non-admin roles
+  const [directoryOptions, setDirectoryOptions] = useState<AuthorizedStaffOption[]>([]);
+  const [directoryLoading, setDirectoryLoading] = useState(false);
+
   // Week navigation shared across matrix & top header exports
   const [weekAnchor, setWeekAnchor] = useState<Date>(() => getMondayOfWeek(new Date()));
   const weekDays = useMemo(() => getWeekDays(weekAnchor), [weekAnchor]);
@@ -175,6 +219,7 @@ export function WorkScheduleTab({
   const firestoreAccessSigRef = useRef<string | null>(null);
   const firestoreAccessIssueRef = useRef<string | null>(null);
   firestoreAccessIssueRef.current = firestoreAccessIssue;
+  const inFlightQuickShiftsRef = useRef<Set<string>>(new Set());
 
   const appEmail = normalizeEmail(currentUser.email || '');
   const googleEmail = normalizeEmail(firebaseUser?.email || '');
@@ -321,93 +366,419 @@ export function WorkScheduleTab({
     };
   }, [firebaseUser, canManage, canEdit, firestoreAccessEpoch]);
 
-  // Build unified staff directory (current user + schedules + registrations + teamMembers)
-  const staffDirectory = useMemo<ScheduleStaffMember[]>(() => {
-    const byUid = new Map<string, ScheduleStaffMember>();
-    const knownNames = new Set<string>();
-    const knownEmails = new Set<string>();
+  const loadAuthorizedDirectory = useCallback(
+    async (forceRefresh = false) => {
+      if (!supabaseClient) {
+        setDirectoryOptions([]);
+        setDirectoryLoading(false);
+        return;
+      }
+      setDirectoryLoading(true);
+      try {
+        const list = await fetchAuthorizedStaffOptions(supabaseClient, [], forceRefresh);
+        setDirectoryOptions(list);
+      } finally {
+        setDirectoryLoading(false);
+      }
+    },
+    [supabaseClient]
+  );
 
+  useEffect(() => {
+    void loadAuthorizedDirectory(false);
+  }, [loadAuthorizedDirectory]);
+
+  useScopedRealtime(
+    supabaseClient,
+    Boolean(supabaseClient),
+    ['user_access', 'user_profiles', 'staff_profile_overrides'],
+    () => {
+      void loadAuthorizedDirectory(true);
+    }
+  );
+
+  // Build unified, deduplicated staff directory strictly synced to Phân quyền
+  // and reconcile legacy/emailKey/Firebase UIDs so each authorized member appears once.
+  const {
+    staffDirectory,
+    staffByCanonicalUid,
+    aliasUidToCanonicalUid,
+  } = useMemo(() => {
+    const aliasMap = new Map<string, string>();
+    const directoryMetaByEmail = new Map<
+      string,
+      { displayName: string; position: string }
+    >();
+    for (const opt of directoryOptions) {
+      const em = normalizeEmail(opt.email);
+      const dn = (opt.displayName || '').trim();
+      const pos = (opt.position || '').trim();
+      if (em) {
+        directoryMetaByEmail.set(em, { displayName: dn, position: pos });
+      }
+    }
+
+    const rosterByKey = new Map<
+      string,
+      {
+        uidHint: string;
+        email: string;
+        emailKey: string;
+        name: string;
+        nameFold: string;
+        aliasNameFolds: string[];
+        aliasSlugs: string[];
+        emailPrefixFold: string;
+        department: string;
+      }
+    >();
+
+    const pushAuthorized = (
+      rawEmail: string,
+      rawName: string,
+      rawDept: string,
+      uidHint = '',
+      aliasNames: string[] = []
+    ) => {
+      const cleanEmail = normalizeEmail(rawEmail || '');
+      const cleanName = (rawName || cleanEmail.split('@')[0] || 'Nhân viên').trim();
+      const nameFold = normalizePersonNameFold(cleanName);
+      const dedupeKey = cleanEmail || nameFold;
+      if (!dedupeKey || rosterByKey.has(dedupeKey)) return;
+
+      const emailKey = cleanEmail ? emailToKey(cleanEmail) : '';
+      const emailPrefix = cleanEmail ? cleanEmail.split('@')[0] : '';
+      const aliasNameFolds: string[] = [];
+      const aliasSlugs: string[] = [];
+      for (const aName of aliasNames) {
+        const af = normalizePersonNameFold(aName);
+        if (af && af !== nameFold && !aliasNameFolds.includes(af)) {
+          aliasNameFolds.push(af);
+        }
+        const aSlug = aName ? toLegacyCustomSlug(aName) : '';
+        if (aSlug && !aliasSlugs.includes(aSlug)) {
+          aliasSlugs.push(aSlug);
+        }
+      }
+
+      rosterByKey.set(dedupeKey, {
+        uidHint: uidHint.trim(),
+        email: cleanEmail,
+        emailKey,
+        name: cleanName,
+        nameFold,
+        aliasNameFolds,
+        aliasSlugs,
+        emailPrefixFold: normalizePersonNameFold(emailPrefix),
+        department: rawDept.trim() || 'Nhân viên',
+      });
+    };
+
+    const selfName = (currentUser.displayName || '').trim();
+    if (teamMembers.length > 0) {
+      for (const tm of teamMembers) {
+        const cleanEmail = normalizeEmail(tm.email);
+        const isSelf = Boolean(cleanEmail && appEmail && cleanEmail === appEmail);
+        const dirMeta = directoryMetaByEmail.get(cleanEmail);
+        const profileName = (isSelf && selfName) || dirMeta?.displayName || '';
+        const profilePosition = (dirMeta?.position || '').trim();
+        const extraAliases: string[] = [];
+        if (tm.displayName) extraAliases.push(tm.displayName);
+        if (cleanEmail === SUPER_ADMIN_EMAIL) extraAliases.push('Quản lý siêu thị (Gốc)');
+        pushAuthorized(
+          tm.email,
+          profileName || tm.displayName,
+          profilePosition || tm.department || 'Nhân viên',
+          tm.uid || '',
+          extraAliases
+        );
+      }
+    } else if (directoryOptions.length > 0) {
+      for (const opt of directoryOptions) {
+        const cleanEmail = normalizeEmail(opt.email);
+        const isSelf = Boolean(cleanEmail && appEmail && cleanEmail === appEmail);
+        const resolvedName = (isSelf && selfName) || opt.displayName;
+        const profilePosition = (opt.position || '').trim();
+        const dept =
+          profilePosition ||
+          (opt.role ? ROLE_LABELS[normalizeRole(opt.role)] : 'Nhân viên');
+        const extraAliases =
+          cleanEmail === SUPER_ADMIN_EMAIL ? ['Quản lý siêu thị (Gốc)'] : [];
+        pushAuthorized(opt.email, resolvedName, dept, '', extraAliases);
+      }
+    }
+
+    const authorizedRoster = Array.from(rosterByKey.values());
+    const resultList: ScheduleStaffMember[] = [];
+    const byCanonical = new Map<string, ScheduleStaffMember>();
+
+    if (authorizedRoster.length > 0) {
+      const nameFoldCounts = new Map<string, number>();
+      const emailPrefixCounts = new Map<string, number>();
+      const claimedExactUids = new Set<string>();
+
+      for (const m of authorizedRoster) {
+        if (m.nameFold) {
+          nameFoldCounts.set(m.nameFold, (nameFoldCounts.get(m.nameFold) || 0) + 1);
+        }
+        if (m.emailPrefixFold) {
+          emailPrefixCounts.set(
+            m.emailPrefixFold,
+            (emailPrefixCounts.get(m.emailPrefixFold) || 0) + 1
+          );
+        }
+        if (m.emailKey) claimedExactUids.add(m.emailKey);
+        if (m.uidHint) claimedExactUids.add(m.uidHint);
+        if (
+          firebaseUser &&
+          !hasEmailMismatch &&
+          m.email &&
+          (m.email === appEmail || m.email === googleEmail)
+        ) {
+          claimedExactUids.add(firebaseUser.uid);
+        }
+      }
+
+      for (const m of authorizedRoster) {
+        const matchedUids = new Set<string>();
+        const isCurrentMember = Boolean(
+          firebaseUser &&
+            !hasEmailMismatch &&
+            m.email &&
+            (m.email === appEmail || m.email === googleEmail)
+        );
+        const currentFbUid = isCurrentMember && firebaseUser ? firebaseUser.uid : '';
+
+        if (m.uidHint) matchedUids.add(m.uidHint);
+        if (currentFbUid) matchedUids.add(currentFbUid);
+        if (m.emailKey) matchedUids.add(m.emailKey);
+
+        const isUniqueName = Boolean(
+          m.nameFold && (nameFoldCounts.get(m.nameFold) || 0) === 1
+        );
+        const isUniquePrefix = Boolean(
+          m.emailPrefixFold && (emailPrefixCounts.get(m.emailPrefixFold) || 0) === 1
+        );
+        const legacySlug = m.name ? toLegacyCustomSlug(m.name) : '';
+
+        let regFirebaseUid = '';
+        let schedFirebaseUid = '';
+
+        const matchRecord = (
+          recUid: string,
+          recName: string,
+          source: 'reg' | 'sched'
+        ) => {
+          if (!recUid) return;
+          const recNameFold = normalizePersonNameFold(recName);
+          const isExactKey = recUid === m.emailKey || (currentFbUid && recUid === currentFbUid);
+          const isUnclaimedNameMatch =
+            !claimedExactUids.has(recUid) &&
+            ((isUniqueName &&
+              ((recNameFold &&
+                (recNameFold === m.nameFold || m.aliasNameFolds.includes(recNameFold))) ||
+                (legacySlug && recUid === legacySlug) ||
+                m.aliasSlugs.includes(recUid))) ||
+              (isUniquePrefix && recNameFold && recNameFold === m.emailPrefixFold));
+
+          if (!isExactKey && !isUnclaimedNameMatch) return;
+
+          matchedUids.add(recUid);
+          if (isRealFirebaseUid(recUid, m.emailKey)) {
+            if (source === 'reg' && !regFirebaseUid) regFirebaseUid = recUid;
+            if (source === 'sched' && !schedFirebaseUid) schedFirebaseUid = recUid;
+          }
+        };
+
+        for (const r of registrations) {
+          matchRecord(r.staffUid, r.staffName, 'reg');
+        }
+        for (const s of officialSchedules) {
+          matchRecord(s.staffUid, s.staffName, 'sched');
+        }
+
+        const canonicalUid =
+          currentFbUid ||
+          regFirebaseUid ||
+          schedFirebaseUid ||
+          (m.uidHint && isRealFirebaseUid(m.uidHint, m.emailKey) ? m.uidHint : '') ||
+          m.emailKey ||
+          legacySlug ||
+          m.nameFold;
+
+        if (!canonicalUid) continue;
+
+        for (const uidAlias of matchedUids) {
+          aliasMap.set(uidAlias, canonicalUid);
+        }
+        if (isUniqueName && legacySlug) {
+          aliasMap.set(legacySlug, canonicalUid);
+        }
+        aliasMap.set(canonicalUid, canonicalUid);
+
+        const staffItem: ScheduleStaffMember = {
+          uid: canonicalUid,
+          name: m.name,
+          department: m.department,
+          email: m.email,
+        };
+        resultList.push(staffItem);
+        byCanonical.set(canonicalUid, staffItem);
+      }
+
+      resultList.sort((a, b) => a.name.localeCompare(b.name, 'vi'));
+      return {
+        staffDirectory: resultList,
+        staffByCanonicalUid: byCanonical,
+        aliasUidToCanonicalUid: aliasMap,
+      };
+    }
+
+    // Fallback mode (only when neither teamMembers nor Supabase directory is available)
+    const fallbackByName = new Map<string, string>();
     if (firebaseUser) {
       const cleanName = currentUser.displayName.trim() || 'Nhân viên';
-      byUid.set(firebaseUser.uid, {
+      const item: ScheduleStaffMember = {
         uid: firebaseUser.uid,
         name: cleanName,
         department: departmentLabel || 'Nhân viên',
         email: normalizeEmail(currentUser.email),
-      });
-      knownNames.add(cleanName.toLowerCase());
-      if (currentUser.email) knownEmails.add(normalizeEmail(currentUser.email));
+      };
+      byCanonical.set(firebaseUser.uid, item);
+      aliasMap.set(firebaseUser.uid, firebaseUser.uid);
+      if (appEmail) aliasMap.set(emailToKey(appEmail), firebaseUser.uid);
+      const nf = normalizePersonNameFold(cleanName);
+      if (nf) fallbackByName.set(nf, firebaseUser.uid);
     }
 
     for (const s of officialSchedules) {
       if (!s.staffUid) continue;
-      const existing = byUid.get(s.staffUid);
-      if (!existing) {
-        byUid.set(s.staffUid, {
-          uid: s.staffUid,
-          name: s.staffName || 'Nhân viên',
-          department: s.department || 'Nhân viên',
-        });
-      } else {
-        if (s.staffName && (!existing.name || existing.name === 'Nhân viên')) {
-          existing.name = s.staffName;
-        }
-        if (s.department && existing.department === 'Nhân viên') {
-          existing.department = s.department;
-        }
+      const mapped = aliasMap.get(s.staffUid);
+      if (mapped) continue;
+      const nf = normalizePersonNameFold(s.staffName);
+      const existingByName = nf ? fallbackByName.get(nf) : undefined;
+      if (existingByName) {
+        aliasMap.set(s.staffUid, existingByName);
+        continue;
       }
-      if (s.staffName) knownNames.add(s.staffName.trim().toLowerCase());
+      const item: ScheduleStaffMember = {
+        uid: s.staffUid,
+        name: s.staffName || 'Nhân viên',
+        department: s.department || 'Nhân viên',
+      };
+      byCanonical.set(s.staffUid, item);
+      aliasMap.set(s.staffUid, s.staffUid);
+      if (nf) fallbackByName.set(nf, s.staffUid);
     }
 
     for (const r of registrations) {
       if (!r.staffUid) continue;
-      if (!byUid.has(r.staffUid)) {
-        byUid.set(r.staffUid, {
-          uid: r.staffUid,
-          name: r.staffName || 'Nhân viên',
-          department: r.department || 'Nhân viên',
-        });
+      if (aliasMap.has(r.staffUid) || byCanonical.has(r.staffUid)) continue;
+      const nf = normalizePersonNameFold(r.staffName);
+      const existingByName = nf ? fallbackByName.get(nf) : undefined;
+      if (existingByName) {
+        aliasMap.set(r.staffUid, existingByName);
+        continue;
       }
-      if (r.staffName) knownNames.add(r.staffName.trim().toLowerCase());
+      const item: ScheduleStaffMember = {
+        uid: r.staffUid,
+        name: r.staffName || 'Nhân viên',
+        department: r.department || 'Nhân viên',
+      };
+      byCanonical.set(r.staffUid, item);
+      aliasMap.set(r.staffUid, r.staffUid);
+      if (nf) fallbackByName.set(nf, r.staffUid);
     }
 
-    for (const tm of teamMembers) {
-      const cleanEmail = normalizeEmail(tm.email);
-      const cleanName = (tm.displayName || cleanEmail.split('@')[0] || 'Nhân viên').trim();
-      if (cleanEmail && knownEmails.has(cleanEmail)) continue;
-      if (knownNames.has(cleanName.toLowerCase())) continue;
-
-      const candidateUid = tm.uid && /^[a-zA-Z0-9_-]+$/.test(tm.uid)
-        ? tm.uid
-        : emailToKey(cleanEmail || cleanName);
-      if (!byUid.has(candidateUid)) {
-        byUid.set(candidateUid, {
-          uid: candidateUid,
-          name: cleanName,
-          department: tm.department || 'Nhân viên',
-          email: cleanEmail,
-        });
-        if (cleanEmail) knownEmails.add(cleanEmail);
-        knownNames.add(cleanName.toLowerCase());
-      }
-    }
-
-    return Array.from(byUid.values()).sort((a, b) => a.name.localeCompare(b.name, 'vi'));
+    resultList.push(
+      ...Array.from(byCanonical.values()).sort((a, b) =>
+        a.name.localeCompare(b.name, 'vi')
+      )
+    );
+    return {
+      staffDirectory: resultList,
+      staffByCanonicalUid: byCanonical,
+      aliasUidToCanonicalUid: aliasMap,
+    };
   }, [
+    teamMembers,
+    directoryOptions,
     firebaseUser,
+    hasEmailMismatch,
+    appEmail,
+    googleEmail,
     currentUser.displayName,
     currentUser.email,
     departmentLabel,
     officialSchedules,
     registrations,
-    teamMembers,
   ]);
+
+  // Reconcile officialSchedules & registrations to canonical authorized UIDs, names, and departments
+  // and deduplicate identical (staffUid, date, shiftType) slots.
+  const syncedOfficialSchedules = useMemo<OfficialWorkSchedule[]>(() => {
+    const seenSlots = new Set<string>();
+    const list: OfficialWorkSchedule[] = [];
+    for (const s of officialSchedules) {
+      const canonicalUid = aliasUidToCanonicalUid.get(s.staffUid) || s.staffUid;
+      const staff = staffByCanonicalUid.get(canonicalUid);
+      if (staffByCanonicalUid.size > 0 && !staff) {
+        continue;
+      }
+      const slotKey = `${canonicalUid}__${s.date}__${s.shiftType}`;
+      if (seenSlots.has(slotKey)) continue;
+      seenSlots.add(slotKey);
+      list.push({
+        ...s,
+        staffUid: canonicalUid,
+        staffName: staff?.name || s.staffName,
+        department: staff?.department || s.department,
+      });
+    }
+    return list;
+  }, [officialSchedules, aliasUidToCanonicalUid, staffByCanonicalUid]);
+
+  const syncedRegistrations = useMemo<ShiftRegistration[]>(() => {
+    return registrations.map((r) => {
+      const canonicalUid = aliasUidToCanonicalUid.get(r.staffUid) || r.staffUid;
+      const staff = staffByCanonicalUid.get(canonicalUid);
+      return {
+        ...r,
+        staffUid: canonicalUid,
+        staffName: staff?.name || r.staffName,
+        department: staff?.department || r.department,
+      };
+    });
+  }, [registrations, aliasUidToCanonicalUid, staffByCanonicalUid]);
+
+  const syncedMatrixConfig = useMemo<ScheduleMatrixConfig | null>(() => {
+    if (!matrixConfig) return null;
+    const normalizeUidList = (uids: string[]): string[] => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const rawUid of uids) {
+        const canonicalUid = aliasUidToCanonicalUid.get(rawUid) || rawUid;
+        if (staffByCanonicalUid.size > 0 && !staffByCanonicalUid.has(canonicalUid)) {
+          continue;
+        }
+        if (seen.has(canonicalUid)) continue;
+        seen.add(canonicalUid);
+        out.push(canonicalUid);
+      }
+      return out;
+    };
+    return {
+      ...matrixConfig,
+      customOrder: normalizeUidList(matrixConfig.customOrder),
+      hiddenUids: normalizeUidList(matrixConfig.hiddenUids),
+    };
+  }, [matrixConfig, aliasUidToCanonicalUid, staffByCanonicalUid]);
 
   // Fallback matrix rows when exporting from Tab 1 or before Tab 2 refines filters
   const defaultMatrixRows = useMemo<MatrixExportRow[]>(() => {
     const weekStart = weekDays[0].ymd;
     const weekEnd = weekDays[6].ymd;
-    const weekScheds = officialSchedules.filter(
+    const weekScheds = syncedOfficialSchedules.filter(
       (s) => s.date >= weekStart && s.date <= weekEnd
     );
     const map = new Map<string, Map<string, OfficialWorkSchedule[]>>();
@@ -423,11 +794,11 @@ export function WorkScheduleTab({
       dMap.set(s.date, arr);
     }
 
-    const hiddenSet = new Set(matrixConfig?.hiddenUids || []);
-    const customOrder = matrixConfig?.customOrder || [];
+    const hiddenSet = new Set(syncedMatrixConfig?.hiddenUids || []);
+    const customOrder = syncedMatrixConfig?.customOrder || [];
     const orderIdx = new Map<string, number>();
     customOrder.forEach((uid, i) => orderIdx.set(uid, i));
-    const sortMode = matrixConfig?.sortMode || 'name_asc';
+    const sortMode = syncedMatrixConfig?.sortMode || 'name_asc';
 
     const list = staffDirectory.filter((st) => !hiddenSet.has(st.uid));
     list.sort((a, b) => {
@@ -450,7 +821,7 @@ export function WorkScheduleTab({
       staff,
       byDate: map.get(staff.uid) || new Map<string, OfficialWorkSchedule[]>(),
     }));
-  }, [weekDays, officialSchedules, matrixConfig, staffDirectory]);
+  }, [weekDays, syncedOfficialSchedules, syncedMatrixConfig, staffDirectory]);
 
   const getCurrentExportRows = useCallback(() => {
     if (subTab === 'matrix' && latestMatrixRowsRef.current) {
@@ -506,7 +877,12 @@ export function WorkScheduleTab({
         for (let i = 0; i < payload.dates.length; i++) {
           const dt = payload.dates[i];
           const extra = payload.dates.slice(0, i);
-          const check = evaluateDoSubmission(registrations, officialSchedules, dt, extra);
+          const check = evaluateDoSubmission(
+            syncedRegistrations,
+            syncedOfficialSchedules,
+            dt,
+            extra
+          );
           if (!check.allowed) {
             onNotify('error', check.message);
             return false;
@@ -515,10 +891,11 @@ export function WorkScheduleTab({
       }
 
       try {
+        const canonicalSelf = staffByCanonicalUid.get(firebaseUser.uid);
         await createShiftRegistrationsBatch({
           staffUid: firebaseUser.uid,
-          staffName: currentUser.displayName || 'Nhân viên',
-          department: departmentLabel || 'Nhân viên',
+          staffName: canonicalSelf?.name || currentUser.displayName || 'Nhân viên',
+          department: canonicalSelf?.department || departmentLabel || 'Nhân viên',
           shiftType: payload.shiftType,
           dates: payload.dates,
           note: payload.note,
@@ -548,8 +925,9 @@ export function WorkScheduleTab({
       canCreateSchedule,
       hasEmailMismatch,
       firestoreAccessIssue,
-      registrations,
-      officialSchedules,
+      syncedRegistrations,
+      syncedOfficialSchedules,
+      staffByCanonicalUid,
       currentUser.displayName,
       currentUser.email,
       departmentLabel,
@@ -560,36 +938,82 @@ export function WorkScheduleTab({
 
   const handleApproveOne = useCallback(
     async (reg: ShiftRegistration) => {
-      if (!canManage) return;
-      if (!canApproveWeekendOverQuotaDo(scheduleLevel, reg, registrations, officialSchedules)) {
+      if (!canManage || reg.status !== 'pending') return;
+      if (
+        !canApproveWeekendOverQuotaDo(
+          scheduleLevel,
+          reg,
+          syncedRegistrations,
+          syncedOfficialSchedules
+        )
+      ) {
         onNotify(
           'error',
           'Trường hợp nghỉ DO cuối tuần vượt định mức 1 người/tuần chỉ Quản trị (Admin) mới được phê duyệt.'
         );
         return;
       }
+      const canonicalUid = aliasUidToCanonicalUid.get(reg.staffUid) || reg.staffUid;
+      const canonicalStaff = staffByCanonicalUid.get(canonicalUid);
+      const normalizedReg: ShiftRegistration = {
+        ...reg,
+        staffUid: canonicalUid,
+        staffName: canonicalStaff?.name || reg.staffName,
+        department: canonicalStaff?.department || reg.department,
+      };
+      const alreadyScheduled = syncedOfficialSchedules.some(
+        (s) =>
+          s.sourceRegId === reg.id ||
+          (s.staffUid === canonicalUid &&
+            s.date === reg.date &&
+            s.shiftType === reg.shiftType)
+      );
       try {
-        await approveRegistrationsAndPublish([reg], actorUid ? [actorUid] : []);
-        onScheduleActivity?.(
-          'approve',
-          reg.id,
-          `Duyệt đăng ký ${getShiftMeta(reg.shiftType).shortLabel} của ${reg.staffName} (${formatViDate(
-            reg.date
-          )})`
-        );
-        onNotify('success', `Đã duyệt & phát hành ca của ${reg.staffName}.`);
+        if (alreadyScheduled) {
+          await markShiftRegistrationsApprovedOnly([reg.id]);
+          onNotify(
+            'info',
+            `Đã xác nhận duyệt đơn (ca ${getShiftMeta(reg.shiftType).shortLabel} của ${normalizedReg.staffName} ngày ${formatViDate(reg.date)} đã có trên lịch tuần).`
+          );
+        } else {
+          await approveRegistrationsAndPublish([normalizedReg], actorUid ? [actorUid] : []);
+          onScheduleActivity?.(
+            'approve',
+            reg.id,
+            `Duyệt đăng ký ${getShiftMeta(reg.shiftType).shortLabel} của ${normalizedReg.staffName} (${formatViDate(
+              reg.date
+            )})`
+          );
+          onNotify('success', `Đã duyệt & phát hành ca của ${normalizedReg.staffName}.`);
+        }
       } catch (err) {
         onNotify('error', formatScheduleFirestoreError(err, 'Không thể duyệt đăng ký ca'));
       }
     },
-    [canManage, scheduleLevel, registrations, officialSchedules, actorUid, onScheduleActivity, onNotify]
+    [
+      canManage,
+      scheduleLevel,
+      syncedRegistrations,
+      syncedOfficialSchedules,
+      aliasUidToCanonicalUid,
+      staffByCanonicalUid,
+      actorUid,
+      onScheduleActivity,
+      onNotify,
+    ]
   );
 
   const handleApproveAll = useCallback(
     async (regs: ShiftRegistration[]) => {
-      if (!canManage || regs.length === 0) return;
-      const eligible = regs.filter((r) =>
-        canApproveWeekendOverQuotaDo(scheduleLevel, r, registrations, officialSchedules)
+      const pendingRegs = regs.filter((r) => r.status === 'pending');
+      if (!canManage || pendingRegs.length === 0) return;
+      const eligible = pendingRegs.filter((r) =>
+        canApproveWeekendOverQuotaDo(
+          scheduleLevel,
+          r,
+          syncedRegistrations,
+          syncedOfficialSchedules
+        )
       );
       if (eligible.length === 0) {
         onNotify(
@@ -598,9 +1022,45 @@ export function WorkScheduleTab({
         );
         return;
       }
+
+      const seenSlots = new Set<string>();
+      const toPublish: ShiftRegistration[] = [];
+      const approvedOnlyIds: string[] = [];
+
+      for (const r of eligible) {
+        const canonicalUid = aliasUidToCanonicalUid.get(r.staffUid) || r.staffUid;
+        const canonicalStaff = staffByCanonicalUid.get(canonicalUid);
+        const slotKey = `${canonicalUid}__${r.date}__${r.shiftType}`;
+        const exists =
+          syncedOfficialSchedules.some(
+            (s) =>
+              s.sourceRegId === r.id ||
+              (s.staffUid === canonicalUid &&
+                s.date === r.date &&
+                s.shiftType === r.shiftType)
+          ) || seenSlots.has(slotKey);
+
+        if (exists) {
+          approvedOnlyIds.push(r.id);
+        } else {
+          seenSlots.add(slotKey);
+          toPublish.push({
+            ...r,
+            staffUid: canonicalUid,
+            staffName: canonicalStaff?.name || r.staffName,
+            department: canonicalStaff?.department || r.department,
+          });
+        }
+      }
+
       try {
-        await approveRegistrationsAndPublish(eligible, actorUid ? [actorUid] : []);
-        const skipped = regs.length - eligible.length;
+        if (toPublish.length > 0) {
+          await approveRegistrationsAndPublish(toPublish, actorUid ? [actorUid] : []);
+        }
+        if (approvedOnlyIds.length > 0) {
+          await markShiftRegistrationsApprovedOnly(approvedOnlyIds);
+        }
+        const skipped = pendingRegs.length - eligible.length;
         onScheduleActivity?.(
           'approve',
           `bulk-${eligible.length}`,
@@ -619,7 +1079,17 @@ export function WorkScheduleTab({
         );
       }
     },
-    [canManage, scheduleLevel, registrations, officialSchedules, actorUid, onScheduleActivity, onNotify]
+    [
+      canManage,
+      scheduleLevel,
+      syncedRegistrations,
+      syncedOfficialSchedules,
+      aliasUidToCanonicalUid,
+      staffByCanonicalUid,
+      actorUid,
+      onScheduleActivity,
+      onNotify,
+    ]
   );
 
   const handleRejectOne = useCallback(
@@ -661,11 +1131,18 @@ export function WorkScheduleTab({
     (staffUid = '', date = '') => {
       if (!canEdit) return;
       setEditingSchedule(null);
-      setPresetStaffUid(staffUid || actorUid || staffDirectory[0]?.uid || '');
+      const resolvedParam = staffUid ? aliasUidToCanonicalUid.get(staffUid) || staffUid : '';
+      const resolvedActor = actorUid ? aliasUidToCanonicalUid.get(actorUid) || actorUid : '';
+      const targetUid =
+        (resolvedParam && staffByCanonicalUid.has(resolvedParam) ? resolvedParam : '') ||
+        (resolvedActor && staffByCanonicalUid.has(resolvedActor) ? resolvedActor : '') ||
+        staffDirectory[0]?.uid ||
+        '';
+      setPresetStaffUid(targetUid);
       setPresetDate(date || formatYmd(new Date()));
       setEditModalOpen(true);
     },
-    [canEdit, actorUid, staffDirectory]
+    [canEdit, actorUid, aliasUidToCanonicalUid, staffByCanonicalUid, staffDirectory]
   );
 
   const handleOpenEditModal = useCallback(
@@ -691,33 +1168,41 @@ export function WorkScheduleTab({
       note: string;
     }) => {
       if (!canEdit) return;
+      const canonicalUid = aliasUidToCanonicalUid.get(payload.staffUid) || payload.staffUid;
+      const canonicalStaff = staffByCanonicalUid.get(canonicalUid);
+      const normalizedPayload = {
+        ...payload,
+        staffUid: canonicalUid,
+        staffName: canonicalStaff?.name || payload.staffName,
+        department: canonicalStaff?.department || payload.department,
+      };
       try {
-        if (payload.scheduleId) {
-          await updateOfficialWorkSchedule(payload.scheduleId, {
-            ...payload,
+        if (normalizedPayload.scheduleId) {
+          await updateOfficialWorkSchedule(normalizedPayload.scheduleId, {
+            ...normalizedPayload,
             memberUids: actorUid ? [actorUid] : [],
           });
           onScheduleActivity?.(
             'update',
-            payload.scheduleId,
-            `Cập nhật ca ${getShiftMeta(payload.shiftType).shortLabel} cho ${payload.staffName} (${formatViDate(
-              payload.date
+            normalizedPayload.scheduleId,
+            `Cập nhật ca ${getShiftMeta(normalizedPayload.shiftType).shortLabel} cho ${normalizedPayload.staffName} (${formatViDate(
+              normalizedPayload.date
             )})`
           );
-          onNotify('success', `Đã cập nhật lịch cho ${payload.staffName}.`);
+          onNotify('success', `Đã cập nhật lịch cho ${normalizedPayload.staffName}.`);
         } else {
           await createOfficialWorkSchedule({
-            ...payload,
+            ...normalizedPayload,
             memberUids: actorUid ? [actorUid] : [],
           });
           onScheduleActivity?.(
             'create',
-            `${payload.staffUid}_${payload.date}`,
-            `Phân công ca ${getShiftMeta(payload.shiftType).shortLabel} cho ${payload.staffName} (${formatViDate(
-              payload.date
+            `${normalizedPayload.staffUid}_${normalizedPayload.date}`,
+            `Phân công ca ${getShiftMeta(normalizedPayload.shiftType).shortLabel} cho ${normalizedPayload.staffName} (${formatViDate(
+              normalizedPayload.date
             )})`
           );
-          onNotify('success', `Đã phân công ca cho ${payload.staffName}.`);
+          onNotify('success', `Đã phân công ca cho ${normalizedPayload.staffName}.`);
         }
       } catch (err) {
         throw new Error(
@@ -725,7 +1210,7 @@ export function WorkScheduleTab({
         );
       }
     },
-    [canEdit, actorUid, onScheduleActivity, onNotify]
+    [canEdit, actorUid, aliasUidToCanonicalUid, staffByCanonicalUid, onScheduleActivity, onNotify]
   );
 
   const handleQuickCreateShift = useCallback(
@@ -736,12 +1221,32 @@ export function WorkScheduleTab({
       isTrucDam: boolean;
     }) => {
       if (!canEdit) return;
+      const canonicalUid = aliasUidToCanonicalUid.get(params.staff.uid) || params.staff.uid;
+      const canonicalStaff = staffByCanonicalUid.get(canonicalUid) || params.staff;
+      const meta = getShiftMeta(params.shiftType);
+      const opKey = `${canonicalUid}__${params.date}__${params.shiftType}`;
+
+      if (inFlightQuickShiftsRef.current.has(opKey)) return;
+      const duplicateExists = syncedOfficialSchedules.some(
+        (s) =>
+          s.staffUid === canonicalUid &&
+          s.date === params.date &&
+          s.shiftType === params.shiftType
+      );
+      if (duplicateExists) {
+        onNotify(
+          'info',
+          `${canonicalStaff.name} đã có ca "${meta.shortLabel}" trong ngày ${formatViDate(params.date)}.`
+        );
+        return;
+      }
+
+      inFlightQuickShiftsRef.current.add(opKey);
       try {
-        const meta = getShiftMeta(params.shiftType);
         await createOfficialWorkSchedule({
-          staffUid: params.staff.uid,
-          staffName: params.staff.name,
-          department: params.staff.department || 'Nhân viên',
+          staffUid: canonicalUid,
+          staffName: canonicalStaff.name,
+          department: canonicalStaff.department || 'Nhân viên',
           date: params.date,
           shiftType: params.shiftType,
           startTime: meta.startTime,
@@ -752,20 +1257,30 @@ export function WorkScheduleTab({
         });
         onScheduleActivity?.(
           'create',
-          `${params.staff.uid}_${params.date}`,
-          `Gán nhanh ca ${meta.shortLabel} cho ${params.staff.name} (${formatViDate(params.date)})`
+          `${canonicalUid}_${params.date}`,
+          `Gán nhanh ca ${meta.shortLabel} cho ${canonicalStaff.name} (${formatViDate(params.date)})`
         );
         onNotify(
           'success',
           `Đã gán nhanh ${meta.shortLabel}${
             params.isTrucDam && !meta.isOffDay ? ' (TĐ)' : ''
-          } cho ${params.staff.name}.`
+          } cho ${canonicalStaff.name}.`
         );
       } catch (err) {
         onNotify('error', formatScheduleFirestoreError(err, 'Không thể gán nhanh ca làm'));
+      } finally {
+        inFlightQuickShiftsRef.current.delete(opKey);
       }
     },
-    [canEdit, actorUid, onScheduleActivity, onNotify]
+    [
+      canEdit,
+      aliasUidToCanonicalUid,
+      staffByCanonicalUid,
+      syncedOfficialSchedules,
+      actorUid,
+      onScheduleActivity,
+      onNotify,
+    ]
   );
 
   const handleDeleteOfficialShift = useCallback(
@@ -1079,8 +1594,16 @@ export function WorkScheduleTab({
       {subTab === 'register' ? (
         <RegistrationTab
           currentUid={firebaseUser.uid}
-          currentName={currentUser.displayName || 'Nhân viên'}
-          currentDepartment={departmentLabel || 'Nhân viên'}
+          currentName={
+            staffByCanonicalUid.get(firebaseUser.uid)?.name ||
+            currentUser.displayName ||
+            'Nhân viên'
+          }
+          currentDepartment={
+            staffByCanonicalUid.get(firebaseUser.uid)?.department ||
+            departmentLabel ||
+            'Nhân viên'
+          }
           scheduleLevel={scheduleLevel}
           canCreate={canCreateSchedule}
           firestoreAccessIssue={
@@ -1088,8 +1611,8 @@ export function WorkScheduleTab({
               ? `Tài khoản Google (${firebaseUser.email}) khác với tài khoản ứng dụng (${currentUser.email}).`
               : firestoreAccessIssue
           }
-          registrations={registrations}
-          officialSchedules={officialSchedules}
+          registrations={syncedRegistrations}
+          officialSchedules={syncedOfficialSchedules}
           loading={regsLoading}
           onSubmitRegistration={handleSubmitRegistration}
           onApproveOne={handleApproveOne}
@@ -1102,10 +1625,13 @@ export function WorkScheduleTab({
         <WeeklyMatrixTab
           weekDays={weekDays}
           staffDirectory={staffDirectory}
-          schedules={officialSchedules}
-          matrixConfig={matrixConfig}
+          schedules={syncedOfficialSchedules}
+          matrixConfig={syncedMatrixConfig}
           scheduleLevel={scheduleLevel}
-          loading={schedulesLoading}
+          loading={
+            schedulesLoading ||
+            (teamMembers.length === 0 && directoryLoading && directoryOptions.length === 0)
+          }
           onShiftWeek={(deltaDays) => {
             setWeekAnchor((prev) => {
               const next = new Date(prev);
@@ -1133,7 +1659,7 @@ export function WorkScheduleTab({
         presetStaffUid={presetStaffUid}
         presetDate={presetDate}
         staffList={staffDirectory}
-        existingSchedules={officialSchedules}
+        existingSchedules={syncedOfficialSchedules}
         canDelete={canManage}
         onClose={() => {
           setEditModalOpen(false);
