@@ -2700,6 +2700,42 @@ function mapExpiry(r: Record<string, unknown>): ExpiryTrackingItem {
   };
 }
 
+export async function fetchExpiryPtOptions(
+  client: SupabaseClient
+): Promise<string[]> {
+  recordClientDbOp();
+  const res = await fetchAllRowsInChunks(
+    (from, to) =>
+      client
+        .from('expiry_tracking')
+        .select('pt_code')
+        .range(from, to),
+    5000,
+    1000
+  );
+  if (res.error) return [];
+
+  const ptMap = new Map<string, string>();
+  for (const r of res.rows) {
+    const short = extractShortStaffName(String(r.pt_code || ''));
+    if (short && !ptMap.has(short.toLowerCase())) {
+      ptMap.set(short.toLowerCase(), short);
+    }
+  }
+  return Array.from(ptMap.values()).sort((a, b) => a.localeCompare(b, 'vi'));
+}
+
+function dedupeExpiryById(items: ExpiryTrackingItem[]): ExpiryTrackingItem[] {
+  const seen = new Set<string>();
+  const unique: ExpiryTrackingItem[] = [];
+  for (const item of items) {
+    if (!item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    unique.push(item);
+  }
+  return unique;
+}
+
 export async function fetchExpiryPage(
   client: SupabaseClient,
   params: {
@@ -2724,6 +2760,7 @@ export async function fetchExpiryPage(
           .from('expiry_tracking')
           .select(columns, countMode ? { count: countMode } : undefined)
           .order('exp_date', { ascending: true })
+          .order('id', { ascending: true })
           .range(from, to);
 
         if (ptFilter) {
@@ -2754,7 +2791,7 @@ export async function fetchExpiryPage(
 
   if (res.error) return { rows: [], total: 0, error: res.error };
   return {
-    rows: res.rows.map((r) => mapExpiry(r)),
+    rows: dedupeExpiryById(res.rows.map((r) => mapExpiry(r))),
     total: res.total,
     clampedPage: res.clampedPage,
   };
@@ -2782,6 +2819,7 @@ export async function fetchAllExpiryForExport(
           .from('expiry_tracking')
           .select(columns)
           .order('exp_date', { ascending: true })
+          .order('id', { ascending: true })
           .range(from, to);
 
         if (ptFilter) {
@@ -2815,7 +2853,7 @@ export async function fetchAllExpiryForExport(
       error: formatSupabaseReadError(res.error.message, 'xuất Kiểm soát HSD'),
     };
   }
-  return { rows: res.rows.map((r) => mapExpiry(r)) };
+  return { rows: dedupeExpiryById(res.rows.map((r) => mapExpiry(r))) };
 }
 
 export async function upsertExpiryItem(

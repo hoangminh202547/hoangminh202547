@@ -14,6 +14,7 @@ import {
   Search,
   Trash2,
   Upload,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -43,6 +44,7 @@ import {
   fetchAllPoliciesForCache,
   fetchAuthorizedStaffOptions,
   fetchExpiryPage,
+  fetchExpiryPtOptions,
   lookupCatalogItemDirect,
   lookupPolicyBySupplierDirect,
   upsertExpiryItem,
@@ -100,8 +102,36 @@ const TABLE_ZOOM_CLASS: Record<TableZoomLevel, string> = {
   130: '[zoom:1.3]',
 };
 
+interface PtSuggestionOption {
+  shortName: string;
+  shortFold: string;
+  displayNames: string[];
+  searchFold: string;
+}
+
 function normalizeLookupKey(value: string | undefined | null): string {
   return (value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function normalizeSearchFold(value: string | undefined | null): string {
+  return (value || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ');
+}
+
+function dedupeRowsById(items: ExpiryTrackingItem[]): ExpiryTrackingItem[] {
+  const seen = new Set<string>();
+  const unique: ExpiryTrackingItem[] = [];
+  for (const item of items) {
+    if (!item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    unique.push(item);
+  }
+  return unique;
 }
 
 function formatPolicyDisplayText(pol: SupplierPolicyItem | null | undefined): string {
@@ -272,6 +302,7 @@ export function ExpiryControlTab({
   const [catalogCache, setCatalogCache] = useState<ProductCatalogItem[]>([]);
   const [policyCache, setPolicyCache] = useState<SupplierPolicyItem[]>([]);
   const [staffOptions, setStaffOptions] = useState<AuthorizedStaffOption[]>([]);
+  const [tablePtCodes, setTablePtCodes] = useState<string[]>([]);
 
   // Collapsible Form & Filters
   const [formOpen, setFormOpen] = useState(false);
@@ -281,7 +312,8 @@ export function ExpiryControlTab({
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 380);
   const [ptFilter, setPtFilter] = useState('');
-  const debouncedPt = useDebouncedValue(ptFilter, 380);
+  const [ptComboOpen, setPtComboOpen] = useState(false);
+  const debouncedPt = useDebouncedValue(ptFilter, 300);
   const [supplierFilter, setSupplierFilter] = useState('');
   const debouncedSup = useDebouncedValue(supplierFilter, 380);
   const [alertFilter, setAlertFilter] = useState<'ALL' | 'expired' | 'return_due' | 'soon'>('ALL');
@@ -319,6 +351,7 @@ export function ExpiryControlTab({
   const latestSupplierInputRef = useRef('');
   const codeLookupTimerRef = useRef<number | null>(null);
   const supplierLookupTimerRef = useRef<number | null>(null);
+  const ptComboRef = useRef<HTMLDivElement | null>(null);
   const tableCardRef = useRef<HTMLDivElement | null>(null);
   const zoomIdleTimerRef = useRef<number | null>(null);
   const zoomLeaveTimerRef = useRef<number | null>(null);
@@ -404,6 +437,16 @@ export function ExpiryControlTab({
     };
   }, [clearZoomTimers]);
 
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (ptComboRef.current && !ptComboRef.current.contains(event.target as Node)) {
+        setPtComboOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
   const loadMasterCaches = useCallback(
     async (forceRefresh = false) => {
       if (!client) return;
@@ -411,14 +454,16 @@ export function ExpiryControlTab({
         appCache.invalidatePrefix('catalog:');
         appCache.invalidatePrefix('policies:');
       }
-      const [cats, pols, staff] = await Promise.all([
+      const [cats, pols, staff, ptCodes] = await Promise.all([
         fetchAllCatalogForCache(client),
         fetchAllPoliciesForCache(client),
         fetchAuthorizedStaffOptions(client, authorizedMembers),
+        fetchExpiryPtOptions(client),
       ]);
       setCatalogCache(cats);
       setPolicyCache(pols);
       setStaffOptions(staff);
+      setTablePtCodes(ptCodes);
     },
     [client, authorizedMembers]
   );
@@ -426,6 +471,122 @@ export function ExpiryControlTab({
   useEffect(() => {
     void loadMasterCaches(false);
   }, [loadMasterCaches]);
+
+  const ptSuggestionOptions = useMemo<PtSuggestionOption[]>(() => {
+    const grouped = new Map<string, { shortName: string; displayNames: Set<string> }>();
+
+    const register = (rawShort: string, rawDisplay?: string) => {
+      const cleanShort = extractShortStaffName(rawShort) || rawShort.trim();
+      const shortFold = normalizeSearchFold(cleanShort);
+      if (!shortFold) return;
+
+      let entry = grouped.get(shortFold);
+      if (!entry) {
+        entry = { shortName: cleanShort, displayNames: new Set() };
+        grouped.set(shortFold, entry);
+      }
+      const cleanDisplay = (rawDisplay || '').trim().replace(/\s+/g, ' ');
+      if (
+        cleanDisplay &&
+        normalizeSearchFold(cleanDisplay) !== shortFold
+      ) {
+        entry.displayNames.add(cleanDisplay);
+      }
+    };
+
+    for (const s of staffOptions) {
+      register(s.shortName, s.displayName);
+    }
+    for (const code of tablePtCodes) {
+      register(code);
+    }
+
+    return Array.from(grouped.entries())
+      .map(([shortFold, entry]) => {
+        const displayNames = Array.from(entry.displayNames).sort((a, b) =>
+          a.localeCompare(b, 'vi')
+        );
+        return {
+          shortName: entry.shortName,
+          shortFold,
+          displayNames,
+          searchFold: normalizeSearchFold([entry.shortName, ...displayNames].join(' ')),
+        };
+      })
+      .sort((a, b) => a.shortName.localeCompare(b.shortName, 'vi'));
+  }, [staffOptions, tablePtCodes]);
+
+  const filteredPtSuggestions = useMemo(() => {
+    const q = normalizeSearchFold(ptFilter);
+    if (!q) return ptSuggestionOptions;
+    return ptSuggestionOptions.filter((opt) => opt.searchFold.includes(q));
+  }, [ptSuggestionOptions, ptFilter]);
+
+  const ptMatchMeta = useMemo(() => {
+    const knownShortFoldSet = new Set<string>();
+    const shortFoldToCanonical = new Map<string, string>();
+    const displayNameToShortFold = new Map<string, string>();
+
+    for (const opt of ptSuggestionOptions) {
+      knownShortFoldSet.add(opt.shortFold);
+      shortFoldToCanonical.set(opt.shortFold, opt.shortName);
+      for (const dn of opt.displayNames) {
+        const dnFold = normalizeSearchFold(dn);
+        if (dnFold && !displayNameToShortFold.has(dnFold)) {
+          displayNameToShortFold.set(dnFold, opt.shortFold);
+        }
+      }
+    }
+    return { knownShortFoldSet, shortFoldToCanonical, displayNameToShortFold };
+  }, [ptSuggestionOptions]);
+
+  const resolveDbPtFilter = useCallback(
+    (query: string): string => {
+      const qFold = normalizeSearchFold(query);
+      if (!qFold) return '';
+      const exactShort = ptMatchMeta.shortFoldToCanonical.get(qFold);
+      if (exactShort) return exactShort;
+      const mappedFold = ptMatchMeta.displayNameToShortFold.get(qFold);
+      if (mappedFold) {
+        return ptMatchMeta.shortFoldToCanonical.get(mappedFold) || '';
+      }
+      const matchingOpts = ptSuggestionOptions.filter((opt) =>
+        opt.searchFold.includes(qFold)
+      );
+      if (matchingOpts.length === 1) {
+        return matchingOpts[0].shortName;
+      }
+      return '';
+    },
+    [ptMatchMeta, ptSuggestionOptions]
+  );
+
+  const matchesPtFilter = useCallback(
+    (rowPtCode: string, query: string): boolean => {
+      const qFold = normalizeSearchFold(query);
+      if (!qFold) return true;
+
+      const rowShortFold = normalizeSearchFold(extractShortStaffName(rowPtCode));
+      const rowRawFold = normalizeSearchFold(rowPtCode);
+
+      const exactTargetFold = ptMatchMeta.knownShortFoldSet.has(qFold)
+        ? qFold
+        : ptMatchMeta.displayNameToShortFold.get(qFold) || null;
+
+      if (exactTargetFold) {
+        return rowShortFold === exactTargetFold;
+      }
+
+      if (rowShortFold.includes(qFold) || rowRawFold.includes(qFold)) {
+        return true;
+      }
+
+      return ptSuggestionOptions.some(
+        (opt) => opt.shortFold === rowShortFold && opt.searchFold.includes(qFold)
+      );
+    },
+    [ptMatchMeta, ptSuggestionOptions]
+  );
 
   const lookupPolicyBySupplier = useCallback(
     (supName: string, prodName = ''): SupplierPolicyItem | null => {
@@ -543,18 +704,19 @@ export function ExpiryControlTab({
       return;
     }
     setLoading(true);
-    if (alertFilter === 'ALL') {
+    const hasPtFilter = debouncedPt.trim().length > 0;
+    if (alertFilter === 'ALL' && !hasPtFilter) {
       const res = await fetchExpiryPage(client, {
         page,
         pageSize,
         search: debouncedSearch,
-        ptFilter: debouncedPt,
+        ptFilter: '',
         supplierFilter: debouncedSup,
         itemStatusFilter,
       });
       if (res.error) onNotify('error', res.error);
       else {
-        setRows(res.rows);
+        setRows(dedupeRowsById(res.rows));
         setTotal(res.total);
         if (res.clampedPage && res.clampedPage !== page) {
           setPage(res.clampedPage);
@@ -563,20 +725,27 @@ export function ExpiryControlTab({
     } else {
       const res = await fetchAllExpiryForExport(client, {
         search: debouncedSearch,
-        ptFilter: debouncedPt,
+        ptFilter: resolveDbPtFilter(debouncedPt),
         supplierFilter: debouncedSup,
         itemStatusFilter,
       });
       if (res.error) {
         onNotify('error', res.error);
       } else {
-        const filtered = res.rows
+        const filtered = dedupeRowsById(res.rows)
           .map((r) => resolveLiveExpiryRow(r))
-          .filter(
-            (r) =>
-              getExpiryAlertStatus(r.expDate, r.warnMonthsBefore, r.returnPolicy)
-                .code === alertFilter
-          );
+          .filter((r) => {
+            if (hasPtFilter && !matchesPtFilter(r.ptCode, debouncedPt)) {
+              return false;
+            }
+            if (alertFilter !== 'ALL') {
+              return (
+                getExpiryAlertStatus(r.expDate, r.warnMonthsBefore, r.returnPolicy)
+                  .code === alertFilter
+              );
+            }
+            return true;
+          });
         if (alertFilter === 'return_due') {
           filtered.sort(compareReturnDueRows);
         }
@@ -601,6 +770,8 @@ export function ExpiryControlTab({
     debouncedSup,
     itemStatusFilter,
     alertFilter,
+    resolveDbPtFilter,
+    matchesPtFilter,
     resolveLiveExpiryRow,
     onNotify,
   ]);
@@ -950,6 +1121,9 @@ export function ExpiryControlTab({
     resetForm();
     setFormOpen(false);
     void loadRows();
+    if (client) {
+      void fetchExpiryPtOptions(client).then(setTablePtCodes);
+    }
   };
 
   const handleInlineStatusChange = async (
@@ -1086,6 +1260,9 @@ export function ExpiryControlTab({
       );
       onLogActivity('update', 'expiry_import', `Import Excel HSD (${batchRes.saved} dòng)`);
       void loadRows();
+      if (client) {
+        void fetchExpiryPtOptions(client).then(setTablePtCodes);
+      }
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Lỗi import Excel HSD.');
     }
@@ -1104,9 +1281,10 @@ export function ExpiryControlTab({
 
     setExporting(true);
     try {
+      const hasPtFilter = debouncedPt.trim().length > 0;
       const res = await fetchAllExpiryForExport(client, {
         search: debouncedSearch,
-        ptFilter: debouncedPt,
+        ptFilter: resolveDbPtFilter(debouncedPt),
         supplierFilter: debouncedSup,
         itemStatusFilter,
       });
@@ -1114,7 +1292,9 @@ export function ExpiryControlTab({
         onNotify('error', res.error);
         return;
       }
-      const enrichedRows = res.rows.map((r) => resolveLiveExpiryRow(r));
+      const enrichedRows = dedupeRowsById(res.rows)
+        .map((r) => resolveLiveExpiryRow(r))
+        .filter((r) => !hasPtFilter || matchesPtFilter(r.ptCode, debouncedPt));
       const filteredExportRows =
         alertFilter === 'ALL'
           ? enrichedRows
@@ -1719,25 +1899,97 @@ export function ExpiryControlTab({
               placeholder="Lọc Tên NCC HT..."
               className="min-h-[40px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg"
             />
-            <div>
+            <div ref={ptComboRef} className="relative">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
-                list="expiry-pt-filter-options"
                 value={ptFilter}
+                onFocus={() => setPtComboOpen(true)}
+                onClick={() => setPtComboOpen(true)}
                 onChange={(e) => {
                   setPtFilter(e.target.value);
+                  setPtComboOpen(true);
                   setPage(1);
                 }}
-                placeholder="Lọc Người PT..."
-                className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg"
+                placeholder="Tìm / chọn Người PT..."
+                aria-label="Lọc theo Người PT"
+                className="w-full min-h-[40px] pl-8 pr-14 py-1.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
-              <datalist id="expiry-pt-filter-options">
-                {staffOptions.map((opt) => (
-                  <option key={opt.email || opt.shortName} value={opt.shortName}>
-                    {opt.displayName}
-                  </option>
-                ))}
-              </datalist>
+              <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                {ptFilter && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPtFilter('');
+                      setPage(1);
+                      setPtComboOpen(true);
+                    }}
+                    aria-label="Xóa lọc Người PT"
+                    className="p-1 rounded text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPtComboOpen((v) => !v)}
+                  aria-label="Mở danh sách Người PT"
+                  className="p-1 rounded text-slate-400 hover:text-slate-700"
+                >
+                  <ChevronDown className="h-4 w-4" />
+                </button>
+              </div>
+
+              {ptComboOpen && (
+                <div className="absolute left-0 right-0 top-full mt-1 z-30 max-h-60 overflow-y-auto bg-white border border-slate-200 rounded-lg shadow-lg py-1">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setPtFilter('');
+                      setPage(1);
+                      setPtComboOpen(false);
+                    }}
+                    className={`w-full text-left px-3 py-2 text-xs sm:text-sm hover:bg-blue-50 ${
+                      !ptFilter
+                        ? 'font-semibold text-blue-700 bg-blue-50/70'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    Tất cả Người PT ({ptSuggestionOptions.length})
+                  </button>
+                  {filteredPtSuggestions.length === 0 ? (
+                    <div className="px-3 py-2 text-xs text-slate-500">
+                      Không có Người PT phù hợp
+                    </div>
+                  ) : (
+                    filteredPtSuggestions.map((opt) => (
+                      <button
+                        key={opt.shortFold}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setPtFilter(opt.shortName);
+                          setPage(1);
+                          setPtComboOpen(false);
+                        }}
+                        className={`w-full text-left px-3 py-2 text-xs sm:text-sm hover:bg-blue-50 flex items-center justify-between gap-2 ${
+                          normalizeSearchFold(ptFilter) === opt.shortFold
+                            ? 'font-semibold text-blue-700 bg-blue-50/70'
+                            : 'text-slate-800'
+                        }`}
+                      >
+                        <span className="truncate">{opt.shortName}</span>
+                        {opt.displayNames.length > 0 && (
+                          <span className="text-[11px] text-slate-500 truncate max-w-[58%]">
+                            {opt.displayNames.join(', ')}
+                          </span>
+                        )}
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
             <select
               value={itemStatusFilter}
