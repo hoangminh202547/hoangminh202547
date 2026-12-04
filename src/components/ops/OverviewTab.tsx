@@ -12,6 +12,7 @@ import {
   Tag,
 } from 'lucide-react';
 import { extractShortStaffName } from '../../lib/permissions';
+import { formatDiscountRateLabel } from '../../lib/promoUtils';
 import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
 import {
   fetchOverviewSummary,
@@ -393,7 +394,7 @@ export function OverviewTab({
                         {formatViDate(item.expDate)}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
-                        {item.discountRate}%
+                        {formatDiscountRateLabel(item.discountRate)}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-700 tabular-nums whitespace-nowrap">
                         {item.promoPrice.toLocaleString('vi-VN')} đ
@@ -466,7 +467,7 @@ export function OverviewTab({
                     <div>
                       <span className="text-slate-500">KM: </span>
                       <strong className="font-mono text-emerald-700 tabular-nums">
-                        {item.discountRate}% · {item.promoPrice.toLocaleString('vi-VN')} đ
+                        {formatDiscountRateLabel(item.discountRate)} · {item.promoPrice.toLocaleString('vi-VN')} đ
                       </strong>
                     </div>
                     <div className="text-right">

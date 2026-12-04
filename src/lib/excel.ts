@@ -8,6 +8,7 @@ import {
   extractNoticeMonthsFromPolicy,
   extractShortStaffName,
 } from './permissions';
+import { isBuyOneGetOneRate } from './promoUtils';
 import { formatViDate, formatYmd } from './scheduleMeta';
 import { createSignedMediaUrl } from './supabaseOps';
 import type {
@@ -857,26 +858,21 @@ export async function downloadPromotionTemplate(
     'Tên hàng',
     'HSD',
     'Số lượng',
-    'Tỷ lệ KM (%)',
+    'Tỷ lệ KM',
     'Người PT',
   ];
   const sampleStaff = extractShortStaffName(shortStaffNames[0] || '') || 'Minh';
-  const sample = [
-    1,
-    'SP001',
-    'Sữa tươi tiệt trùng 1L',
-    '31/12/2026',
-    12,
-    20,
-    sampleStaff,
+  const sampleRows: Array<Array<string | number>> = [
+    [1, 'SP001', 'Sữa tươi tiệt trùng 1L', '31/12/2026', 12, 20, sampleStaff],
+    [2, 'SP002', 'Nước khoáng thiên nhiên 500ml', '31/12/2026', 24, 'Mua 1 tặng 1', sampleStaff],
   ];
   const fileName = 'Mau_KhuyenMai.xlsx';
   saveSheetJsWorkbook(
     [
       {
         name: 'Khuyến mãi',
-        aoa: [header, sample],
-        colWidths: [8, 18, 30, 16, 14, 16, 18],
+        aoa: [header, ...sampleRows],
+        colWidths: [8, 18, 30, 16, 14, 18, 18],
       },
     ],
     fileName
@@ -897,7 +893,7 @@ export async function exportPromotionsToExcel(
     'ĐVT',
     'HSD',
     'Số lượng',
-    'Tỷ lệ KM (%)',
+    'Tỷ lệ KM',
     'Giá bán',
     'Giá KM',
     'Người PT',
@@ -912,7 +908,7 @@ export async function exportPromotionsToExcel(
     item.unit,
     item.expDate ? formatViDate(item.expDate) : '',
     item.quantity,
-    item.discountRate,
+    isBuyOneGetOneRate(item.discountRate) ? 'Mua 1 tặng 1' : item.discountRate,
     item.regularPrice,
     item.promoPrice,
     extractShortStaffName(item.ptCode),
@@ -928,7 +924,7 @@ export async function exportPromotionsToExcel(
       {
         name: 'Khuyến mãi',
         aoa: [header, ...rows],
-        colWidths: [6, 16, 18, 30, 12, 10, 14, 12, 14, 14, 14, 16, 16],
+        colWidths: [6, 16, 18, 30, 12, 10, 14, 12, 16, 14, 14, 16, 16],
       },
     ],
     fileName

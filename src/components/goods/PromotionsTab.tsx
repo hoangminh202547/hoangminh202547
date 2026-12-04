@@ -28,6 +28,13 @@ import {
 import type { ExportOrientation } from '../../lib/media';
 import type { StructuredExportSpec } from '../../lib/exportEngine';
 import { extractShortStaffName } from '../../lib/permissions';
+import {
+  BUY_1_GET_1_RATE,
+  calcPromoPrice,
+  formatDiscountRateLabel,
+  isBuyOneGetOneRate,
+  parsePromotionDiscountRate,
+} from '../../lib/promoUtils';
 import { formatViDate } from '../../lib/scheduleMeta';
 import {
   batchSyncActivePromotions,
@@ -78,11 +85,6 @@ interface PromotionsTabProps {
 
 function normalizePromoLookupKey(val: string | undefined | null): string {
   return (val || '').trim().replace(/\s+/g, ' ').toLowerCase();
-}
-
-function calcPromoPrice(regularPrice: number, discountRate: number): number {
-  const rate = Math.max(0, Math.min(100, Number(discountRate) || 0));
-  return Math.round(Math.max(0, Number(regularPrice) || 0) * (1 - rate / 100));
 }
 
 function formatRealtimeStamp(date: Date): string {
@@ -394,6 +396,7 @@ export function PromotionsTab({
 
   const startEditItem = (rawItem: PromotionItem) => {
     const item = resolveLivePromotionRow(rawItem);
+    setFormOpen(false);
     setEditingId(item.id);
     setForm({
       productCode: item.productCode,
@@ -407,7 +410,6 @@ export function PromotionsTab({
       ptCode: extractShortStaffName(item.ptCode) || defaultShortPt,
       status: item.status,
     });
-    setFormOpen(true);
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -447,7 +449,7 @@ export function PromotionsTab({
     onLogActivity(
       editingId ? 'update' : 'create',
       form.productCode,
-      `${editingId ? 'Sửa' : 'Thêm'} KM ${form.productCode} (-${form.discountRate}%)`
+      `${editingId ? 'Sửa' : 'Thêm'} KM ${form.productCode} (${formatDiscountRateLabel(form.discountRate)})`
     );
     setFormOpen(false);
     resetForm();
@@ -572,10 +574,7 @@ export function PromotionsTab({
         const excelUnit = unitCol >= 0 ? normalizeCellString(r[unitCol]) : '';
         const expDate = normalizeExcelDate(r[expCol]);
         const quantity = Math.max(0, Math.round(normalizeCellNumber(r[qtyCol], 1)));
-        const discountRate = Math.max(
-          0,
-          Math.min(100, normalizeCellNumber(r[rateCol], 0))
-        );
+        const discountRate = parsePromotionDiscountRate(r[rateCol]);
         const excelPrice = priceCol >= 0 ? normalizeCellNumber(r[priceCol], 0) : 0;
         const rawPt = ptCol >= 0 ? normalizeCellString(r[ptCol]) : '';
         const ptCode = extractShortStaffName(rawPt) || defaultShortPt;
@@ -724,9 +723,7 @@ export function PromotionsTab({
     void loadAuxCaches();
   };
 
-  const previewPromoPrice = Math.round(
-    form.regularPrice * (1 - Math.max(0, Math.min(100, form.discountRate)) / 100)
-  );
+  const previewPromoPrice = calcPromoPrice(form.regularPrice, form.discountRate);
 
   const handleFullExport = async (format: 'png' | 'pdf' | 'excel') => {
     if (!client) return;
@@ -796,13 +793,13 @@ export function PromotionsTab({
             r.unit || '—',
             formatViDate(r.expDate),
             r.quantity,
-            {
-              text: `${r.discountRate}%`,
+              {
+              text: formatDiscountRateLabel(r.discountRate),
               textTone: isEnded ? 'muted' : 'default',
             },
             {
               text: r.regularPrice.toLocaleString('vi-VN'),
-              strikethrough: true,
+              strikethrough: !isBuyOneGetOneRate(r.discountRate),
               textTone: 'muted',
             },
             {
@@ -829,7 +826,7 @@ export function PromotionsTab({
 
       const spec: StructuredExportSpec = {
         title: 'CHƯƠNG TRÌNH KHUYẾN MÃI',
-        subtitle: `Trạng thái: ${statusText} · Giá KM = Giá bán × (1 - %/100) · Tổng ${res.rows.length} dòng`,
+        subtitle: `Trạng thái: ${statusText} · Mua 1 tặng 1: Giá KM = Giá bán · Tổng ${res.rows.length} dòng`,
         fileBaseName: 'chuong-trinh-khuyen-mai',
         summaryChips: [
           { label: 'Tổng dòng', value: String(res.rows.length), tone: 'blue' },
@@ -848,7 +845,7 @@ export function PromotionsTab({
           { header: 'ĐVT', width: 48 },
           { header: 'HSD', width: 78 },
           { header: 'SL', width: 42, align: 'right' },
-          { header: 'KM %', width: 52, align: 'right' },
+          { header: 'Tỷ lệ KM', width: 74, align: 'right' },
           { header: 'Giá bán', width: 82, align: 'right' },
           { header: 'Giá KM', width: 82, align: 'right' },
           { header: 'Người PT', width: 72 },
@@ -872,6 +869,254 @@ export function PromotionsTab({
 
   const canShowAnyExport =
     canExport && (canExportImage || canExportPdf || canExportExcel);
+
+  const renderPromotionForm = (isInline: boolean) => {
+    const isBogo = isBuyOneGetOneRate(form.discountRate);
+    return (
+      <form
+        onSubmit={handleSave}
+        onClick={(e) => {
+          if (isInline) e.stopPropagation();
+        }}
+        className={
+          isInline
+            ? 'p-3.5 sm:p-4 space-y-3 bg-blue-50/55 border-y-2 border-blue-300'
+            : 'pt-4 border-t border-slate-200 bg-slate-50/70 -mx-4 px-4 pb-2 space-y-3'
+        }
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-slate-900">
+            {isInline
+              ? `Điều chỉnh tại chỗ (${form.productCode})`
+              : 'Thông tin sản phẩm khuyến mãi mới'}
+          </h3>
+          <button
+            type="button"
+            onClick={() => {
+              setFormOpen(false);
+              resetForm();
+            }}
+            className="text-xs font-medium text-slate-500 hover:text-slate-800 underline"
+          >
+            {isInline ? 'Hủy chỉnh sửa' : 'Thu gọn'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Mã hàng (tự tra kho) *
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="Nhập mã hàng..."
+              value={form.productCode}
+              onChange={(e) => handleCodeLookup(e.target.value)}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Mã vạch</label>
+            <input
+              type="text"
+              placeholder="Tự điền hoặc nhập"
+              value={form.barcode}
+              onChange={(e) => setForm((p) => ({ ...p, barcode: e.target.value }))}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+
+          <div className="sm:col-span-2 lg:col-span-3">
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Tên hàng * (đuôi (B) tự tách thành icon B)
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="VD: Vitamin C 500mg (B)"
+              value={form.rawName}
+              onChange={(e) => setForm((p) => ({ ...p, rawName: e.target.value }))}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">ĐVT</label>
+            <input
+              type="text"
+              placeholder="Hộp"
+              value={form.unit}
+              onChange={(e) => setForm((p) => ({ ...p, unit: e.target.value }))}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Hạn sử dụng (HSD)
+            </label>
+            <input
+              type="date"
+              value={form.expDate}
+              onChange={(e) => setForm((p) => ({ ...p, expDate: e.target.value }))}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Số lượng</label>
+            <input
+              type="number"
+              min={0}
+              value={form.quantity}
+              onChange={(e) => setForm((p) => ({ ...p, quantity: Number(e.target.value) }))}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Tỷ lệ KM
+            </label>
+            <div className="flex items-center gap-1.5">
+              <select
+                value={isBogo ? 'bogo' : 'percent'}
+                onChange={(e) => {
+                  const nextMode = e.target.value;
+                  setForm((p) => ({
+                    ...p,
+                    discountRate:
+                      nextMode === 'bogo'
+                        ? BUY_1_GET_1_RATE
+                        : isBuyOneGetOneRate(p.discountRate)
+                          ? 10
+                          : p.discountRate,
+                  }));
+                }}
+                aria-label="Chọn hình thức khuyến mãi"
+                className="min-h-[42px] px-2.5 py-1.5 text-xs sm:text-sm font-medium border border-slate-300 rounded-lg bg-white flex-1 min-w-0"
+              >
+                <option value="percent">Giảm %</option>
+                <option value="bogo">Mua 1 tặng 1</option>
+              </select>
+              {!isBogo && (
+                <div className="relative w-20 shrink-0">
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={form.discountRate}
+                    onChange={(e) => {
+                      const val = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                      setForm((p) => ({ ...p, discountRate: val }));
+                    }}
+                    aria-label="Tỷ lệ phần trăm khuyến mãi"
+                    className="w-full min-h-[42px] pl-2.5 pr-6 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+                  />
+                  <span className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-500 pointer-events-none">
+                    %
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Giá bán gốc (đ)
+            </label>
+            <input
+              type="number"
+              min={0}
+              value={form.regularPrice}
+              onChange={(e) =>
+                setForm((p) => ({ ...p, regularPrice: Number(e.target.value) }))
+              }
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              {isBogo ? 'Giá KM (= Giá bán)' : 'Giá sau KM (tự tính)'}
+            </label>
+            <div className="min-h-[42px] px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-sm flex items-center justify-between gap-2">
+              <span className="text-emerald-800 text-xs">
+                {isBogo ? 'M1T1:' : 'Còn:'}
+              </span>
+              <strong className="font-mono text-emerald-900 tabular-nums">
+                {previewPromoPrice.toLocaleString('vi-VN')} đ
+              </strong>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Người PT</label>
+            {staffNameOptions.length > 0 ? (
+              <select
+                value={form.ptCode}
+                onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
+                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="">-- Chọn PT --</option>
+                {staffNameOptions.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                value={form.ptCode}
+                onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
+                placeholder="Tên Người PT"
+                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+              />
+            )}
+          </div>
+
+          <div className="sm:col-span-2 lg:col-span-3">
+            <label className="block text-xs font-medium text-slate-700 mb-1">Trạng thái</label>
+            <select
+              value={form.status}
+              onChange={(e) =>
+                setForm((p) => ({ ...p, status: e.target.value as PromotionItem['status'] }))
+              }
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="active">Đang áp dụng</option>
+              {form.status === 'scheduled' && (
+                <option value="scheduled">Sắp diễn ra</option>
+              )}
+              <option value="ended">Đã kết thúc</option>
+            </select>
+          </div>
+
+          <div className="sm:col-span-2 lg:col-span-3 flex items-end justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setFormOpen(false);
+                resetForm();
+              }}
+              className="min-h-[42px] px-4 rounded-lg border border-slate-300 bg-white text-sm text-slate-700 hover:bg-slate-50"
+            >
+              {isInline ? 'Hủy' : 'Đóng'}
+            </button>
+            <button
+              type="submit"
+              className="min-h-[42px] px-5 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 whitespace-nowrap"
+            >
+              {editingId ? 'Lưu điều chỉnh' : 'Lưu khuyến mãi'}
+            </button>
+          </div>
+        </div>
+      </form>
+    );
+  };
 
   return (
     <div className="space-y-4" onMouseMove={markInteraction} onKeyDown={markInteraction}>
@@ -1004,8 +1249,9 @@ export function PromotionsTab({
                 <button
                   type="button"
                   onClick={() => {
-                    if (formOpen && editingId) {
+                    if (editingId) {
                       resetForm();
+                      setFormOpen(true);
                     } else {
                       resetForm();
                       setFormOpen((v) => !v);
@@ -1195,9 +1441,13 @@ export function PromotionsTab({
                               {formatViDate(ins.expDate)}
                             </td>
                             <td className="py-2 px-3 text-right font-mono font-bold text-emerald-700 whitespace-nowrap">
-                              {ins.discountRate}%
+                              {formatDiscountRateLabel(ins.discountRate)}
                             </td>
-                            <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-500 line-through whitespace-nowrap">
+                            <td
+                              className={`py-2 px-3 text-right font-mono tabular-nums text-slate-500 whitespace-nowrap ${
+                                isBuyOneGetOneRate(ins.discountRate) ? '' : 'line-through'
+                              }`}
+                            >
                               {ins.regularPrice.toLocaleString('vi-VN')} đ
                             </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">
@@ -1236,11 +1486,17 @@ export function PromotionsTab({
                           </td>
                           <td className="py-2 px-3 text-right font-mono whitespace-nowrap">
                             <span className="text-slate-400 line-through mr-1">
-                              {upd.oldDiscountRate}%
+                              {formatDiscountRateLabel(upd.oldDiscountRate)}
                             </span>
-                            <span className="font-bold text-blue-700">{upd.discountRate}%</span>
+                            <span className="font-bold text-blue-700">
+                              {formatDiscountRateLabel(upd.discountRate)}
+                            </span>
                           </td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-500 line-through whitespace-nowrap">
+                          <td
+                            className={`py-2 px-3 text-right font-mono tabular-nums text-slate-500 whitespace-nowrap ${
+                              isBuyOneGetOneRate(upd.discountRate) ? '' : 'line-through'
+                            }`}
+                          >
                             {upd.regularPrice.toLocaleString('vi-VN')} đ
                           </td>
                           <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">
@@ -1286,7 +1542,9 @@ export function PromotionsTab({
                           </div>
                           <div>
                             <span className="text-slate-500">Tỷ lệ KM: </span>
-                            <strong className="font-mono text-emerald-700">{ins.discountRate}%</strong>
+                            <strong className="font-mono text-emerald-700">
+                              {formatDiscountRateLabel(ins.discountRate)}
+                            </strong>
                           </div>
                           <div className="text-right">
                             <span className="text-slate-500">Người PT: </span>
@@ -1294,7 +1552,11 @@ export function PromotionsTab({
                           </div>
                           <div>
                             <span className="text-slate-500">Giá bán: </span>
-                            <span className="font-mono line-through text-slate-400 tabular-nums">
+                            <span
+                              className={`font-mono text-slate-400 tabular-nums ${
+                                isBuyOneGetOneRate(ins.discountRate) ? '' : 'line-through'
+                              }`}
+                            >
                               {ins.regularPrice.toLocaleString('vi-VN')} đ
                             </span>
                           </div>
@@ -1336,8 +1598,12 @@ export function PromotionsTab({
                         </div>
                         <div>
                           <span className="text-slate-500">Tỷ lệ KM: </span>
-                          <span className="font-mono text-slate-400 line-through mr-1">{upd.oldDiscountRate}%</span>
-                          <strong className="font-mono text-blue-700">{upd.discountRate}%</strong>
+                          <span className="font-mono text-slate-400 line-through mr-1">
+                            {formatDiscountRateLabel(upd.oldDiscountRate)}
+                          </span>
+                          <strong className="font-mono text-blue-700">
+                            {formatDiscountRateLabel(upd.discountRate)}
+                          </strong>
                         </div>
                         <div className="text-right">
                           <span className="text-slate-500">Người PT: </span>
@@ -1345,7 +1611,11 @@ export function PromotionsTab({
                         </div>
                         <div>
                           <span className="text-slate-500">Giá bán: </span>
-                          <span className="font-mono line-through text-slate-400 tabular-nums">
+                          <span
+                            className={`font-mono text-slate-400 tabular-nums ${
+                              isBuyOneGetOneRate(upd.discountRate) ? '' : 'line-through'
+                            }`}
+                          >
                             {upd.regularPrice.toLocaleString('vi-VN')} đ
                           </span>
                         </div>
@@ -1391,211 +1661,8 @@ export function PromotionsTab({
           </div>
         )}
 
-        {/* Structured "Thêm / Điều chỉnh khuyến mãi" Form */}
-        {formOpen && canEdit && (
-          <form
-            onSubmit={handleSave}
-            className="pt-4 border-t border-slate-200 bg-slate-50/70 -mx-4 px-4 pb-2 space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900">
-                {editingId
-                  ? `Điều chỉnh chương trình khuyến mãi (${form.productCode})`
-                  : 'Thông tin sản phẩm khuyến mãi mới'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => {
-                  setFormOpen(false);
-                  resetForm();
-                }}
-                className="text-xs font-medium text-slate-500 hover:text-slate-800"
-              >
-                Thu gọn
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Mã hàng (tự tra kho) *
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Nhập mã hàng..."
-                  value={form.productCode}
-                  onChange={(e) => handleCodeLookup(e.target.value)}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Mã vạch</label>
-                <input
-                  type="text"
-                  placeholder="Tự điền hoặc nhập"
-                  value={form.barcode}
-                  onChange={(e) => setForm((p) => ({ ...p, barcode: e.target.value }))}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-
-              <div className="sm:col-span-2 lg:col-span-3">
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Tên hàng * (đuôi (B) tự tách thành icon B)
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="VD: Vitamin C 500mg (B)"
-                  value={form.rawName}
-                  onChange={(e) => setForm((p) => ({ ...p, rawName: e.target.value }))}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">ĐVT</label>
-                <input
-                  type="text"
-                  placeholder="Hộp"
-                  value={form.unit}
-                  onChange={(e) => setForm((p) => ({ ...p, unit: e.target.value }))}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Hạn sử dụng (HSD)
-                </label>
-                <input
-                  type="date"
-                  value={form.expDate}
-                  onChange={(e) => setForm((p) => ({ ...p, expDate: e.target.value }))}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Số lượng</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={form.quantity}
-                  onChange={(e) => setForm((p) => ({ ...p, quantity: Number(e.target.value) }))}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Tỷ lệ KM (%)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={form.discountRate}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, discountRate: Number(e.target.value) }))
-                  }
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Giá bán gốc (đ)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={form.regularPrice}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, regularPrice: Number(e.target.value) }))
-                  }
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Giá sau KM (tự tính)
-                </label>
-                <div className="min-h-[42px] px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-sm flex items-center justify-between">
-                  <span className="text-emerald-800 text-xs">Còn:</span>
-                  <strong className="font-mono text-emerald-900 tabular-nums">
-                    {previewPromoPrice.toLocaleString('vi-VN')} đ
-                  </strong>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Người PT</label>
-                {staffNameOptions.length > 0 ? (
-                  <select
-                    value={form.ptCode}
-                    onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
-                    className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                  >
-                    <option value="">-- Chọn PT --</option>
-                    {staffNameOptions.map((name) => (
-                      <option key={name} value={name}>
-                        {name}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    type="text"
-                    value={form.ptCode}
-                    onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
-                    placeholder="Tên Người PT"
-                    className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                  />
-                )}
-              </div>
-
-              <div className="sm:col-span-2 lg:col-span-3">
-                <label className="block text-xs font-medium text-slate-700 mb-1">Trạng thái</label>
-                <select
-                  value={form.status}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, status: e.target.value as PromotionItem['status'] }))
-                  }
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  <option value="active">Đang áp dụng</option>
-                  {form.status === 'scheduled' && (
-                    <option value="scheduled">Sắp diễn ra</option>
-                  )}
-                  <option value="ended">Đã kết thúc</option>
-                </select>
-              </div>
-
-              <div className="sm:col-span-2 lg:col-span-3 flex items-end justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFormOpen(false);
-                    resetForm();
-                  }}
-                  className="min-h-[42px] px-4 rounded-lg border border-slate-300 bg-white text-sm text-slate-700 hover:bg-slate-50"
-                >
-                  Đóng
-                </button>
-                <button
-                  type="submit"
-                  className="min-h-[42px] px-5 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 whitespace-nowrap"
-                >
-                  {editingId ? 'Lưu điều chỉnh' : 'Lưu khuyến mãi'}
-                </button>
-              </div>
-            </div>
-          </form>
-        )}
+        {/* Structured "Thêm khuyến mãi" Top Form (only for adding new entries) */}
+        {formOpen && !editingId && canEdit && renderPromotionForm(false)}
       </div>
 
       {/* Desktop Table & Mobile Vertical Cards */}
@@ -1657,104 +1724,141 @@ export function PromotionsTab({
                   </td>
                 </tr>
               ) : (
-                visibleRows.map((item, idx) => (
-                  <tr key={item.id} className="hover:bg-slate-50/70">
-                    {canDelete && (
-                      <td className="py-3 px-3">
-                        <input
-                          type="checkbox"
-                          checked={selectedIds.has(item.id)}
-                          onChange={(e) => {
-                            setSelectedIds((prev) => {
-                              const next = new Set(prev);
-                              if (e.target.checked) next.add(item.id);
-                              else next.delete(item.id);
-                              return next;
-                            });
-                          }}
-                          className="h-4 w-4 rounded border-slate-300"
-                        />
-                      </td>
-                    )}
-                    <td className="py-3 px-3 font-mono text-xs text-slate-500 tabular-nums">
-                      {(page - 1) * pageSize + idx + 1}
-                    </td>
-                    <td className="py-3 px-3 font-mono text-xs font-bold text-slate-900">
-                      {item.productCode}
-                    </td>
-                    <td className="py-3 px-3 font-mono text-xs text-slate-600">
-                      {item.barcode || '—'}
-                    </td>
-                    <td className="py-3 px-3 text-slate-900 font-medium">
-                      <span>{item.productName}</span>
-                      {item.hasBBadge && (
-                        <span
-                          className="ml-1.5 inline-flex items-center justify-center h-5 min-w-[20px] px-1 rounded bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900 align-middle"
-                          title="Biểu tượng (B)"
-                        >
-                          B
-                        </span>
+                visibleRows.map((item, idx) => {
+                  const isEditingRow = editingId === item.id;
+                  const isBogo = isBuyOneGetOneRate(item.discountRate);
+                  return [
+                    <tr
+                      key={item.id}
+                      className={isEditingRow ? 'bg-blue-50/40' : 'hover:bg-slate-50/70'}
+                    >
+                      {canDelete && (
+                        <td className="py-3 px-3">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.has(item.id)}
+                            onChange={(e) => {
+                              setSelectedIds((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.add(item.id);
+                                else next.delete(item.id);
+                                return next;
+                              });
+                            }}
+                            className="h-4 w-4 rounded border-slate-300"
+                          />
+                        </td>
                       )}
-                    </td>
-                    <td className="py-3 px-3 text-xs text-slate-600">{item.unit}</td>
-                    <td className="py-3 px-3 font-mono text-xs tabular-nums text-slate-800 whitespace-nowrap">
-                      {formatViDate(item.expDate)}
-                    </td>
-                    <td className="py-3 px-3 font-mono text-xs text-right tabular-nums">
-                      {item.quantity}
-                    </td>
-                    <td className="py-3 px-3 font-mono text-xs text-right tabular-nums text-blue-700 font-bold">
-                      {item.discountRate}%
-                    </td>
-                    <td className="py-3 px-3 font-mono text-xs text-right tabular-nums text-slate-500 line-through whitespace-nowrap">
-                      {item.regularPrice.toLocaleString('vi-VN')}
-                    </td>
-                    <td className="py-3 px-3 font-mono text-xs text-right tabular-nums font-bold text-emerald-700 whitespace-nowrap">
-                      {item.promoPrice.toLocaleString('vi-VN')}
-                    </td>
-                    <td className="py-3 px-3 text-xs font-semibold text-slate-800 whitespace-nowrap">
-                      {extractShortStaffName(item.ptCode) || '—'}
-                    </td>
-                    <td className="py-3 px-3 whitespace-nowrap">
-                      <select
-                        value={item.status}
-                        disabled={!canEdit}
-                        onChange={(e) =>
-                          void handleInlineStatusChange(
-                            item,
-                            e.target.value as PromotionItem['status']
-                          )
-                        }
-                        aria-label={`Trạng thái ${item.productCode}`}
-                        className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer disabled:cursor-default ${
-                          item.status === 'active'
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                            : item.status === 'scheduled'
-                              ? 'bg-blue-50 border-blue-200 text-blue-800'
-                              : 'bg-slate-100 border-slate-200 text-slate-600'
+                      <td className="py-3 px-3 font-mono text-xs text-slate-500 tabular-nums">
+                        {(page - 1) * pageSize + idx + 1}
+                      </td>
+                      <td className="py-3 px-3 font-mono text-xs font-bold text-slate-900">
+                        {item.productCode}
+                      </td>
+                      <td className="py-3 px-3 font-mono text-xs text-slate-600">
+                        {item.barcode || '—'}
+                      </td>
+                      <td className="py-3 px-3 text-slate-900 font-medium">
+                        <span>{item.productName}</span>
+                        {item.hasBBadge && (
+                          <span
+                            className="ml-1.5 inline-flex items-center justify-center h-5 min-w-[20px] px-1 rounded bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900 align-middle"
+                            title="Biểu tượng (B)"
+                          >
+                            B
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-xs text-slate-600">{item.unit}</td>
+                      <td className="py-3 px-3 font-mono text-xs tabular-nums text-slate-800 whitespace-nowrap">
+                        {formatViDate(item.expDate)}
+                      </td>
+                      <td className="py-3 px-3 font-mono text-xs text-right tabular-nums">
+                        {item.quantity}
+                      </td>
+                      <td className="py-3 px-3 text-xs text-right whitespace-nowrap">
+                        {isBogo ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">
+                            Mua 1 tặng 1
+                          </span>
+                        ) : (
+                          <span className="font-mono tabular-nums text-blue-700 font-bold">
+                            {item.discountRate}%
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        className={`py-3 px-3 font-mono text-xs text-right tabular-nums text-slate-500 whitespace-nowrap ${
+                          isBogo ? '' : 'line-through'
                         }`}
                       >
-                        <option value="active">Đang áp dụng</option>
-                        {item.status === 'scheduled' && (
-                          <option value="scheduled">Sắp diễn ra</option>
-                        )}
-                        <option value="ended">Đã kết thúc</option>
-                      </select>
-                    </td>
-                    {canEdit && (
-                      <td className="py-3 px-3 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => startEditItem(item)}
-                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-blue-200 bg-blue-50 text-xs font-medium text-blue-700 hover:bg-blue-100 inline-flex items-center gap-1"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                          <span>Sửa</span>
-                        </button>
+                        {item.regularPrice.toLocaleString('vi-VN')}
                       </td>
-                    )}
-                  </tr>
-                ))
+                      <td className="py-3 px-3 font-mono text-xs text-right tabular-nums font-bold text-emerald-700 whitespace-nowrap">
+                        {item.promoPrice.toLocaleString('vi-VN')}
+                      </td>
+                      <td className="py-3 px-3 text-xs font-semibold text-slate-800 whitespace-nowrap">
+                        {extractShortStaffName(item.ptCode) || '—'}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <select
+                          value={item.status}
+                          disabled={!canEdit}
+                          onChange={(e) =>
+                            void handleInlineStatusChange(
+                              item,
+                              e.target.value as PromotionItem['status']
+                            )
+                          }
+                          aria-label={`Trạng thái ${item.productCode}`}
+                          className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer disabled:cursor-default ${
+                            item.status === 'active'
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              : item.status === 'scheduled'
+                                ? 'bg-blue-50 border-blue-200 text-blue-800'
+                                : 'bg-slate-100 border-slate-200 text-slate-600'
+                          }`}
+                        >
+                          <option value="active">Đang áp dụng</option>
+                          {item.status === 'scheduled' && (
+                            <option value="scheduled">Sắp diễn ra</option>
+                          )}
+                          <option value="ended">Đã kết thúc</option>
+                        </select>
+                      </td>
+                      {canEdit && (
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditingRow) resetForm();
+                              else startEditItem(item);
+                            }}
+                            title={isEditingRow ? 'Đóng điều chỉnh' : 'Sửa khuyến mãi tại chỗ'}
+                            className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-medium inline-flex items-center gap-1 ${
+                              isEditingRow
+                                ? 'border-blue-600 bg-blue-600 text-white'
+                                : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                            }`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            <span>{isEditingRow ? 'Đang sửa' : 'Sửa'}</span>
+                          </button>
+                        </td>
+                      )}
+                    </tr>,
+                    isEditingRow && canEdit ? (
+                      <tr key={`${item.id}-inline-edit`}>
+                        <td
+                          colSpan={11 + (canDelete ? 1 : 0) + (canEdit ? 1 : 0) + 1}
+                          className="p-0"
+                        >
+                          {renderPromotionForm(true)}
+                        </td>
+                      </tr>
+                    ) : null,
+                  ];
+                })
               )}
             </tbody>
           </table>
@@ -1771,148 +1875,178 @@ export function PromotionsTab({
               Chưa có sản phẩm khuyến mãi nào.
             </div>
           ) : (
-            visibleRows.map((item, idx) => (
-              <div key={item.id} className="p-4 space-y-2.5 text-[15px]">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                    {canDelete && (
-                      <input
-                        type="checkbox"
-                        checked={selectedIds.has(item.id)}
-                        onChange={(e) => {
-                          setSelectedIds((prev) => {
-                            const next = new Set(prev);
-                            if (e.target.checked) next.add(item.id);
-                            else next.delete(item.id);
-                            return next;
-                          });
-                        }}
-                        className="h-4 w-4 rounded border-slate-300 shrink-0"
-                      />
-                    )}
-                    <span className="font-mono text-xs text-slate-500 tabular-nums">
-                      #{(page - 1) * pageSize + idx + 1}
-                    </span>
-                    <span className="font-mono text-sm font-bold text-blue-700">
-                      {item.productCode}
-                    </span>
-                  </div>
-
-                  <select
-                    value={item.status}
-                    disabled={!canEdit}
-                    onChange={(e) =>
-                      void handleInlineStatusChange(
-                        item,
-                        e.target.value as PromotionItem['status']
-                      )
-                    }
-                    aria-label={`Trạng thái ${item.productCode}`}
-                    className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-bold shrink-0 ${
-                      item.status === 'active'
-                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                        : item.status === 'scheduled'
-                          ? 'bg-blue-50 border-blue-200 text-blue-800'
-                          : 'bg-slate-100 border-slate-200 text-slate-600'
-                    }`}
-                  >
-                    <option value="active">Đang áp dụng</option>
-                    {item.status === 'scheduled' && (
-                      <option value="scheduled">Sắp diễn ra</option>
-                    )}
-                    <option value="ended">Đã kết thúc</option>
-                  </select>
-                </div>
-
-                <div>
-                  <p className="font-bold text-slate-900 leading-snug">
-                    {item.productName}
-                    {item.hasBBadge && (
-                      <span className="ml-1.5 inline-flex items-center justify-center h-5 min-w-[20px] px-1 rounded bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900 align-middle">
-                        B
+            visibleRows.map((item, idx) => {
+              const isEditingRow = editingId === item.id;
+              const isBogo = isBuyOneGetOneRate(item.discountRate);
+              return (
+                <div
+                  key={item.id}
+                  className={`p-4 space-y-2.5 text-[15px] transition-colors ${
+                    isEditingRow ? 'bg-blue-50/40' : ''
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                      {canDelete && (
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.has(item.id)}
+                          onChange={(e) => {
+                            setSelectedIds((prev) => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(item.id);
+                              else next.delete(item.id);
+                              return next;
+                            });
+                          }}
+                          className="h-4 w-4 rounded border-slate-300 shrink-0"
+                        />
+                      )}
+                      <span className="font-mono text-xs text-slate-500 tabular-nums">
+                        #{(page - 1) * pageSize + idx + 1}
                       </span>
-                    )}
-                  </p>
-                  <p className="font-mono text-xs text-slate-500 mt-0.5">
-                    Mã vạch: {item.barcode || '—'}
-                  </p>
-                </div>
+                      <span className="font-mono text-sm font-bold text-blue-700">
+                        {item.productCode}
+                      </span>
+                    </div>
 
-                <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
-                  <div>
-                    <span className="text-slate-500 block">ĐVT</span>
-                    <span className="font-semibold text-slate-900">{item.unit || '—'}</span>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-slate-500 block">SL</span>
-                    <span className="font-mono text-sm font-bold text-slate-900 tabular-nums">
-                      {item.quantity}
-                    </span>
-                  </div>
-                  <div className="pt-1 border-t border-slate-200/70">
-                    <span className="text-slate-500 block">HSD</span>
-                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                      {formatViDate(item.expDate)}
-                    </span>
-                  </div>
-                  <div className="text-right pt-1 border-t border-slate-200/70">
-                    <span className="text-slate-500 block">Tỷ lệ KM</span>
-                    <span className="font-mono font-bold text-blue-700 tabular-nums">
-                      {item.discountRate}%
-                    </span>
-                  </div>
-                  <div className="pt-1 border-t border-slate-200/70">
-                    <span className="text-slate-500 block">Giá bán</span>
-                    <span className="font-mono text-slate-500 line-through tabular-nums">
-                      {item.regularPrice.toLocaleString('vi-VN')} đ
-                    </span>
-                  </div>
-                  <div className="text-right pt-1 border-t border-slate-200/70">
-                    <span className="text-slate-500 block">Giá KM</span>
-                    <span className="font-mono text-sm font-bold text-emerald-700 tabular-nums">
-                      {item.promoPrice.toLocaleString('vi-VN')} đ
-                    </span>
-                  </div>
-                  <div className="pt-1 border-t border-slate-200/70">
-                    <span className="text-slate-500 block">Người PT</span>
-                    <span className="font-semibold text-slate-900">
-                      {extractShortStaffName(item.ptCode) || '—'}
-                    </span>
-                  </div>
-                  <div className="text-right pt-1 border-t border-slate-200/70">
-                    <span className="text-slate-500 block">Trạng thái</span>
-                    <span
-                      className={`font-semibold ${
+                    <select
+                      value={item.status}
+                      disabled={!canEdit}
+                      onChange={(e) =>
+                        void handleInlineStatusChange(
+                          item,
+                          e.target.value as PromotionItem['status']
+                        )
+                      }
+                      aria-label={`Trạng thái ${item.productCode}`}
+                      className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-bold shrink-0 ${
                         item.status === 'active'
-                          ? 'text-emerald-700'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                           : item.status === 'scheduled'
-                            ? 'text-blue-700'
-                            : 'text-slate-600'
+                            ? 'bg-blue-50 border-blue-200 text-blue-800'
+                            : 'bg-slate-100 border-slate-200 text-slate-600'
                       }`}
                     >
-                      {item.status === 'active'
-                        ? 'Đang áp dụng'
-                        : item.status === 'scheduled'
-                          ? 'Sắp diễn ra'
-                          : 'Đã kết thúc'}
-                    </span>
+                      <option value="active">Đang áp dụng</option>
+                      {item.status === 'scheduled' && (
+                        <option value="scheduled">Sắp diễn ra</option>
+                      )}
+                      <option value="ended">Đã kết thúc</option>
+                    </select>
                   </div>
-                </div>
 
-                {canEdit && (
-                  <div className="flex justify-end pt-1">
-                    <button
-                      type="button"
-                      onClick={() => startEditItem(item)}
-                      className="min-h-[38px] px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-xs font-medium text-blue-700 inline-flex items-center gap-1"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                      <span>Điều chỉnh</span>
-                    </button>
+                  <div>
+                    <p className="font-bold text-slate-900 leading-snug">
+                      {item.productName}
+                      {item.hasBBadge && (
+                        <span className="ml-1.5 inline-flex items-center justify-center h-5 min-w-[20px] px-1 rounded bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900 align-middle">
+                          B
+                        </span>
+                      )}
+                    </p>
+                    <p className="font-mono text-xs text-slate-500 mt-0.5">
+                      Mã vạch: {item.barcode || '—'}
+                    </p>
                   </div>
-                )}
-              </div>
-            ))
+
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+                    <div>
+                      <span className="text-slate-500 block">ĐVT</span>
+                      <span className="font-semibold text-slate-900">{item.unit || '—'}</span>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-slate-500 block">SL</span>
+                      <span className="font-mono text-sm font-bold text-slate-900 tabular-nums">
+                        {item.quantity}
+                      </span>
+                    </div>
+                    <div className="pt-1 border-t border-slate-200/70">
+                      <span className="text-slate-500 block">HSD</span>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                        {formatViDate(item.expDate)}
+                      </span>
+                    </div>
+                    <div className="text-right pt-1 border-t border-slate-200/70">
+                      <span className="text-slate-500 block">Tỷ lệ KM</span>
+                      <span
+                        className={`font-bold tabular-nums ${
+                          isBogo ? 'text-amber-700' : 'font-mono text-blue-700'
+                        }`}
+                      >
+                        {formatDiscountRateLabel(item.discountRate)}
+                      </span>
+                    </div>
+                    <div className="pt-1 border-t border-slate-200/70">
+                      <span className="text-slate-500 block">Giá bán</span>
+                      <span
+                        className={`font-mono text-slate-500 tabular-nums ${
+                          isBogo ? '' : 'line-through'
+                        }`}
+                      >
+                        {item.regularPrice.toLocaleString('vi-VN')} đ
+                      </span>
+                    </div>
+                    <div className="text-right pt-1 border-t border-slate-200/70">
+                      <span className="text-slate-500 block">Giá KM</span>
+                      <span className="font-mono text-sm font-bold text-emerald-700 tabular-nums">
+                        {item.promoPrice.toLocaleString('vi-VN')} đ
+                      </span>
+                    </div>
+                    <div className="pt-1 border-t border-slate-200/70">
+                      <span className="text-slate-500 block">Người PT</span>
+                      <span className="font-semibold text-slate-900">
+                        {extractShortStaffName(item.ptCode) || '—'}
+                      </span>
+                    </div>
+                    <div className="text-right pt-1 border-t border-slate-200/70">
+                      <span className="text-slate-500 block">Trạng thái</span>
+                      <span
+                        className={`font-semibold ${
+                          item.status === 'active'
+                            ? 'text-emerald-700'
+                            : item.status === 'scheduled'
+                              ? 'text-blue-700'
+                              : 'text-slate-600'
+                        }`}
+                      >
+                        {item.status === 'active'
+                          ? 'Đang áp dụng'
+                          : item.status === 'scheduled'
+                            ? 'Sắp diễn ra'
+                            : 'Đã kết thúc'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {canEdit && (
+                    <div className="flex justify-end pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isEditingRow) resetForm();
+                          else startEditItem(item);
+                        }}
+                        className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 ${
+                          isEditingRow
+                            ? 'border-blue-600 bg-blue-600 text-white'
+                            : 'border-blue-200 bg-blue-50 text-blue-700'
+                        }`}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span>{isEditingRow ? 'Đóng điều chỉnh' : 'Điều chỉnh'}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {isEditingRow && canEdit && (
+                    <div className="rounded-xl overflow-hidden border border-blue-200">
+                      {renderPromotionForm(true)}
+                    </div>
+                  )}
+                </div>
+              );
+            })
           )}
         </div>
 

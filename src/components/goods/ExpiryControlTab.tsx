@@ -5,12 +5,17 @@ import {
   ChevronUp,
   Download,
   Filter,
+  Maximize2,
+  Minimize2,
   Minus,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
   Trash2,
   Upload,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { appCache, useDebouncedValue } from '../../lib/cache';
 import {
@@ -79,7 +84,21 @@ interface ExpiryAlertInfo {
   label: string;
   subLabel: string;
   cls: string;
+  noticeDiffDays: number | null;
 }
+
+const TABLE_ZOOM_LEVELS = [55, 65, 75, 85, 100, 115, 130] as const;
+type TableZoomLevel = (typeof TABLE_ZOOM_LEVELS)[number];
+
+const TABLE_ZOOM_CLASS: Record<TableZoomLevel, string> = {
+  55: '[zoom:0.55]',
+  65: '[zoom:0.65]',
+  75: '[zoom:0.75]',
+  85: '[zoom:0.85]',
+  100: '[zoom:1]',
+  115: '[zoom:1.15]',
+  130: '[zoom:1.3]',
+};
 
 function normalizeLookupKey(value: string | undefined | null): string {
   return (value || '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -106,25 +125,45 @@ function getExpiryAlertStatus(
   returnPolicy = ''
 ): ExpiryAlertInfo {
   if (!expDate) {
-    return { code: 'ok', label: 'Chưa rõ HSD', subLabel: '', cls: 'text-slate-500' };
+    return {
+      code: 'ok',
+      label: 'Chưa rõ HSD',
+      subLabel: '',
+      cls: 'text-slate-500',
+      noticeDiffDays: null,
+    };
   }
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   const exp = new Date(`${expDate}T00:00:00`);
   if (Number.isNaN(exp.getTime())) {
-    return { code: 'ok', label: 'HSD không hợp lệ', subLabel: '', cls: 'text-slate-500' };
+    return {
+      code: 'ok',
+      label: 'HSD không hợp lệ',
+      subLabel: '',
+      cls: 'text-slate-500',
+      noticeDiffDays: null,
+    };
   }
 
   const diffDays = Math.ceil((exp.getTime() - today.getTime()) / 86_400_000);
   const noticeMonths = extractNoticeMonthsFromPolicy(returnPolicy, warnMonthsBefore);
 
   if (diffDays < 0) {
+    const noticeDiffDays =
+      noticeMonths > 0
+        ? Math.ceil(
+            (exp.getTime() - noticeMonths * 30 * 86_400_000 - today.getTime()) /
+              86_400_000
+          )
+        : diffDays;
     return {
       code: 'expired',
       label: `Đã hết hạn (${Math.abs(diffDays)} ngày)`,
       subLabel:
         noticeMonths > 0 ? `Chính sách NCC báo trước ${noticeMonths} tháng` : '',
       cls: 'text-red-700 font-bold',
+      noticeDiffDays,
     };
   }
 
@@ -139,6 +178,7 @@ function getExpiryAlertStatus(
         label: `Quá hạn báo đổi trả NCC ${Math.abs(noticeDiffDays)} ngày`,
         subLabel: `Hạn báo: ${deadlineLabel} · Còn ${diffDays} ngày hết HSD (CS ${noticeMonths} tháng)`,
         cls: 'text-red-700 font-bold',
+        noticeDiffDays,
       };
     }
     if (noticeDiffDays === 0) {
@@ -147,6 +187,7 @@ function getExpiryAlertStatus(
         label: `Hôm nay hạn báo đổi trả NCC`,
         subLabel: `Hạn báo: ${deadlineLabel} · Còn ${diffDays} ngày hết HSD (CS ${noticeMonths} tháng)`,
         cls: 'text-red-600 font-bold',
+        noticeDiffDays: 0,
       };
     }
     if (noticeDiffDays <= 30) {
@@ -155,6 +196,7 @@ function getExpiryAlertStatus(
         label: `Còn ${noticeDiffDays} ngày báo đổi trả NCC`,
         subLabel: `Hạn báo: ${deadlineLabel} · Còn ${diffDays} ngày hết HSD (CS ${noticeMonths} tháng)`,
         cls: noticeDiffDays <= 14 ? 'text-red-600 font-bold' : 'text-amber-700 font-bold',
+        noticeDiffDays,
       };
     }
     return {
@@ -162,6 +204,7 @@ function getExpiryAlertStatus(
       label: `Còn ${noticeDiffDays} ngày đến hạn báo NCC`,
       subLabel: `Hạn báo: ${deadlineLabel} · Còn ${diffDays} ngày hết HSD (CS ${noticeMonths} tháng)`,
       cls: 'text-emerald-700 font-medium',
+      noticeDiffDays,
     };
   }
 
@@ -171,6 +214,7 @@ function getExpiryAlertStatus(
       label: `Cận hạn (còn ${diffDays} ngày)`,
       subLabel: 'Chưa có mốc báo trước tháng của NCC',
       cls: 'text-amber-700 font-semibold',
+      noticeDiffDays: null,
     };
   }
 
@@ -179,7 +223,18 @@ function getExpiryAlertStatus(
     label: `Còn ${diffDays} ngày hết hạn`,
     subLabel: '',
     cls: 'text-emerald-700',
+    noticeDiffDays: null,
   };
+}
+
+function compareReturnDueRows(a: ExpiryTrackingItem, b: ExpiryTrackingItem): number {
+  const alertA = getExpiryAlertStatus(a.expDate, a.warnMonthsBefore, a.returnPolicy);
+  const alertB = getExpiryAlertStatus(b.expDate, b.warnMonthsBefore, b.returnPolicy);
+  const daysA = alertA.noticeDiffDays ?? Number.MAX_SAFE_INTEGER;
+  const daysB = alertB.noticeDiffDays ?? Number.MAX_SAFE_INTEGER;
+  if (daysA !== daysB) return daysA - daysB;
+  if (a.expDate !== b.expDate) return a.expDate.localeCompare(b.expDate);
+  return a.productCode.localeCompare(b.productCode, 'vi');
 }
 
 function resolveEffectiveItemStatus(item: {
@@ -248,6 +303,8 @@ export function ExpiryControlTab({
   const [note, setNote] = useState('');
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [expandedMobileIds, setExpandedMobileIds] = useState<Set<string>>(new Set());
+  const [tableZoom, setTableZoom] = useState<TableZoomLevel>(100);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [deletingAll, setDeletingAll] = useState(false);
@@ -262,6 +319,9 @@ export function ExpiryControlTab({
   const latestSupplierInputRef = useRef('');
   const codeLookupTimerRef = useRef<number | null>(null);
   const supplierLookupTimerRef = useRef<number | null>(null);
+  const tableCardRef = useRef<HTMLDivElement | null>(null);
+  const zoomIdleTimerRef = useRef<number | null>(null);
+  const zoomLeaveTimerRef = useRef<number | null>(null);
 
   const [exportOrientation, setExportOrientation] =
     useState<ExportOrientation>('landscape');
@@ -272,12 +332,77 @@ export function ExpiryControlTab({
     spec: StructuredExportSpec | null;
   }>({ open: false, mode: 'image', spec: null });
 
+  const clearZoomTimers = useCallback(() => {
+    if (zoomIdleTimerRef.current) {
+      window.clearTimeout(zoomIdleTimerRef.current);
+      zoomIdleTimerRef.current = null;
+    }
+    if (zoomLeaveTimerRef.current) {
+      window.clearTimeout(zoomLeaveTimerRef.current);
+      zoomLeaveTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleZoomIdleReset = useCallback(() => {
+    if (zoomIdleTimerRef.current) {
+      window.clearTimeout(zoomIdleTimerRef.current);
+      zoomIdleTimerRef.current = null;
+    }
+    if (tableZoom === 100 || editingId !== null) return;
+    zoomIdleTimerRef.current = window.setTimeout(() => {
+      setTableZoom(100);
+    }, 12_000);
+  }, [tableZoom, editingId]);
+
+  useEffect(() => {
+    clearZoomTimers();
+    if (tableZoom === 100 || editingId !== null) return;
+
+    scheduleZoomIdleReset();
+
+    const handleDocPointerDown = (e: PointerEvent) => {
+      if (tableCardRef.current && !tableCardRef.current.contains(e.target as Node)) {
+        setTableZoom(100);
+      }
+    };
+    const handleWindowBlur = () => {
+      setTableZoom(100);
+    };
+
+    document.addEventListener('pointerdown', handleDocPointerDown);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      clearZoomTimers();
+      document.removeEventListener('pointerdown', handleDocPointerDown);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [tableZoom, editingId, clearZoomTimers, scheduleZoomIdleReset]);
+
+  const stepTableZoom = (direction: -1 | 1) => {
+    const idx = TABLE_ZOOM_LEVELS.indexOf(tableZoom);
+    const nextIdx = Math.min(
+      TABLE_ZOOM_LEVELS.length - 1,
+      Math.max(0, (idx === -1 ? 4 : idx) + direction)
+    );
+    setTableZoom(TABLE_ZOOM_LEVELS[nextIdx]);
+  };
+
+  const toggleMobileCardExpand = (id: string) => {
+    setExpandedMobileIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   useEffect(() => {
     return () => {
       if (codeLookupTimerRef.current) window.clearTimeout(codeLookupTimerRef.current);
       if (supplierLookupTimerRef.current) window.clearTimeout(supplierLookupTimerRef.current);
+      clearZoomTimers();
     };
-  }, []);
+  }, [clearZoomTimers]);
 
   const loadMasterCaches = useCallback(
     async (forceRefresh = false) => {
@@ -452,6 +577,9 @@ export function ExpiryControlTab({
               getExpiryAlertStatus(r.expDate, r.warnMonthsBefore, r.returnPolicy)
                 .code === alertFilter
           );
+        if (alertFilter === 'return_due') {
+          filtered.sort(compareReturnDueRows);
+        }
         const totalFiltered = filtered.length;
         const maxPage = Math.max(1, Math.ceil(totalFiltered / pageSize));
         const safePage = Math.min(Math.max(1, page), maxPage);
@@ -525,6 +653,7 @@ export function ExpiryControlTab({
     latestSupplierInputRef.current = item.supplierSystemName;
     setLookupStatus('idle');
     setLookupHint('');
+    setFormOpen(false);
     setEditingId(item.id);
     setProductCode(item.productCode);
     setBarcode(item.barcode);
@@ -541,8 +670,6 @@ export function ExpiryControlTab({
     setExpDate(item.expDate);
     setPtCode(extractShortStaffName(item.ptCode) || defaultShortPt);
     setNote(item.note);
-    setFormOpen(true);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const applyCatalogAndPolicyMatch = useCallback(
@@ -718,7 +845,8 @@ export function ExpiryControlTab({
 
   // Auto-resolve if master caches finish loading after form input was already typed
   useEffect(() => {
-    if (!formOpen || !productCode.trim()) return;
+    const isFormActive = formOpen || editingId !== null;
+    if (!isFormActive || !productCode.trim()) return;
     if (productName.trim() && (returnPolicy.trim() || !supplierSystemName.trim())) return;
     const resolved = resolveCatalogAndPolicy(productCode);
     if (resolved) {
@@ -735,6 +863,7 @@ export function ExpiryControlTab({
     }
   }, [
     formOpen,
+    editingId,
     catalogCache,
     policyCache,
     productCode,
@@ -994,6 +1123,9 @@ export function ExpiryControlTab({
                 getExpiryAlertStatus(r.expDate, r.warnMonthsBefore, r.returnPolicy).code ===
                 alertFilter
             );
+      if (alertFilter === 'return_due') {
+        filteredExportRows.sort(compareReturnDueRows);
+      }
 
       if (filteredExportRows.length === 0) {
         onNotify('info', 'Không có dữ liệu hạn sử dụng phù hợp bộ lọc để xuất.');
@@ -1134,6 +1266,325 @@ export function ExpiryControlTab({
   const canShowAnyExport =
     canExport && (canExportImage || canExportPdf || canExportExcel);
 
+  const renderEntryForm = (isInline: boolean) => {
+    const supplierDatalistId = isInline
+      ? 'expiry-supplier-options-inline'
+      : 'expiry-supplier-options-top';
+    return (
+      <form
+        onSubmit={handleSave}
+        onClick={(e) => {
+          if (isInline) e.stopPropagation();
+        }}
+        className={
+          isInline
+            ? 'p-3.5 sm:p-4 space-y-3 bg-blue-50/55 border-y-2 border-blue-300'
+            : 'pt-4 border-t border-slate-200 space-y-3 bg-slate-50/70 -mx-4 px-4 pb-2'
+        }
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-slate-900">
+            {isInline
+              ? `Điều chỉnh tại chỗ: ${productCode || 'Mã hàng'}`
+              : 'Nhập thông tin hàng cận date mới'}
+          </h3>
+          {isInline && (
+            <button
+              type="button"
+              onClick={() => resetForm()}
+              className="text-xs font-medium text-slate-600 hover:text-slate-900 underline"
+            >
+              Hủy chỉnh sửa
+            </button>
+          )}
+        </div>
+
+        {lookupHint && (
+          <div
+            className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
+              lookupStatus === 'found'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : lookupStatus === 'searching'
+                  ? 'border-blue-200 bg-blue-50 text-blue-800'
+                  : 'border-amber-200 bg-amber-50 text-amber-800'
+            }`}
+          >
+            {lookupHint}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Mã hàng / Mã vạch (nhập để tự truy xuất) *
+            </label>
+            <input
+              type="text"
+              required
+              value={productCode}
+              onChange={(e) => lookupMasterByCode(e.target.value)}
+              placeholder="Nhập mã hàng hoặc mã vạch..."
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Mã vạch (từ Danh mục hàng)
+            </label>
+            <input
+              type="text"
+              value={barcode}
+              onChange={(e) => setBarcode(e.target.value)}
+              placeholder="Tự điền theo mã hàng..."
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Tên hàng (từ Danh mục hàng)
+            </label>
+            <input
+              type="text"
+              value={productName}
+              onChange={(e) => setProductName(e.target.value)}
+              placeholder="Tự điền theo mã hàng..."
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+          <div className="grid grid-cols-12 gap-2">
+            <div className="col-span-5">
+              <label className="block text-xs font-medium text-slate-700 mb-1">ĐVT</label>
+              <input
+                type="text"
+                value={unit}
+                onChange={(e) => setUnit(e.target.value)}
+                placeholder="Từ kho..."
+                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+              />
+            </div>
+            <div className="col-span-7">
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Số lượng (0 = Hết)
+              </label>
+              <div className="flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden min-h-[42px]">
+                <button
+                  type="button"
+                  disabled={quantity <= 0}
+                  onClick={() => handleQuantityFormChange(quantity - 1)}
+                  aria-label="Giảm số lượng"
+                  className="h-[40px] w-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-40 border-r border-slate-200 shrink-0"
+                >
+                  <Minus className="h-4 w-4" />
+                </button>
+                <input
+                  type="number"
+                  min={0}
+                  value={quantity}
+                  onChange={(e) => handleQuantityFormChange(Number(e.target.value))}
+                  className="w-full min-w-0 px-2 py-1.5 text-center text-sm font-mono font-bold bg-transparent focus:outline-none tabular-nums"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleQuantityFormChange(quantity + 1)}
+                  aria-label="Tăng số lượng"
+                  className="h-[40px] w-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 border-l border-slate-200 shrink-0"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Trạng thái mã hàng (0 = Hết)
+            </label>
+            <select
+              value={quantity <= 0 ? 'out_of_stock' : itemStatus}
+              onChange={(e) =>
+                setItemStatus(e.target.value as ExpiryTrackingItem['itemStatus'])
+              }
+              disabled={quantity <= 0}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white disabled:bg-slate-100"
+            >
+              <option value="active">Đang KD</option>
+              <option value="out_of_stock">Hết</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Tên NCC HT (từ Danh mục hàng)
+            </label>
+            <input
+              type="text"
+              list={supplierDatalistId}
+              value={supplierSystemName}
+              onChange={(e) => handleSupplierInputChange(e.target.value)}
+              placeholder="Tự điền theo mã hàng..."
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            />
+            <datalist id={supplierDatalistId}>
+              {Array.from(
+                new Set(
+                  [
+                    ...policyCache.map((p) => p.supplierSystemName.trim()),
+                    ...catalogCache.map((c) => c.supplierName.trim()),
+                  ].filter(Boolean)
+                )
+              )
+                .sort((a, b) => a.localeCompare(b, 'vi'))
+                .slice(0, 120)
+                .map((sup) => (
+                  <option key={sup} value={sup} />
+                ))}
+            </datalist>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Chính sách đổi trả NCC (theo Tên NCC HT)
+            </label>
+            <input
+              type="text"
+              value={returnPolicy}
+              onChange={(e) => {
+                const nextPol = e.target.value;
+                setReturnPolicy(nextPol);
+                setWarnMonthsBefore(extractNoticeMonthsFromPolicy(nextPol, warnMonthsBefore));
+              }}
+              placeholder="Tự truy xuất theo Tên NCC HT..."
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Người PT (tên rút gọn phân quyền)
+            </label>
+            {staffOptions.length > 0 ? (
+              <select
+                value={ptCode}
+                onChange={(e) => setPtCode(e.target.value)}
+                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="">-- Chọn người phụ trách --</option>
+                {hasCustomPtOption && (
+                  <option value={ptCode}>{ptCode} (giá trị hiện tại)</option>
+                )}
+                {staffOptions.map((opt) => (
+                  <option key={opt.email || opt.shortName} value={opt.shortName}>
+                    {opt.shortName}
+                    {opt.displayName && opt.displayName !== opt.shortName
+                      ? ` (${opt.displayName})`
+                      : ''}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                value={ptCode}
+                onChange={(e) => setPtCode(e.target.value)}
+                placeholder={defaultShortPt || 'Tên rút gọn PT'}
+                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+              />
+            )}
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Ngày sản xuất</label>
+            <input
+              type="date"
+              value={mfgDate}
+              onChange={(e) => setMfgDate(e.target.value)}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Hạn sử dụng *</label>
+            <input
+              type="date"
+              required
+              value={expDate}
+              onChange={(e) => setExpDate(e.target.value)}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block text-xs font-medium text-slate-700 mb-1">Ghi chú</label>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder="Ghi chú lô hàng..."
+                className="flex-1 min-w-[160px] min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+              />
+              {isInline && (
+                <button
+                  type="button"
+                  onClick={() => resetForm()}
+                  className="min-h-[42px] px-3.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 whitespace-nowrap shrink-0"
+                >
+                  Hủy
+                </button>
+              )}
+              <button
+                type="submit"
+                className="min-h-[42px] px-4 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 whitespace-nowrap shrink-0"
+              >
+                {isInline ? 'Cập nhật' : 'Lưu'}
+              </button>
+            </div>
+          </div>
+        </div>
+        {(expDate || supplierSystemName || returnPolicy) && (
+          <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              {(() => {
+                const previewAlert = getExpiryAlertStatus(
+                  expDate,
+                  warnMonthsBefore,
+                  returnPolicy
+                );
+                const previewPol = lookupPolicyBySupplier(
+                  supplierSystemName,
+                  productName
+                );
+                return (
+                  <>
+                    <p className={previewAlert.cls}>
+                      Xem trước cảnh báo: {previewAlert.label}
+                    </p>
+                    {(previewAlert.subLabel || previewPol?.category) && (
+                      <p className="text-slate-600">
+                        {[
+                          previewAlert.subLabel,
+                          previewPol?.category
+                            ? `Ngành hàng NCC: ${previewPol.category}`
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+            <span
+              className={`px-2 py-0.5 rounded border text-[11px] font-bold ${
+                quantity <= 0 || itemStatus === 'out_of_stock'
+                  ? 'bg-red-50 border-red-200 text-red-700'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+              }`}
+            >
+              {quantity <= 0 || itemStatus === 'out_of_stock'
+                ? 'Trạng thái: Hết'
+                : 'Trạng thái: Đang KD'}
+            </span>
+          </div>
+        )}
+      </form>
+    );
+  };
+
   return (
     <div className="space-y-4">
       {/* Toolbar */}
@@ -1143,8 +1594,10 @@ export function ExpiryControlTab({
             <button
               type="button"
               onClick={() => {
-                if (formOpen && editingId) {
+                if (editingId) {
                   resetForm();
+                  setFormOpen(true);
+                  if (catalogCache.length === 0) void loadMasterCaches(false);
                 } else {
                   setFormOpen((v) => {
                     const nextOpen = !v;
@@ -1162,8 +1615,8 @@ export function ExpiryControlTab({
               className="min-h-[40px] px-3.5 py-2 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 inline-flex items-center gap-1.5"
             >
               <Plus className="h-4 w-4" />
-              <span>{editingId ? 'Đang sửa hàng cận date' : 'Nhập hàng cận date'}</span>
-              {formOpen ? (
+              <span>Nhập hàng cận date</span>
+              {formOpen && !editingId ? (
                 <ChevronUp className="h-3.5 w-3.5" />
               ) : (
                 <ChevronDown className="h-3.5 w-3.5" />
@@ -1308,315 +1761,127 @@ export function ExpiryControlTab({
             >
               <option value="ALL">Mọi cảnh báo HSD</option>
               <option value="expired">Đã hết hạn</option>
-              <option value="return_due">Cảnh báo đổi trả NCC</option>
+              <option value="return_due">Cảnh báo đổi trả NCC (Quá hạn → gần → xa)</option>
               <option value="soon">Cận hạn (≤ 45 ngày)</option>
             </select>
           </div>
         )}
 
-        {/* Collapsible Entry / Edit Form */}
-        {formOpen && (
-          <form
-            onSubmit={handleSave}
-            className="pt-4 border-t border-slate-200 space-y-3 bg-slate-50/70 -mx-4 px-4 pb-2"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-slate-900">
-                {editingId ? 'Điều chỉnh thông tin hàng cận date' : 'Nhập thông tin hàng cận date mới'}
-              </h3>
-              {editingId && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    resetForm();
-                    setFormOpen(false);
-                  }}
-                  className="text-xs font-medium text-slate-600 hover:text-slate-900 underline"
-                >
-                  Hủy chỉnh sửa
-                </button>
-              )}
-            </div>
-
-            {lookupHint && (
-              <div
-                className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
-                  lookupStatus === 'found'
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                    : lookupStatus === 'searching'
-                      ? 'border-blue-200 bg-blue-50 text-blue-800'
-                      : 'border-amber-200 bg-amber-50 text-amber-800'
-                }`}
-              >
-                {lookupHint}
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Mã hàng / Mã vạch (nhập để tự truy xuất) *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={productCode}
-                  onChange={(e) => lookupMasterByCode(e.target.value)}
-                  placeholder="Nhập mã hàng hoặc mã vạch..."
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Mã vạch (từ Danh mục hàng)
-                </label>
-                <input
-                  type="text"
-                  value={barcode}
-                  onChange={(e) => setBarcode(e.target.value)}
-                  placeholder="Tự điền theo mã hàng..."
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Tên hàng (từ Danh mục hàng)
-                </label>
-                <input
-                  type="text"
-                  value={productName}
-                  onChange={(e) => setProductName(e.target.value)}
-                  placeholder="Tự điền theo mã hàng..."
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-              <div className="grid grid-cols-12 gap-2">
-                <div className="col-span-5">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">ĐVT</label>
-                  <input
-                    type="text"
-                    value={unit}
-                    onChange={(e) => setUnit(e.target.value)}
-                    placeholder="Từ kho..."
-                    className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                  />
-                </div>
-                <div className="col-span-7">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Số lượng (0 = Hết)
-                  </label>
-                  <div className="flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden min-h-[42px]">
-                    <button
-                      type="button"
-                      disabled={quantity <= 0}
-                      onClick={() => handleQuantityFormChange(quantity - 1)}
-                      aria-label="Giảm số lượng"
-                      className="h-[40px] w-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-40 border-r border-slate-200 shrink-0"
-                    >
-                      <Minus className="h-4 w-4" />
-                    </button>
-                    <input
-                      type="number"
-                      min={0}
-                      value={quantity}
-                      onChange={(e) => handleQuantityFormChange(Number(e.target.value))}
-                      className="w-full min-w-0 px-2 py-1.5 text-center text-sm font-mono font-bold bg-transparent focus:outline-none tabular-nums"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleQuantityFormChange(quantity + 1)}
-                      aria-label="Tăng số lượng"
-                      className="h-[40px] w-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 border-l border-slate-200 shrink-0"
-                    >
-                      <Plus className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Trạng thái mã hàng (0 = Hết)
-                </label>
-                <select
-                  value={quantity <= 0 ? 'out_of_stock' : itemStatus}
-                  onChange={(e) =>
-                    setItemStatus(e.target.value as ExpiryTrackingItem['itemStatus'])
-                  }
-                  disabled={quantity <= 0}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white disabled:bg-slate-100"
-                >
-                  <option value="active">Đang KD</option>
-                  <option value="out_of_stock">Hết</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Tên NCC HT (từ Danh mục hàng)
-                </label>
-                <input
-                  type="text"
-                  list="expiry-supplier-options"
-                  value={supplierSystemName}
-                  onChange={(e) => handleSupplierInputChange(e.target.value)}
-                  placeholder="Tự điền theo mã hàng..."
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                />
-                <datalist id="expiry-supplier-options">
-                  {Array.from(
-                    new Set(
-                      [
-                        ...policyCache.map((p) => p.supplierSystemName.trim()),
-                        ...catalogCache.map((c) => c.supplierName.trim()),
-                      ].filter(Boolean)
-                    )
-                  )
-                    .sort((a, b) => a.localeCompare(b, 'vi'))
-                    .slice(0, 120)
-                    .map((sup) => (
-                      <option key={sup} value={sup} />
-                    ))}
-                </datalist>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Chính sách đổi trả NCC (theo Tên NCC HT)
-                </label>
-                <input
-                  type="text"
-                  value={returnPolicy}
-                  onChange={(e) => {
-                    const nextPol = e.target.value;
-                    setReturnPolicy(nextPol);
-                    setWarnMonthsBefore(extractNoticeMonthsFromPolicy(nextPol, warnMonthsBefore));
-                  }}
-                  placeholder="Tự truy xuất theo Tên NCC HT..."
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Người PT (tên rút gọn phân quyền)
-                </label>
-                {staffOptions.length > 0 ? (
-                  <select
-                    value={ptCode}
-                    onChange={(e) => setPtCode(e.target.value)}
-                    className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                  >
-                    <option value="">-- Chọn người phụ trách --</option>
-                    {hasCustomPtOption && (
-                      <option value={ptCode}>{ptCode} (giá trị hiện tại)</option>
-                    )}
-                    {staffOptions.map((opt) => (
-                      <option key={opt.email || opt.shortName} value={opt.shortName}>
-                        {opt.shortName}
-                        {opt.displayName && opt.displayName !== opt.shortName
-                          ? ` (${opt.displayName})`
-                          : ''}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    type="text"
-                    value={ptCode}
-                    onChange={(e) => setPtCode(e.target.value)}
-                    placeholder={defaultShortPt || 'Tên rút gọn PT'}
-                    className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                  />
-                )}
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Ngày sản xuất</label>
-                <input
-                  type="date"
-                  value={mfgDate}
-                  onChange={(e) => setMfgDate(e.target.value)}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Hạn sử dụng *</label>
-                <input
-                  type="date"
-                  required
-                  value={expDate}
-                  onChange={(e) => setExpDate(e.target.value)}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-slate-700 mb-1">Ghi chú</label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={note}
-                    onChange={(e) => setNote(e.target.value)}
-                    placeholder="Ghi chú lô hàng..."
-                    className="flex-1 min-w-0 min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                  />
-                  <button
-                    type="submit"
-                    className="min-h-[42px] px-4 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 whitespace-nowrap shrink-0"
-                  >
-                    {editingId ? 'Cập nhật' : 'Lưu'}
-                  </button>
-                </div>
-              </div>
-            </div>
-            {(expDate || supplierSystemName || returnPolicy) && (
-              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
-                <div className="space-y-0.5">
-                  {(() => {
-                    const previewAlert = getExpiryAlertStatus(
-                      expDate,
-                      warnMonthsBefore,
-                      returnPolicy
-                    );
-                    const previewPol = lookupPolicyBySupplier(
-                      supplierSystemName,
-                      productName
-                    );
-                    return (
-                      <>
-                        <p className={previewAlert.cls}>
-                          Xem trước cảnh báo: {previewAlert.label}
-                        </p>
-                        {(previewAlert.subLabel || previewPol?.category) && (
-                          <p className="text-slate-600">
-                            {[
-                              previewAlert.subLabel,
-                              previewPol?.category
-                                ? `Ngành hàng NCC: ${previewPol.category}`
-                                : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' · ')}
-                          </p>
-                        )}
-                      </>
-                    );
-                  })()}
-                </div>
-                <span
-                  className={`px-2 py-0.5 rounded border text-[11px] font-bold ${
-                    quantity <= 0 || itemStatus === 'out_of_stock'
-                      ? 'bg-red-50 border-red-200 text-red-700'
-                      : 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                  }`}
-                >
-                  {quantity <= 0 || itemStatus === 'out_of_stock'
-                    ? 'Trạng thái: Hết'
-                    : 'Trạng thái: Đang KD'}
-                </span>
-              </div>
-            )}
-          </form>
-        )}
+        {/* Collapsible Top Add Form (only for adding new entries) */}
+        {formOpen && !editingId && renderEntryForm(false)}
       </div>
 
       {/* Data Table & Mobile Portrait Cards */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div
+        ref={tableCardRef}
+        onMouseEnter={() => {
+          if (zoomLeaveTimerRef.current) {
+            window.clearTimeout(zoomLeaveTimerRef.current);
+            zoomLeaveTimerRef.current = null;
+          }
+          scheduleZoomIdleReset();
+        }}
+        onMouseLeave={() => {
+          if (tableZoom === 100 || editingId !== null) return;
+          if (zoomLeaveTimerRef.current) window.clearTimeout(zoomLeaveTimerRef.current);
+          zoomLeaveTimerRef.current = window.setTimeout(() => {
+            setTableZoom(100);
+          }, 2200);
+        }}
+        onPointerDown={() => scheduleZoomIdleReset()}
+        onTouchStart={() => scheduleZoomIdleReset()}
+        onWheel={() => scheduleZoomIdleReset()}
+        onKeyDown={() => scheduleZoomIdleReset()}
+        className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+      >
+        {/* Table View & Zoom Bar */}
+        <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            <span className="font-semibold text-slate-800">
+              Hiển thị {visibleRows.length}/{total.toLocaleString('vi-VN')} mã hàng
+            </span>
+            {alertFilter === 'return_due' && (
+              <span className="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 font-medium">
+                Sắp xếp: Quá hạn đổi trả NCC → Báo trước gần tới xa
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {tableZoom !== 100 && (
+              <span className="text-[11px] text-blue-700 font-medium hidden sm:inline">
+                Tự về 100% khi ngừng thao tác
+              </span>
+            )}
+            <div className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden">
+              <button
+                type="button"
+                disabled={tableZoom <= TABLE_ZOOM_LEVELS[0]}
+                onClick={() => stepTableZoom(-1)}
+                title="Thu nhỏ bảng"
+                aria-label="Thu nhỏ bảng"
+                className="h-8 w-8 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-40 border-r border-slate-200"
+              >
+                <ZoomOut className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setTableZoom(100)}
+                title="Đặt lại kích cỡ mặc định 100%"
+                className="h-8 px-2.5 text-xs font-mono font-bold tabular-nums text-slate-800 hover:bg-slate-50"
+              >
+                {tableZoom}%
+              </button>
+              <button
+                type="button"
+                disabled={tableZoom >= TABLE_ZOOM_LEVELS[TABLE_ZOOM_LEVELS.length - 1]}
+                onClick={() => stepTableZoom(1)}
+                title="Phóng to bảng"
+                aria-label="Phóng to bảng"
+                className="h-8 w-8 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-40 border-l border-slate-200"
+              >
+                <ZoomIn className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setTableZoom((z) => (z === 100 ? 65 : 100))}
+              className={`h-8 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 transition-colors ${
+                tableZoom !== 100
+                  ? 'border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+              title={tableZoom === 100 ? 'Thu nhỏ để xem toàn bảng' : 'Trở lại kích cỡ mặc định'}
+            >
+              {tableZoom !== 100 ? (
+                <>
+                  <Minimize2 className="h-3.5 w-3.5" />
+                  <span>Mặc định</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Xem toàn bảng</span>
+                  <span className="sm:hidden">Thu gọn</span>
+                </>
+              )}
+            </button>
+
+            {tableZoom !== 100 && (
+              <button
+                type="button"
+                onClick={() => setTableZoom(100)}
+                aria-label="Khôi phục kích cỡ 100%"
+                title="Khôi phục kích cỡ 100%"
+                className="h-8 w-8 rounded-lg border border-slate-300 bg-white text-slate-600 hover:bg-slate-50 inline-flex items-center justify-center"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
         {canDelete && selectedIds.size > 0 && (
           <div className="px-4 py-2.5 bg-red-50 border-b border-red-200 flex items-center justify-between">
             <span className="text-xs sm:text-sm font-medium text-red-800">
@@ -1634,185 +1899,209 @@ export function ExpiryControlTab({
         )}
 
         {/* Desktop Table */}
-        <div className="hidden md:block overflow-x-auto">
-          <table className="w-full min-w-[1220px] text-left border-collapse text-sm">
-            <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                {canDelete && <th className="py-3 px-3 w-10" />}
-                <th className="py-3 px-2.5 w-12 text-center">STT</th>
-                <th className="py-3 px-3 min-w-[135px]">Tên NCC HT</th>
-                <th className="py-3 px-3 min-w-[140px]">Mã hàng / Mã vạch</th>
-                <th className="py-3 px-3 min-w-[210px]">Tên hàng</th>
-                <th className="py-3 px-2.5 whitespace-nowrap">ĐVT</th>
-                <th className="py-3 px-2.5 text-center whitespace-nowrap">Số lượng</th>
-                <th className="py-3 px-2.5 whitespace-nowrap">Trạng thái</th>
-                <th className="py-3 px-2.5 whitespace-nowrap">NSX</th>
-                <th className="py-3 px-2.5 whitespace-nowrap">HSD</th>
-                <th className="py-3 px-3 min-w-[145px]">Đổi trả SP</th>
-                <th className="py-3 px-3 min-w-[240px]">Cảnh báo &amp; Ghi chú</th>
-                <th className="py-3 px-2.5 whitespace-nowrap">Người PT</th>
-                <th className="py-3 px-3 text-center whitespace-nowrap">Điều chỉnh</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading ? (
-                <tr>
-                  <td colSpan={canDelete ? 14 : 13} className="py-8 text-center text-slate-500">
-                    Đang tải dữ liệu hạn sử dụng...
-                  </td>
+        <div
+          onScroll={() => scheduleZoomIdleReset()}
+          className="hidden md:block overflow-x-auto"
+        >
+          <div className={`${TABLE_ZOOM_CLASS[tableZoom]} transition-all duration-200 origin-top-left`}>
+            <table className="w-full min-w-[1220px] text-left border-collapse text-sm">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                  {canDelete && <th className="py-3 px-3 w-10" />}
+                  <th className="py-3 px-2.5 w-12 text-center">STT</th>
+                  <th className="py-3 px-3 min-w-[135px]">Tên NCC HT</th>
+                  <th className="py-3 px-3 min-w-[140px]">Mã hàng / Mã vạch</th>
+                  <th className="py-3 px-3 min-w-[210px]">Tên hàng</th>
+                  <th className="py-3 px-2.5 whitespace-nowrap">ĐVT</th>
+                  <th className="py-3 px-2.5 text-center whitespace-nowrap">Số lượng</th>
+                  <th className="py-3 px-2.5 whitespace-nowrap">Trạng thái</th>
+                  <th className="py-3 px-2.5 whitespace-nowrap">NSX</th>
+                  <th className="py-3 px-2.5 whitespace-nowrap">HSD</th>
+                  <th className="py-3 px-3 min-w-[145px]">Đổi trả SP</th>
+                  <th className="py-3 px-3 min-w-[240px]">Cảnh báo &amp; Ghi chú</th>
+                  <th className="py-3 px-2.5 whitespace-nowrap">Người PT</th>
+                  <th className="py-3 px-3 text-center whitespace-nowrap">Điều chỉnh</th>
                 </tr>
-              ) : visibleRows.length === 0 ? (
-                <tr>
-                  <td colSpan={canDelete ? 14 : 13} className="py-10 text-center text-slate-500">
-                    Chưa có hàng hóa nào trong bảng kiểm soát hạn sử dụng.
-                  </td>
-                </tr>
-              ) : (
-                visibleRows.map((item, idx) => {
-                  const alert = getExpiryAlertStatus(
-                    item.expDate,
-                    item.warnMonthsBefore,
-                    item.returnPolicy
-                  );
-                  const matchedPol = lookupPolicyBySupplier(
-                    item.supplierSystemName,
-                    item.productName
-                  );
-                  const effStatus = resolveEffectiveItemStatus(item);
-                  const isBusy = updatingRowId === item.id;
-                  const rowHighlight =
-                    alert.code === 'expired'
-                      ? 'bg-red-50/45 hover:bg-red-50/80'
-                      : alert.code === 'return_due'
-                        ? 'bg-amber-50/45 hover:bg-amber-50/80'
-                        : 'hover:bg-slate-50/80';
-                  const expToneCls =
-                    alert.code === 'expired' || alert.code === 'return_due'
-                      ? 'text-red-700'
-                      : alert.code === 'soon'
-                        ? 'text-amber-700'
-                        : 'text-slate-900';
-                  return (
-                    <tr key={item.id} className={rowHighlight}>
-                      {canDelete && (
-                        <td className="py-3 px-3 align-top">
-                          <input
-                            type="checkbox"
-                            checked={selectedIds.has(item.id)}
-                            onChange={(e) => {
-                              setSelectedIds((prev) => {
-                                const next = new Set(prev);
-                                if (e.target.checked) next.add(item.id);
-                                else next.delete(item.id);
-                                return next;
-                              });
-                            }}
-                            className="h-4 w-4 mt-0.5 rounded border-slate-300"
-                          />
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {loading ? (
+                  <tr>
+                    <td colSpan={canDelete ? 14 : 13} className="py-8 text-center text-slate-500">
+                      Đang tải dữ liệu hạn sử dụng...
+                    </td>
+                  </tr>
+                ) : visibleRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={canDelete ? 14 : 13} className="py-10 text-center text-slate-500">
+                      Chưa có hàng hóa nào trong bảng kiểm soát hạn sử dụng.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleRows.map((item, idx) => {
+                    const alert = getExpiryAlertStatus(
+                      item.expDate,
+                      item.warnMonthsBefore,
+                      item.returnPolicy
+                    );
+                    const matchedPol = lookupPolicyBySupplier(
+                      item.supplierSystemName,
+                      item.productName
+                    );
+                    const effStatus = resolveEffectiveItemStatus(item);
+                    const isBusy = updatingRowId === item.id;
+                    const isEditingRow = editingId === item.id;
+                    const rowHighlight = isEditingRow
+                      ? 'bg-blue-50/70'
+                      : alert.code === 'expired'
+                        ? 'bg-red-50/45 hover:bg-red-50/80'
+                        : alert.code === 'return_due'
+                          ? 'bg-amber-50/45 hover:bg-amber-50/80'
+                          : 'hover:bg-slate-50/80';
+                    const expToneCls =
+                      alert.code === 'expired' || alert.code === 'return_due'
+                        ? 'text-red-700'
+                        : alert.code === 'soon'
+                          ? 'text-amber-700'
+                          : 'text-slate-900';
+                    return [
+                      <tr key={item.id} className={rowHighlight}>
+                        {canDelete && (
+                          <td className="py-3 px-3 align-top">
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.has(item.id)}
+                              onChange={(e) => {
+                                setSelectedIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (e.target.checked) next.add(item.id);
+                                  else next.delete(item.id);
+                                  return next;
+                                });
+                              }}
+                              className="h-4 w-4 mt-0.5 rounded border-slate-300"
+                            />
+                          </td>
+                        )}
+                        <td className="py-3 px-2.5 text-center font-mono text-xs text-slate-500 tabular-nums align-top">
+                          {(page - 1) * pageSize + idx + 1}
                         </td>
-                      )}
-                      <td className="py-3 px-2.5 text-center font-mono text-xs text-slate-500 tabular-nums align-top">
-                        {(page - 1) * pageSize + idx + 1}
-                      </td>
-                      <td className="py-3 px-3 text-xs font-semibold text-slate-800 align-top">
-                        {item.supplierSystemName || '—'}
-                      </td>
-                      <td className="py-3 px-3 align-top">
-                        <p className="font-mono text-xs font-bold text-blue-700">
-                          {item.productCode}
-                        </p>
-                        <p className="font-mono text-[11px] text-slate-500 mt-0.5">
-                          MV: {item.barcode || '—'}
-                        </p>
-                      </td>
-                      <td className="py-3 px-3 text-slate-900 font-medium leading-snug align-top">
-                        {item.productName || '—'}
-                      </td>
-                      <td className="py-3 px-2.5 text-xs text-slate-700 whitespace-nowrap align-top">
-                        {item.unit || '—'}
-                      </td>
-                      <td className="py-3 px-2.5 text-center whitespace-nowrap align-top">
-                        <span
-                          className={`inline-flex items-center justify-center min-w-[34px] px-2 py-0.5 rounded-md font-mono text-xs font-bold tabular-nums border ${
-                            item.quantity <= 0
-                              ? 'bg-red-50 border-red-200 text-red-700'
-                              : 'bg-slate-100 border-slate-200 text-slate-900'
-                          }`}
-                        >
-                          {item.quantity}
-                        </span>
-                      </td>
-                      <td className="py-3 px-2.5 whitespace-nowrap align-top">
-                        <select
-                          value={effStatus}
-                          disabled={isBusy || item.quantity <= 0}
-                          onChange={(e) =>
-                            void handleInlineStatusChange(
-                              item,
-                              e.target.value as ExpiryTrackingItem['itemStatus']
-                            )
-                          }
-                          className={`min-h-[30px] px-2 py-0.5 rounded-md border text-xs font-semibold ${
-                            effStatus === 'out_of_stock'
-                              ? 'bg-red-50 border-red-200 text-red-700'
-                              : 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                          }`}
-                        >
-                          <option value="active">Đang KD</option>
-                          <option value="out_of_stock">Hết</option>
-                        </select>
-                      </td>
-                      <td className="py-3 px-2.5 font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap align-top">
-                        {formatViDate(item.mfgDate)}
-                      </td>
-                      <td
-                        className={`py-3 px-2.5 font-mono text-xs font-bold tabular-nums whitespace-nowrap align-top ${expToneCls}`}
-                      >
-                        {formatViDate(item.expDate)}
-                      </td>
-                      <td className="py-3 px-3 text-xs text-slate-700 leading-snug align-top">
-                        {item.returnPolicy || '—'}
-                      </td>
-                      <td className="py-3 px-3 text-xs align-top space-y-0.5">
-                        <p className={alert.cls}>{alert.label}</p>
-                        {alert.subLabel && (
-                          <p className="text-[11px] text-slate-600 leading-snug">{alert.subLabel}</p>
-                        )}
-                        {matchedPol?.category && (
-                          <p className="text-[11px] text-slate-600 leading-snug">
-                            Ngành hàng NCC: {matchedPol.category}
+                        <td className="py-3 px-3 text-xs font-semibold text-slate-800 align-top">
+                          {item.supplierSystemName || '—'}
+                        </td>
+                        <td className="py-3 px-3 align-top">
+                          <p className="font-mono text-xs font-bold text-blue-700">
+                            {item.productCode}
                           </p>
-                        )}
-                        {item.note && (
-                          <p className="text-slate-700 italic leading-snug">
-                            Ghi chú: {item.note}
+                          <p className="font-mono text-[11px] text-slate-500 mt-0.5">
+                            MV: {item.barcode || '—'}
                           </p>
-                        )}
-                      </td>
-                      <td className="py-3 px-2.5 text-xs font-semibold text-slate-800 whitespace-nowrap align-top">
-                        {extractShortStaffName(item.ptCode) || '—'}
-                      </td>
-                      <td className="py-3 px-3 text-center whitespace-nowrap align-top">
-                        <button
-                          type="button"
-                          onClick={() => startEditItem(item)}
-                          title="Điều chỉnh thông tin & số lượng"
-                          aria-label="Điều chỉnh"
-                          className="h-8 w-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center"
+                        </td>
+                        <td className="py-3 px-3 text-slate-900 font-medium leading-snug align-top">
+                          {item.productName || '—'}
+                        </td>
+                        <td className="py-3 px-2.5 text-xs text-slate-700 whitespace-nowrap align-top">
+                          {item.unit || '—'}
+                        </td>
+                        <td className="py-3 px-2.5 text-center whitespace-nowrap align-top">
+                          <span
+                            className={`inline-flex items-center justify-center min-w-[34px] px-2 py-0.5 rounded-md font-mono text-xs font-bold tabular-nums border ${
+                              item.quantity <= 0
+                                ? 'bg-red-50 border-red-200 text-red-700'
+                                : 'bg-slate-100 border-slate-200 text-slate-900'
+                            }`}
+                          >
+                            {item.quantity}
+                          </span>
+                        </td>
+                        <td className="py-3 px-2.5 whitespace-nowrap align-top">
+                          <select
+                            value={effStatus}
+                            disabled={isBusy || item.quantity <= 0}
+                            onChange={(e) =>
+                              void handleInlineStatusChange(
+                                item,
+                                e.target.value as ExpiryTrackingItem['itemStatus']
+                              )
+                            }
+                            className={`min-h-[30px] px-2 py-0.5 rounded-md border text-xs font-semibold ${
+                              effStatus === 'out_of_stock'
+                                ? 'bg-red-50 border-red-200 text-red-700'
+                                : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                            }`}
+                          >
+                            <option value="active">Đang KD</option>
+                            <option value="out_of_stock">Hết</option>
+                          </select>
+                        </td>
+                        <td className="py-3 px-2.5 font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap align-top">
+                          {formatViDate(item.mfgDate)}
+                        </td>
+                        <td
+                          className={`py-3 px-2.5 font-mono text-xs font-bold tabular-nums whitespace-nowrap align-top ${expToneCls}`}
                         >
-                          <Pencil className="h-4 w-4" />
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                          {formatViDate(item.expDate)}
+                        </td>
+                        <td className="py-3 px-3 text-xs text-slate-700 leading-snug align-top">
+                          {item.returnPolicy || '—'}
+                        </td>
+                        <td className="py-3 px-3 text-xs align-top space-y-0.5">
+                          <p className={alert.cls}>{alert.label}</p>
+                          {alert.subLabel && (
+                            <p className="text-[11px] text-slate-600 leading-snug">{alert.subLabel}</p>
+                          )}
+                          {matchedPol?.category && (
+                            <p className="text-[11px] text-slate-600 leading-snug">
+                              Ngành hàng NCC: {matchedPol.category}
+                            </p>
+                          )}
+                          {item.note && (
+                            <p className="text-slate-700 italic leading-snug">
+                              Ghi chú: {item.note}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-3 px-2.5 text-xs font-semibold text-slate-800 whitespace-nowrap align-top">
+                          {extractShortStaffName(item.ptCode) || '—'}
+                        </td>
+                        <td className="py-3 px-3 text-center whitespace-nowrap align-top">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditingRow) resetForm();
+                              else startEditItem(item);
+                            }}
+                            title={isEditingRow ? 'Đóng điều chỉnh' : 'Điều chỉnh thông tin & số lượng'}
+                            aria-label="Điều chỉnh"
+                            className={`h-8 w-8 rounded-lg border inline-flex items-center justify-center ${
+                              isEditingRow
+                                ? 'border-blue-600 bg-blue-600 text-white'
+                                : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                            }`}
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </button>
+                        </td>
+                      </tr>,
+                      isEditingRow ? (
+                        <tr key={`${item.id}-inline-edit`}>
+                          <td colSpan={canDelete ? 14 : 13} className="p-0">
+                            {renderEntryForm(true)}
+                          </td>
+                        </tr>
+                      ) : null,
+                    ];
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
 
-        {/* Mobile Portrait Vertical Cards */}
-        <div className="md:hidden divide-y divide-slate-200">
+        {/* Mobile Portrait Vertical Cards (Compact by default; tap to expand full details) */}
+        <div
+          onScroll={() => scheduleZoomIdleReset()}
+          className={`md:hidden divide-y divide-slate-200 ${TABLE_ZOOM_CLASS[tableZoom]} transition-all duration-200 origin-top-left`}
+        >
           {loading ? (
             <div className="p-6 text-center text-sm text-slate-500">
               Đang tải dữ liệu hạn sử dụng...
@@ -1833,20 +2122,38 @@ export function ExpiryControlTab({
                 item.productName
               );
               const effStatus = resolveEffectiveItemStatus(item);
+              const isExpanded = expandedMobileIds.has(item.id);
+              const isEditingRow = editingId === item.id;
+              const isBusy = updatingRowId === item.id;
               const alertBoxCls =
                 alert.code === 'expired'
                   ? 'border-red-200 bg-red-50/70'
                   : alert.code === 'return_due' || alert.code === 'soon'
                     ? 'border-amber-200 bg-amber-50/70'
                     : 'border-emerald-200 bg-emerald-50/50';
+              const expToneCls =
+                alert.code === 'expired' || alert.code === 'return_due'
+                  ? 'text-red-700'
+                  : alert.code === 'soon'
+                    ? 'text-amber-700'
+                    : 'text-slate-900';
+
               return (
-                <div key={item.id} className="p-4 space-y-2.5 text-[15px]">
+                <div
+                  key={item.id}
+                  onClick={() => toggleMobileCardExpand(item.id)}
+                  className={`p-3.5 space-y-2.5 text-[15px] cursor-pointer transition-colors ${
+                    isEditingRow ? 'bg-blue-50/40' : 'active:bg-slate-50'
+                  }`}
+                >
+                  {/* Top Row: Mã hàng + Điều chỉnh */}
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0 flex-wrap">
                       {canDelete && (
                         <input
                           type="checkbox"
                           checked={selectedIds.has(item.id)}
+                          onClick={(e) => e.stopPropagation()}
                           onChange={(e) => {
                             setSelectedIds((prev) => {
                               const next = new Set(prev);
@@ -1864,93 +2171,144 @@ export function ExpiryControlTab({
                       <span className="font-mono text-sm font-bold text-blue-700">
                         {item.productCode}
                       </span>
+                      <span className="font-mono text-xs text-slate-500">
+                        MV: {item.barcode || '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <span
-                        className={`px-2 py-0.5 rounded border text-xs font-bold ${
-                          effStatus === 'out_of_stock'
-                            ? 'bg-red-50 border-red-200 text-red-700'
-                            : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                        className="h-8 w-8 rounded-lg border border-slate-200 bg-slate-50 text-slate-500 inline-flex items-center justify-center"
+                        aria-hidden="true"
+                      >
+                        {isExpanded ? (
+                          <ChevronUp className="h-4 w-4" />
+                        ) : (
+                          <ChevronDown className="h-4 w-4" />
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isEditingRow) resetForm();
+                          else startEditItem(item);
+                        }}
+                        title={isEditingRow ? 'Đóng điều chỉnh' : 'Điều chỉnh thông tin & số lượng'}
+                        aria-label="Điều chỉnh"
+                        className={`h-8 w-8 rounded-lg border inline-flex items-center justify-center shrink-0 ${
+                          isEditingRow
+                            ? 'border-blue-600 bg-blue-600 text-white'
+                            : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
                         }`}
                       >
-                        {effStatus === 'out_of_stock' ? 'Hết' : 'Đang KD'}
-                      </span>
+                        <Pencil className="h-4 w-4" />
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => startEditItem(item)}
-                      title="Điều chỉnh thông tin & số lượng"
-                      aria-label="Điều chỉnh"
-                      className="h-9 w-9 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center shrink-0"
-                    >
-                      <Pencil className="h-4 w-4" />
-                    </button>
                   </div>
 
-                  <div>
-                    <p className="font-bold text-slate-900 leading-snug">
-                      {item.productName || '—'}
-                    </p>
-                    <p className="font-mono text-xs text-slate-500 mt-0.5">
-                      Mã vạch: {item.barcode || '—'}
-                    </p>
-                  </div>
+                  {/* Tên hàng */}
+                  <p className="font-bold text-slate-900 leading-snug text-sm">
+                    {item.productName || '—'}
+                  </p>
 
-                  <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 space-y-2 text-xs">
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="text-slate-500 shrink-0">Tên NCC HT:</span>
-                      <span className="font-semibold text-slate-900 text-right">
-                        {item.supplierSystemName || '—'}
+                  {/* Compact Summary: Số lượng + HSD */}
+                  <div className="grid grid-cols-2 gap-2 rounded-lg bg-slate-50 border border-slate-200/80 px-3 py-2 text-xs">
+                    <div>
+                      <span className="text-slate-500 block">Số lượng</span>
+                      <span
+                        className={`font-mono text-sm font-bold tabular-nums ${
+                          item.quantity <= 0 ? 'text-red-700' : 'text-slate-900'
+                        }`}
+                      >
+                        {item.quantity}
                       </span>
                     </div>
-                    <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-200/70">
-                      <div>
-                        <span className="text-slate-500 block">ĐVT</span>
-                        <span className="font-semibold text-slate-800">{item.unit || '—'}</span>
-                      </div>
-                      <div className="text-right">
-                        <span className="text-slate-500 block">Số lượng</span>
-                        <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
-                          {item.quantity}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-200/70">
-                      <div>
-                        <span className="text-slate-500 block">NSX</span>
-                        <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                          {formatViDate(item.mfgDate)}
-                        </span>
-                      </div>
-                      <div className="text-right">
-                        <span className="text-slate-500 block">HSD</span>
-                        <span className="font-mono font-bold text-slate-900 tabular-nums">
-                          {formatViDate(item.expDate)}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex items-start justify-between gap-2 pt-1 border-t border-slate-200/70">
-                      <span className="text-slate-500 shrink-0">Đổi trả SP:</span>
-                      <span className="font-medium text-slate-800 text-right">
-                        {item.returnPolicy || '—'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
-                      <span className="text-slate-500">Người PT:</span>
-                      <span className="font-semibold text-slate-900">
-                        {extractShortStaffName(item.ptCode) || '—'}
+                    <div className="text-right">
+                      <span className="text-slate-500 block">HSD</span>
+                      <span className={`font-mono text-sm font-bold tabular-nums ${expToneCls}`}>
+                        {formatViDate(item.expDate)}
                       </span>
                     </div>
                   </div>
 
+                  {/* Compact Cảnh báo & Ghi chú */}
                   <div className={`rounded-xl border px-3 py-2 text-xs space-y-0.5 ${alertBoxCls}`}>
                     <p className={`text-sm ${alert.cls}`}>{alert.label}</p>
-                    {alert.subLabel && <p className="text-slate-700">{alert.subLabel}</p>}
-                    {matchedPol?.category && (
+                    {isExpanded && alert.subLabel && (
+                      <p className="text-slate-700">{alert.subLabel}</p>
+                    )}
+                    {isExpanded && matchedPol?.category && (
                       <p className="text-slate-600">Ngành hàng NCC: {matchedPol.category}</p>
                     )}
                     {item.note && (
                       <p className="text-slate-700 italic">Ghi chú: {item.note}</p>
                     )}
                   </div>
+
+                  {/* Expanded Full Details (shown only when card is tapped) */}
+                  {isExpanded && (
+                    <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Trạng thái:</span>
+                        <select
+                          value={effStatus}
+                          disabled={isBusy || item.quantity <= 0}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) =>
+                            void handleInlineStatusChange(
+                              item,
+                              e.target.value as ExpiryTrackingItem['itemStatus']
+                            )
+                          }
+                          className={`min-h-[30px] px-2 py-0.5 rounded-md border text-xs font-semibold ${
+                            effStatus === 'out_of_stock'
+                              ? 'bg-red-50 border-red-200 text-red-700'
+                              : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          }`}
+                        >
+                          <option value="active">Đang KD</option>
+                          <option value="out_of_stock">Hết</option>
+                        </select>
+                      </div>
+                      <div className="flex items-start justify-between gap-2 pt-1 border-t border-slate-200/70">
+                        <span className="text-slate-500 shrink-0">Tên NCC HT:</span>
+                        <span className="font-semibold text-slate-900 text-right">
+                          {item.supplierSystemName || '—'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-200/70">
+                        <div>
+                          <span className="text-slate-500 block">ĐVT</span>
+                          <span className="font-semibold text-slate-800">{item.unit || '—'}</span>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-slate-500 block">NSX</span>
+                          <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                            {formatViDate(item.mfgDate)}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-2 pt-1 border-t border-slate-200/70">
+                        <span className="text-slate-500 shrink-0">Đổi trả SP:</span>
+                        <span className="font-medium text-slate-800 text-right">
+                          {item.returnPolicy || '—'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
+                        <span className="text-slate-500">Người PT:</span>
+                        <span className="font-semibold text-slate-900">
+                          {extractShortStaffName(item.ptCode) || '—'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Inline Edit Form at Current Mobile Card Position */}
+                  {isEditingRow && (
+                    <div className="rounded-xl overflow-hidden border border-blue-200">
+                      {renderEntryForm(true)}
+                    </div>
+                  )}
                 </div>
               );
             })

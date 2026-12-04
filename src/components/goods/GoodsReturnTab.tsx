@@ -505,6 +505,7 @@ export function GoodsReturnTab({
   };
 
   const startEditRecord = (item: ReturnRecordItem) => {
+    setFormOpen(false);
     setEditingRecord(item);
     setForm({
       ptCode: extractShortStaffName(item.ptCode) || defaultShortPt,
@@ -513,8 +514,6 @@ export function GoodsReturnTab({
       returnMethod: item.returnMethod || 'Thu hồi trực tiếp tại CH',
       reportedDate: item.reportedDate || todayStr,
     });
-    setFormOpen(true);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -922,6 +921,178 @@ export function GoodsReturnTab({
   const canShowAnyExport =
     canExport && (canExportImage || canExportPdf || canExportExcel);
 
+  const renderReturnForm = (isInline: boolean) => {
+    const supListId = isInline
+      ? 'return-supplier-suggestions-inline'
+      : 'return-supplier-suggestions-top';
+    const methodListId = isInline
+      ? 'return-method-suggestions-inline'
+      : 'return-method-suggestions-top';
+    return (
+      <form
+        onSubmit={handleSave}
+        onClick={(e) => {
+          if (isInline) e.stopPropagation();
+        }}
+        className={
+          isInline
+            ? 'p-3.5 sm:p-4 space-y-3 bg-blue-50/55 border-y-2 border-blue-300'
+            : 'pt-4 border-t border-slate-200 bg-slate-50/70 -mx-4 px-4 pb-2 space-y-3'
+        }
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-slate-900">
+            {isInline && editingRecord
+              ? `Điều chỉnh tại chỗ (${editingRecord.supplierSystemName})`
+              : 'Thông tin phiếu báo đổi trả hàng hóa mới'}
+          </h3>
+          <button
+            type="button"
+            onClick={() => {
+              resetForm();
+              setFormOpen(false);
+            }}
+            className="text-xs font-medium text-slate-500 hover:text-slate-800 underline"
+          >
+            {isInline ? 'Hủy chỉnh sửa' : 'Thu gọn'}
+          </button>
+        </div>
+
+        {form.supplierSystemName.trim() && (
+          <div
+            className={`rounded-lg border px-3 py-1.5 text-xs ${
+              formMatchedPolicy
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-slate-200 bg-white text-slate-600'
+            }`}
+          >
+            <span className="font-semibold">Chính sách đổi trả NCC: </span>
+            <span>
+              {formMatchedPolicy || 'Chưa có chính sách cho Tên NCC HT này trong Kho dữ liệu'}
+            </span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+          <div className="lg:col-span-2">
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Tên nhà cung cấp hệ thống (Tên NCC HT) *
+            </label>
+            <input
+              type="text"
+              required
+              list={supListId}
+              placeholder="Nhập hoặc chọn Tên NCC HT..."
+              value={form.supplierSystemName}
+              onChange={(e) =>
+                setForm((p) => ({ ...p, supplierSystemName: e.target.value }))
+              }
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            />
+            <datalist id={supListId}>
+              {supplierSuggestions.map((s) => (
+                <option key={s} value={s} />
+              ))}
+            </datalist>
+          </div>
+
+          <div className="lg:col-span-2">
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Hàng đổi trả (tên hàng / số lượng / HSD) * (Enter để xuống dòng)
+            </label>
+            <textarea
+              rows={3}
+              required
+              placeholder={'VD: Canxi D3 x 5 hộp (HSD 08/2026)\nVitamin C x 2 hộp (HSD 09/2026)'}
+              value={form.productSummary}
+              onChange={(e) => setForm((p) => ({ ...p, productSummary: e.target.value }))}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white leading-snug resize-y"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Người PT phụ trách
+            </label>
+            {staffOptions.length > 0 ? (
+              <select
+                value={form.ptCode}
+                onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
+                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="">-- Chọn PT --</option>
+                {staffOptions.map((opt) => (
+                  <option key={opt.email || opt.shortName} value={opt.shortName}>
+                    {opt.shortName}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                placeholder="Tên rút gọn PT"
+                value={form.ptCode}
+                onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
+                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+              />
+            )}
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Ngày báo đổi trả
+            </label>
+            <input
+              type="date"
+              value={form.reportedDate}
+              onChange={(e) => setForm((p) => ({ ...p, reportedDate: e.target.value }))}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+            />
+          </div>
+
+          <div className="sm:col-span-2 lg:col-span-4">
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Hình thức đổi trả
+            </label>
+            <input
+              type="text"
+              list={methodListId}
+              placeholder="VD: Thu hồi trực tiếp tại CH / Đổi hàng mới / Trừ công nợ"
+              value={form.returnMethod}
+              onChange={(e) => setForm((p) => ({ ...p, returnMethod: e.target.value }))}
+              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+            />
+            <datalist id={methodListId}>
+              <option value="Thu hồi trực tiếp tại CH" />
+              <option value="Đổi hàng date mới 1:1" />
+              <option value="Trừ công nợ hóa đơn sau" />
+              <option value="Gửi chuyển phát về NCC" />
+            </datalist>
+          </div>
+
+          <div className="sm:col-span-2 flex items-end justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                resetForm();
+                setFormOpen(false);
+              }}
+              className="min-h-[42px] px-4 rounded-lg border border-slate-300 bg-white text-sm text-slate-700 hover:bg-slate-50"
+            >
+              {isInline ? 'Hủy' : 'Đóng'}
+            </button>
+            <button
+              type="submit"
+              className="min-h-[42px] px-5 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 whitespace-nowrap"
+            >
+              {editingRecord ? 'Cập nhật phiếu' : 'Lưu phiếu đổi trả'}
+            </button>
+          </div>
+        </div>
+      </form>
+    );
+  };
+
   return (
     <div className="space-y-4">
       {/* Top Realtime Status Banner */}
@@ -1044,8 +1215,9 @@ export function GoodsReturnTab({
             <button
               type="button"
               onClick={() => {
-                if (formOpen && editingRecord) {
+                if (editingRecord) {
                   resetForm();
+                  setFormOpen(true);
                 } else {
                   resetForm();
                   setFormOpen((v) => !v);
@@ -1054,7 +1226,7 @@ export function GoodsReturnTab({
               className="min-h-[40px] px-3.5 py-2 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 inline-flex items-center gap-1.5"
             >
               <Plus className="h-4 w-4" />
-              <span>{editingRecord ? 'Đang chỉnh sửa phiếu' : 'Báo đổi trả mới'}</span>
+              <span>Báo đổi trả mới</span>
             </button>
 
             <select
@@ -1449,163 +1621,8 @@ export function GoodsReturnTab({
           </div>
         )}
 
-        {/* Structured, easy-to-read "Báo đổi trả mới / Điều chỉnh" form */}
-        {formOpen && (
-          <form
-            onSubmit={handleSave}
-            className="pt-4 border-t border-slate-200 bg-slate-50/70 -mx-4 px-4 pb-2 space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900">
-                {editingRecord
-                  ? `Điều chỉnh phiếu đổi trả (${editingRecord.supplierSystemName})`
-                  : 'Thông tin phiếu báo đổi trả hàng hóa mới'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => {
-                  resetForm();
-                  setFormOpen(false);
-                }}
-                className="text-xs font-medium text-slate-500 hover:text-slate-800"
-              >
-                {editingRecord ? 'Hủy chỉnh sửa' : 'Thu gọn'}
-              </button>
-            </div>
-
-            {form.supplierSystemName.trim() && (
-              <div
-                className={`rounded-lg border px-3 py-1.5 text-xs ${
-                  formMatchedPolicy
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                    : 'border-slate-200 bg-white text-slate-600'
-                }`}
-              >
-                <span className="font-semibold">Chính sách đổi trả NCC: </span>
-                <span>
-                  {formMatchedPolicy || 'Chưa có chính sách cho Tên NCC HT này trong Kho dữ liệu'}
-                </span>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
-              <div className="lg:col-span-2">
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Tên nhà cung cấp hệ thống (Tên NCC HT) *
-                </label>
-                <input
-                  type="text"
-                  required
-                  list="return-supplier-suggestions"
-                  placeholder="Nhập hoặc chọn Tên NCC HT..."
-                  value={form.supplierSystemName}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, supplierSystemName: e.target.value }))
-                  }
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                />
-                <datalist id="return-supplier-suggestions">
-                  {supplierSuggestions.map((s) => (
-                    <option key={s} value={s} />
-                  ))}
-                </datalist>
-              </div>
-
-              <div className="lg:col-span-2">
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Hàng đổi trả (tên hàng / số lượng / HSD) * (Enter để xuống dòng)
-                </label>
-                <textarea
-                  rows={3}
-                  required
-                  placeholder={'VD: Canxi D3 x 5 hộp (HSD 08/2026)\nVitamin C x 2 hộp (HSD 09/2026)'}
-                  value={form.productSummary}
-                  onChange={(e) => setForm((p) => ({ ...p, productSummary: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white leading-snug resize-y"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Người PT phụ trách
-                </label>
-                {staffOptions.length > 0 ? (
-                  <select
-                    value={form.ptCode}
-                    onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
-                    className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                  >
-                    <option value="">-- Chọn PT --</option>
-                    {staffOptions.map((opt) => (
-                      <option key={opt.email || opt.shortName} value={opt.shortName}>
-                        {opt.shortName}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    type="text"
-                    placeholder="Tên rút gọn PT"
-                    value={form.ptCode}
-                    onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
-                    className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                  />
-                )}
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Ngày báo đổi trả
-                </label>
-                <input
-                  type="date"
-                  value={form.reportedDate}
-                  onChange={(e) => setForm((p) => ({ ...p, reportedDate: e.target.value }))}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-
-              <div className="sm:col-span-2 lg:col-span-4">
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Hình thức đổi trả
-                </label>
-                <input
-                  type="text"
-                  list="return-method-suggestions"
-                  placeholder="VD: Thu hồi trực tiếp tại CH / Đổi hàng mới / Trừ công nợ"
-                  value={form.returnMethod}
-                  onChange={(e) => setForm((p) => ({ ...p, returnMethod: e.target.value }))}
-                  className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-                />
-                <datalist id="return-method-suggestions">
-                  <option value="Thu hồi trực tiếp tại CH" />
-                  <option value="Đổi hàng date mới 1:1" />
-                  <option value="Trừ công nợ hóa đơn sau" />
-                  <option value="Gửi chuyển phát về NCC" />
-                </datalist>
-              </div>
-
-              <div className="sm:col-span-2 flex items-end justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    resetForm();
-                    setFormOpen(false);
-                  }}
-                  className="min-h-[42px] px-4 rounded-lg border border-slate-300 bg-white text-sm text-slate-700 hover:bg-slate-50"
-                >
-                  Đóng
-                </button>
-                <button
-                  type="submit"
-                  className="min-h-[42px] px-5 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 whitespace-nowrap"
-                >
-                  {editingRecord ? 'Cập nhật phiếu' : 'Lưu phiếu đổi trả'}
-                </button>
-              </div>
-            </div>
-          </form>
-        )}
+        {/* Top Add Form (only for creating new return records) */}
+        {formOpen && !editingRecord && renderReturnForm(false)}
       </div>
 
       {/* Desktop Table & Mobile Vertical Cards */}
@@ -1660,8 +1677,14 @@ export function GoodsReturnTab({
                 visibleRows.map((item, idx) => {
                   const openUpward =
                     visibleRows.length > 2 && idx >= visibleRows.length - 2;
-                  return (
-                    <tr key={item.id} className="hover:bg-slate-50/80 transition-colors">
+                  const isEditingRow = editingRecord?.id === item.id;
+                  return [
+                    <tr
+                      key={item.id}
+                      className={`transition-colors ${
+                        isEditingRow ? 'bg-blue-50/40' : 'hover:bg-slate-50/80'
+                      }`}
+                    >
                       <td className="py-2.5 px-3 border-b border-r border-black/25 font-mono text-xs text-slate-600 tabular-nums text-center">
                         {(page - 1) * pageSize + idx + 1}
                       </td>
@@ -1748,10 +1771,17 @@ export function GoodsReturnTab({
                         <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => startEditRecord(item)}
-                            title="Điều chỉnh phiếu đổi trả"
+                            onClick={() => {
+                              if (isEditingRow) resetForm();
+                              else startEditRecord(item);
+                            }}
+                            title={isEditingRow ? 'Đóng điều chỉnh' : 'Điều chỉnh phiếu đổi trả'}
                             aria-label="Điều chỉnh"
-                            className="h-8 w-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center"
+                            className={`h-8 w-8 rounded-lg border inline-flex items-center justify-center ${
+                              isEditingRow
+                                ? 'border-blue-600 bg-blue-600 text-white'
+                                : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                            }`}
                           >
                             <Pencil className="h-4 w-4" />
                           </button>
@@ -1767,8 +1797,15 @@ export function GoodsReturnTab({
                           )}
                         </div>
                       </td>
-                    </tr>
-                  );
+                    </tr>,
+                    isEditingRow ? (
+                      <tr key={`${item.id}-inline-edit`}>
+                        <td colSpan={9} className="p-0 border-b border-black/25">
+                          {renderReturnForm(true)}
+                        </td>
+                      </tr>
+                    ) : null,
+                  ];
                 })
               )}
             </tbody>
@@ -1786,8 +1823,14 @@ export function GoodsReturnTab({
           ) : (
             visibleRows.map((item, idx) => {
               const policyExpanded = expandedMobilePolicyIds.has(item.id);
+              const isEditingRow = editingRecord?.id === item.id;
               return (
-                <div key={item.id} className="p-4 space-y-2.5 text-[15px]">
+                <div
+                  key={item.id}
+                  className={`p-4 space-y-2.5 text-[15px] transition-colors ${
+                    isEditingRow ? 'bg-blue-50/40' : ''
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <span className="font-mono text-xs text-slate-500 mr-2 tabular-nums">
@@ -1798,10 +1841,17 @@ export function GoodsReturnTab({
                     <div className="inline-flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => startEditRecord(item)}
-                        title="Điều chỉnh phiếu đổi trả"
+                        onClick={() => {
+                          if (isEditingRow) resetForm();
+                          else startEditRecord(item);
+                        }}
+                        title={isEditingRow ? 'Đóng điều chỉnh' : 'Điều chỉnh phiếu đổi trả'}
                         aria-label="Điều chỉnh"
-                        className="h-8 w-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 inline-flex items-center justify-center"
+                        className={`h-8 w-8 rounded-lg border inline-flex items-center justify-center ${
+                          isEditingRow
+                            ? 'border-blue-600 bg-blue-600 text-white'
+                            : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                        }`}
                       >
                         <Pencil className="h-4 w-4" />
                       </button>
@@ -1900,6 +1950,12 @@ export function GoodsReturnTab({
                       </div>
                     )}
                   </div>
+
+                  {isEditingRow && (
+                    <div className="rounded-xl overflow-hidden border border-blue-200">
+                      {renderReturnForm(true)}
+                    </div>
+                  )}
                 </div>
               );
             })

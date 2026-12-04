@@ -3627,7 +3627,10 @@ export async function deleteReturnRecords(
 function mapPromotion(r: Record<string, unknown>): PromotionItem {
   const regularPrice = Number(r.regular_price || 0);
   const discountRate = Number(r.discount_rate || 0);
-  const computed = Math.round(regularPrice * (1 - discountRate / 100));
+  const computed =
+    discountRate <= 0
+      ? Math.round(regularPrice)
+      : Math.round(regularPrice * (1 - discountRate / 100));
   return {
     id: String(r.id),
     productCode: String(r.product_code),
