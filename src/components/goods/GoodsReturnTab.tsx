@@ -188,6 +188,19 @@ interface ReturnSyncPreview {
   duplicates: ReturnDuplicateWarningItem[];
 }
 
+const RETURNS_SYNC_TIME_STORAGE_KEY = 'tpcn_returns_manual_sync_at';
+
+function loadSavedSyncTime(key: string): Date | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? null : d;
+  } catch {
+    return null;
+  }
+}
+
 export function GoodsReturnTab({
   client,
   user,
@@ -216,7 +229,9 @@ export function GoodsReturnTab({
   const [returnSyncPreview, setReturnSyncPreview] = useState<ReturnSyncPreview | null>(null);
   const [showDuplicatesList, setShowDuplicatesList] = useState(false);
   const [realtimeRefreshing, setRealtimeRefreshing] = useState(false);
-  const [lastRealtimeSyncedAt, setLastRealtimeSyncedAt] = useState<Date>(() => new Date());
+  const [lastRealtimeSyncedAt, setLastRealtimeSyncedAt] = useState<Date | null>(() =>
+    loadSavedSyncTime(RETURNS_SYNC_TIME_STORAGE_KEY)
+  );
 
   const [stats, setStats] = useState<ReturnSummaryStats | null>(null);
   const [staffOptions, setStaffOptions] = useState<AuthorizedStaffOption[]>([]);
@@ -423,7 +438,6 @@ export function GoodsReturnTab({
     else {
       setRows(res.rows);
       setTotal(res.total);
-      setLastRealtimeSyncedAt(new Date());
       if (res.clampedPage && res.clampedPage !== page) {
         setPage(res.clampedPage);
       }
@@ -452,6 +466,11 @@ export function GoodsReturnTab({
     setRealtimeRefreshing(true);
     await Promise.all([loadRows(), loadAuxOptions(true)]);
     setLastRealtimeSyncedAt(clickedAt);
+    try {
+      localStorage.setItem(RETURNS_SYNC_TIME_STORAGE_KEY, clickedAt.toISOString());
+    } catch {
+      // Ignore storage errors
+    }
     setRealtimeRefreshing(false);
     onNotify(
       'success',
@@ -465,7 +484,6 @@ export function GoodsReturnTab({
       void fetchReturnFilterOptions(client).then(setTableFilterOptions);
       void fetchReturnSummaryStats(client).then(setStats);
     }
-    setLastRealtimeSyncedAt(new Date());
   });
 
   useScopedRealtime(client, Boolean(client), ['supplier_policies'], () => {
@@ -473,7 +491,6 @@ export function GoodsReturnTab({
     if (client) {
       void fetchAllPoliciesForCache(client).then(setPolicyCache);
     }
-    setLastRealtimeSyncedAt(new Date());
   });
 
   const visibleRows = useMemo(
@@ -1100,10 +1117,16 @@ export function GoodsReturnTab({
         <div className="flex items-center gap-2 min-w-0">
           <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 shrink-0 animate-pulse" />
           <p className="text-xs sm:text-sm font-medium text-emerald-950">
-            Đã cập nhật đổi trả hàng hoá theo thời gian thực lúc{' '}
-            <span className="font-mono font-bold tabular-nums text-emerald-800">
-              {formatRealtimeStamp(lastRealtimeSyncedAt)}
-            </span>
+            {lastRealtimeSyncedAt ? (
+              <>
+                Đã cập nhật đổi trả hàng hoá theo thời gian thực lúc{' '}
+                <span className="font-mono font-bold tabular-nums text-emerald-800">
+                  {formatRealtimeStamp(lastRealtimeSyncedAt)}
+                </span>
+              </>
+            ) : (
+              'Nhấn "Cập nhật ngay" để cập nhật đổi trả hàng hoá theo thời gian thực.'
+            )}
           </p>
         </div>
         <button

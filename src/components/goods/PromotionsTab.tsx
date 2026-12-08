@@ -3,6 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   CalendarCheck,
   CheckCircle2,
+  ChevronDown,
   Download,
   Pencil,
   Plus,
@@ -87,6 +88,60 @@ function normalizePromoLookupKey(val: string | undefined | null): string {
   return (val || '').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
+function normalizeAccentedLower(val: string | undefined | null): string {
+  return (val || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function normalizeSearchFold(val: string | undefined | null): string {
+  return (val || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ');
+}
+
+function splitWords(val: string): string[] {
+  return val.split(' ').filter(Boolean);
+}
+
+function dedupePromotionsById(items: PromotionItem[]): PromotionItem[] {
+  const seen = new Set<string>();
+  const unique: PromotionItem[] = [];
+  for (const item of items) {
+    if (!item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    unique.push(item);
+  }
+  return unique;
+}
+
+interface PtSuggestionOption {
+  shortName: string;
+  shortAccented: string;
+  shortFold: string;
+  displayNames: string[];
+  wordsFold: string[];
+  wordsAccented: string[];
+}
+
+function matchesPtSuggestion(opt: PtSuggestionOption, query: string): boolean {
+  const qFold = normalizeSearchFold(query);
+  if (!qFold) return true;
+  const qAccented = normalizeAccentedLower(query);
+  const hasDiacritics = qAccented !== qFold;
+  const qTokens = splitWords(qFold);
+  if (!qTokens.every((qt) => opt.wordsFold.some((w) => w.startsWith(qt)))) {
+    return false;
+  }
+  if (hasDiacritics) {
+    const accTokens = splitWords(qAccented);
+    return accTokens.every((at) => opt.wordsAccented.some((w) => w.startsWith(at)));
+  }
+  return true;
+}
+
 function formatRealtimeStamp(date: Date): string {
   const hh = String(date.getHours()).padStart(2, '0');
   const mm = String(date.getMinutes()).padStart(2, '0');
@@ -121,6 +176,19 @@ interface PromoSyncPreview {
   skippedCount: number;
 }
 
+const PROMOS_SYNC_TIME_STORAGE_KEY = 'tpcn_promotions_manual_sync_at';
+
+function loadSavedPromoSyncTime(): Date | null {
+  try {
+    const raw = localStorage.getItem(PROMOS_SYNC_TIME_STORAGE_KEY);
+    if (!raw) return null;
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? null : d;
+  } catch {
+    return null;
+  }
+}
+
 export function PromotionsTab({
   client,
   user,
@@ -149,6 +217,10 @@ export function PromotionsTab({
 
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 380);
+  const [ptFilter, setPtFilter] = useState('');
+  const debouncedPt = useDebouncedValue(ptFilter, 260);
+  const [ptComboOpen, setPtComboOpen] = useState(false);
+  const ptComboRef = useRef<HTMLDivElement | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'active' | 'scheduled' | 'ended'>('active');
   const [bBadgeFilter, setBBadgeFilter] = useState<'ALL' | 'YES' | 'NO'>('ALL');
 
@@ -186,7 +258,20 @@ export function PromotionsTab({
   const [deletingAll, setDeletingAll] = useState(false);
   const [promoStats, setPromoStats] = useState<PromotionSummaryStats | null>(null);
   const [realtimeRefreshing, setRealtimeRefreshing] = useState(false);
-  const [lastRealtimeSyncedAt, setLastRealtimeSyncedAt] = useState<Date>(() => new Date());
+  const [lastRealtimeSyncedAt, setLastRealtimeSyncedAt] = useState<Date | null>(() =>
+    loadSavedPromoSyncTime()
+  );
+
+  // Close Người PT suggestion dropdown on outside click
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (ptComboRef.current && !ptComboRef.current.contains(e.target as Node)) {
+        setPtComboOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, []);
 
   // Idle auto-reset filters ONLY when user is NOT actively typing/interacting
   const lastInteractionRef = useRef<number>(Date.now());
@@ -197,19 +282,23 @@ export function PromotionsTab({
   useEffect(() => {
     if (!autoResetIdle) return;
     const hasFilter =
-      search.trim() !== '' || statusFilter !== 'active' || bBadgeFilter !== 'ALL';
+      search.trim() !== '' ||
+      ptFilter.trim() !== '' ||
+      statusFilter !== 'active' ||
+      bBadgeFilter !== 'ALL';
     if (!hasFilter) return;
 
     const timer = window.setInterval(() => {
       if (Date.now() - lastInteractionRef.current > 60_000) {
         setSearch('');
+        setPtFilter('');
         setStatusFilter('active');
         setBBadgeFilter('ALL');
         setPage(1);
       }
     }, 10_000);
     return () => window.clearInterval(timer);
-  }, [autoResetIdle, search, statusFilter, bBadgeFilter]);
+  }, [autoResetIdle, search, ptFilter, statusFilter, bBadgeFilter]);
 
   const latestCodeInputRef = useRef('');
   const codeLookupTimerRef = useRef<number | null>(null);
@@ -275,14 +364,153 @@ export function PromotionsTab({
     [rows, resolveLivePromotionRow]
   );
 
-  const staffNameOptions = useMemo(() => {
-    const uniq = new Set<string>();
-    if (defaultShortPt) uniq.add(defaultShortPt);
+  // Deduplicated shortened-name suggestions derived strictly from authorized users
+  const ptSuggestionOptions = useMemo<PtSuggestionOption[]>(() => {
+    const grouped = new Map<
+      string,
+      { shortName: string; shortAccented: string; shortFold: string; displayNames: Set<string> }
+    >();
+
+    const register = (rawShort: string, rawDisplay?: string) => {
+      const cleanShort = (extractShortStaffName(rawShort) || rawShort).trim().replace(/\s+/g, ' ');
+      const shortAccented = normalizeAccentedLower(cleanShort);
+      const shortFold = normalizeSearchFold(cleanShort);
+      if (!shortAccented || !shortFold) return;
+
+      let entry = grouped.get(shortAccented);
+      if (!entry) {
+        entry = {
+          shortName: cleanShort,
+          shortAccented,
+          shortFold,
+          displayNames: new Set(),
+        };
+        grouped.set(shortAccented, entry);
+      }
+      const cleanDisplay = (rawDisplay || '').trim().replace(/\s+/g, ' ');
+      if (cleanDisplay && normalizeAccentedLower(cleanDisplay) !== shortAccented) {
+        entry.displayNames.add(cleanDisplay);
+      }
+    };
+
     for (const s of staffOptions) {
-      if (s.shortName) uniq.add(s.shortName);
+      register(s.shortName, s.displayName);
     }
-    return Array.from(uniq).sort((a, b) => a.localeCompare(b, 'vi'));
-  }, [staffOptions, defaultShortPt]);
+    const userEmailNorm = user.email.trim().toLowerCase();
+    const userIncluded = staffOptions.some(
+      (s) => s.email.trim().toLowerCase() === userEmailNorm
+    );
+    if (!userIncluded && defaultShortPt) {
+      register(defaultShortPt, user.displayName);
+    }
+
+    return Array.from(grouped.values())
+      .map((entry) => {
+        const displayNames = Array.from(entry.displayNames).sort((a, b) =>
+          a.localeCompare(b, 'vi')
+        );
+        const combined = [entry.shortName, ...displayNames].join(' ');
+        return {
+          shortName: entry.shortName,
+          shortAccented: entry.shortAccented,
+          shortFold: entry.shortFold,
+          displayNames,
+          wordsFold: splitWords(normalizeSearchFold(combined)),
+          wordsAccented: splitWords(normalizeAccentedLower(combined)),
+        };
+      })
+      .sort((a, b) => a.shortName.localeCompare(b.shortName, 'vi'));
+  }, [staffOptions, defaultShortPt, user.email, user.displayName]);
+
+  const staffNameOptions = useMemo(
+    () => ptSuggestionOptions.map((opt) => opt.shortName),
+    [ptSuggestionOptions]
+  );
+
+  const filteredPtSuggestions = useMemo(() => {
+    if (!ptFilter.trim()) return ptSuggestionOptions;
+    return ptSuggestionOptions.filter((opt) => matchesPtSuggestion(opt, ptFilter));
+  }, [ptSuggestionOptions, ptFilter]);
+
+  const ptMatchMeta = useMemo(() => {
+    const byAccented = new Map<string, PtSuggestionOption>();
+    const byFold = new Map<string, PtSuggestionOption[]>();
+    const byDisplayNameFold = new Map<string, PtSuggestionOption>();
+
+    for (const opt of ptSuggestionOptions) {
+      byAccented.set(opt.shortAccented, opt);
+      const list = byFold.get(opt.shortFold) || [];
+      list.push(opt);
+      byFold.set(opt.shortFold, list);
+      for (const dn of opt.displayNames) {
+        const dnFold = normalizeSearchFold(dn);
+        if (dnFold && !byDisplayNameFold.has(dnFold)) {
+          byDisplayNameFold.set(dnFold, opt);
+        }
+      }
+    }
+    return { byAccented, byFold, byDisplayNameFold };
+  }, [ptSuggestionOptions]);
+
+  const matchesPtFilter = useCallback(
+    (rowPtCode: string, query: string): boolean => {
+      const qAccented = normalizeAccentedLower(query);
+      const qFold = normalizeSearchFold(query);
+      if (!qFold) return true;
+      const hasDiacritics = qAccented !== qFold;
+
+      const rowShort = extractShortStaffName(rowPtCode);
+      const rowShortAccented = normalizeAccentedLower(rowShort);
+      const rowShortFold = normalizeSearchFold(rowShort);
+      if (!rowShortFold) return false;
+
+      // 1) Exact match against known authorized user shortName or displayName
+      const exactOpt =
+        (hasDiacritics ? ptMatchMeta.byAccented.get(qAccented) : undefined) ||
+        ptMatchMeta.byDisplayNameFold.get(qFold) ||
+        (!hasDiacritics && (ptMatchMeta.byFold.get(qFold)?.length ?? 0) === 1
+          ? ptMatchMeta.byFold.get(qFold)![0]
+          : undefined);
+
+      if (exactOpt) {
+        if (hasDiacritics) {
+          if (rowShortAccented === exactOpt.shortAccented) return true;
+          // Allow unaccented stored PT codes (e.g. "Ha") when no tone collision exists
+          const sameFoldOpts = ptMatchMeta.byFold.get(exactOpt.shortFold) || [];
+          const rowIsUnaccented = rowShortAccented === rowShortFold;
+          return sameFoldOpts.length <= 1 && rowIsUnaccented && rowShortFold === exactOpt.shortFold;
+        }
+        return rowShortFold === exactOpt.shortFold;
+      }
+
+      // 2) Fallback exact match when query matches a shortName not in authorized list
+      const sameFoldList = ptMatchMeta.byFold.get(qFold) || [];
+      if (sameFoldList.length > 0 && !hasDiacritics) {
+        return rowShortFold === qFold;
+      }
+
+      // 3) Partial query: word-prefix matching only (never substring .includes, preventing "Hà" from matching "Nhàn")
+      const qTokensFold = splitWords(qFold);
+      const rowWordsFold = splitWords(normalizeSearchFold(`${rowShort} ${rowPtCode}`));
+      const wordPrefixFold = qTokensFold.every((qt) =>
+        rowWordsFold.some((w) => w.startsWith(qt))
+      );
+      if (wordPrefixFold) {
+        if (!hasDiacritics) return true;
+        const qTokensAcc = splitWords(qAccented);
+        const rowWordsAcc = splitWords(normalizeAccentedLower(`${rowShort} ${rowPtCode}`));
+        if (qTokensAcc.every((at) => rowWordsAcc.some((w) => w.startsWith(at)))) {
+          return true;
+        }
+      }
+
+      // 4) Match by authorized user full name prefix (e.g. typing "Nguyễn" finds rows of "Hà")
+      return ptSuggestionOptions.some(
+        (opt) => opt.shortFold === rowShortFold && matchesPtSuggestion(opt, query)
+      );
+    },
+    [ptMatchMeta, ptSuggestionOptions]
+  );
 
   const loadRows = useCallback(async () => {
     if (!client) {
@@ -290,24 +518,59 @@ export function PromotionsTab({
       return;
     }
     setLoading(true);
-    const res = await fetchPromotionsPage(client, {
-      page,
-      pageSize,
-      search: debouncedSearch,
-      statusFilter,
-      onlyBBadge: bBadgeFilter,
-    });
-    if (res.error) onNotify('error', res.error);
-    else {
-      setRows(res.rows);
-      setTotal(res.total);
-      setLastRealtimeSyncedAt(new Date());
-      if (res.clampedPage && res.clampedPage !== page) {
-        setPage(res.clampedPage);
+    const hasPtFilter = debouncedPt.trim().length > 0;
+
+    if (!hasPtFilter) {
+      const res = await fetchPromotionsPage(client, {
+        page,
+        pageSize,
+        search: debouncedSearch,
+        statusFilter,
+        onlyBBadge: bBadgeFilter,
+      });
+      if (res.error) onNotify('error', res.error);
+      else {
+        setRows(dedupePromotionsById(res.rows));
+        setTotal(res.total);
+        if (res.clampedPage && res.clampedPage !== page) {
+          setPage(res.clampedPage);
+        }
+      }
+    } else {
+      const res = await fetchAllPromotionsForExport(client, {
+        search: debouncedSearch,
+        statusFilter,
+        onlyBBadge: bBadgeFilter,
+      });
+      if (res.error) {
+        onNotify('error', res.error);
+      } else {
+        const filtered = dedupePromotionsById(res.rows).filter((r) =>
+          matchesPtFilter(r.ptCode, debouncedPt)
+        );
+        const totalFiltered = filtered.length;
+        const maxPage = Math.max(1, Math.ceil(totalFiltered / pageSize));
+        const safePage = Math.min(Math.max(1, page), maxPage);
+        const startIdx = (safePage - 1) * pageSize;
+        setRows(filtered.slice(startIdx, startIdx + pageSize));
+        setTotal(totalFiltered);
+        if (safePage !== page) {
+          setPage(safePage);
+        }
       }
     }
     setLoading(false);
-  }, [client, page, pageSize, debouncedSearch, statusFilter, bBadgeFilter, onNotify]);
+  }, [
+    client,
+    page,
+    pageSize,
+    debouncedSearch,
+    debouncedPt,
+    statusFilter,
+    bBadgeFilter,
+    matchesPtFilter,
+    onNotify,
+  ]);
 
   useEffect(() => {
     void loadRows();
@@ -319,6 +582,11 @@ export function PromotionsTab({
     setRealtimeRefreshing(true);
     await Promise.all([loadAuxCaches(), loadRows()]);
     setLastRealtimeSyncedAt(clickedAt);
+    try {
+      localStorage.setItem(PROMOS_SYNC_TIME_STORAGE_KEY, clickedAt.toISOString());
+    } catch {
+      // Ignore storage errors
+    }
     setRealtimeRefreshing(false);
     onNotify(
       'success',
@@ -329,7 +597,6 @@ export function PromotionsTab({
   useScopedRealtime(client, Boolean(client), ['promotions', 'product_catalog'], () => {
     void loadAuxCaches();
     void loadRows();
-    setLastRealtimeSyncedAt(new Date());
   });
 
   const resetForm = () => {
@@ -742,12 +1009,17 @@ export function PromotionsTab({
         onNotify('error', res.error);
         return;
       }
-      if (res.rows.length === 0) {
+      const hasPtFilter = debouncedPt.trim().length > 0;
+      const filteredRows = dedupePromotionsById(res.rows).filter(
+        (r) => !hasPtFilter || matchesPtFilter(r.ptCode, debouncedPt)
+      );
+
+      if (filteredRows.length === 0) {
         onNotify('info', 'Không có dòng khuyến mãi nào khớp bộ lọc để xuất.');
         return;
       }
 
-      const exportList = res.rows.map((r) => resolveLivePromotionRow(r));
+      const exportList = filteredRows.map((r) => resolveLivePromotionRow(r));
 
       if (format === 'excel') {
         const f = await exportPromotionsToExcel(exportList, exportOrientation);
@@ -793,7 +1065,7 @@ export function PromotionsTab({
             r.unit || '—',
             formatViDate(r.expDate),
             r.quantity,
-              {
+            {
               text: formatDiscountRateLabel(r.discountRate),
               textTone: isEnded ? 'muted' : 'default',
             },
@@ -824,12 +1096,14 @@ export function PromotionsTab({
               ? 'Đã kết thúc'
               : 'Mọi trạng thái';
 
+      const ptSubtitle = hasPtFilter ? ` · Người PT: ${debouncedPt.trim()}` : '';
+
       const spec: StructuredExportSpec = {
         title: 'CHƯƠNG TRÌNH KHUYẾN MÃI',
-        subtitle: `Trạng thái: ${statusText} · Mua 1 tặng 1: Giá KM = Giá bán · Tổng ${res.rows.length} dòng`,
+        subtitle: `Trạng thái: ${statusText}${ptSubtitle} · Mua 1 tặng 1: Giá KM = Giá bán · Tổng ${exportList.length} dòng`,
         fileBaseName: 'chuong-trinh-khuyen-mai',
         summaryChips: [
-          { label: 'Tổng dòng', value: String(res.rows.length), tone: 'blue' },
+          { label: 'Tổng dòng', value: String(exportList.length), tone: 'blue' },
           { label: 'Đang áp dụng', value: String(activeCount), tone: 'emerald' },
           ...(scheduledCount > 0
             ? [{ label: 'Sắp diễn ra', value: String(scheduledCount), tone: 'blue' as const }]
@@ -852,7 +1126,7 @@ export function PromotionsTab({
           { header: 'Trạng thái', width: 92, align: 'center' },
         ],
         rows: exportRows,
-        footerNote: `Chương trình khuyến mãi · ${res.rows.length} sản phẩm`,
+        footerNote: `Chương trình khuyến mãi · ${exportList.length} sản phẩm`,
       };
 
       setPreviewState({
@@ -1125,10 +1399,16 @@ export function PromotionsTab({
         <div className="flex items-center gap-2 min-w-0">
           <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 shrink-0 animate-pulse" />
           <p className="text-xs sm:text-sm font-medium text-emerald-950">
-            Đã cập nhật chương trình khuyến mãi theo thời gian thực lúc{' '}
-            <span className="font-mono font-bold tabular-nums text-emerald-800">
-              {formatRealtimeStamp(lastRealtimeSyncedAt)}
-            </span>
+            {lastRealtimeSyncedAt ? (
+              <>
+                Đã cập nhật chương trình khuyến mãi theo thời gian thực lúc{' '}
+                <span className="font-mono font-bold tabular-nums text-emerald-800">
+                  {formatRealtimeStamp(lastRealtimeSyncedAt)}
+                </span>
+              </>
+            ) : (
+              'Nhấn "Cập nhật ngay" để cập nhật chương trình khuyến mãi theo thời gian thực.'
+            )}
           </p>
         </div>
         <button
@@ -1325,9 +1605,116 @@ export function PromotionsTab({
                 setSearch(e.target.value);
                 setPage(1);
               }}
-              placeholder="Tìm mã hàng, mã vạch, tên hàng, PT..."
+              placeholder="Tìm mã hàng, mã vạch, tên hàng..."
               className="w-full min-h-[40px] pl-9 pr-3 py-1.5 text-sm border border-slate-300 rounded-lg"
             />
+          </div>
+
+          {/* Dedicated Người PT Filter with Authorized-User Short-Name Suggestions */}
+          <div ref={ptComboRef} className="relative min-w-[200px] sm:w-56">
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={ptFilter}
+              onFocus={() => {
+                markInteraction();
+                setPtComboOpen(true);
+              }}
+              onClick={() => {
+                markInteraction();
+                setPtComboOpen(true);
+              }}
+              onChange={(e) => {
+                markInteraction();
+                setPtFilter(e.target.value);
+                setPtComboOpen(true);
+                setPage(1);
+              }}
+              placeholder="Lọc Người PT..."
+              aria-label="Lọc theo Người PT"
+              className="w-full min-h-[40px] pl-8 pr-14 py-1.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+              {ptFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    markInteraction();
+                    setPtFilter('');
+                    setPage(1);
+                    setPtComboOpen(true);
+                  }}
+                  aria-label="Xóa lọc Người PT"
+                  className="p-1 rounded text-slate-400 hover:text-slate-700"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  markInteraction();
+                  setPtComboOpen((v) => !v);
+                }}
+                aria-label="Mở danh sách Người PT"
+                className="p-1 rounded text-slate-400 hover:text-slate-700"
+              >
+                <ChevronDown className="h-4 w-4" />
+              </button>
+            </div>
+
+            {ptComboOpen && (
+              <div className="absolute left-0 right-0 top-full mt-1 z-30 max-h-60 overflow-y-auto bg-white border border-slate-200 rounded-lg shadow-lg py-1">
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    markInteraction();
+                    setPtFilter('');
+                    setPage(1);
+                    setPtComboOpen(false);
+                  }}
+                  className={`w-full text-left px-3 py-2 text-xs sm:text-sm hover:bg-blue-50 ${
+                    !ptFilter
+                      ? 'font-semibold text-blue-700 bg-blue-50/70'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Tất cả Người PT ({ptSuggestionOptions.length})
+                </button>
+                {filteredPtSuggestions.length === 0 ? (
+                  <div className="px-3 py-2 text-xs text-slate-500">
+                    Không có Người PT phù hợp
+                  </div>
+                ) : (
+                  filteredPtSuggestions.map((opt) => (
+                    <button
+                      key={opt.shortAccented}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        markInteraction();
+                        setPtFilter(opt.shortName);
+                        setPage(1);
+                        setPtComboOpen(false);
+                      }}
+                      className={`w-full text-left px-3 py-2 text-xs sm:text-sm hover:bg-blue-50 flex items-center justify-between gap-2 ${
+                        normalizeAccentedLower(ptFilter) === opt.shortAccented
+                          ? 'font-semibold text-blue-700 bg-blue-50/70'
+                          : 'text-slate-800'
+                      }`}
+                    >
+                      <span className="truncate">{opt.shortName}</span>
+                      {opt.displayNames.length > 0 && (
+                        <span className="text-[11px] text-slate-500 truncate max-w-[58%]">
+                          {opt.displayNames.join(', ')}
+                        </span>
+                      )}
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
           </div>
 
           <select

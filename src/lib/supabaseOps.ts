@@ -3886,6 +3886,17 @@ function mapPromotion(r: Record<string, unknown>): PromotionItem {
   };
 }
 
+function dedupePromotionsById(items: PromotionItem[]): PromotionItem[] {
+  const seen = new Set<string>();
+  const unique: PromotionItem[] = [];
+  for (const item of items) {
+    if (!item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    unique.push(item);
+  }
+  return unique;
+}
+
 export async function fetchPromotionsPage(
   client: SupabaseClient,
   params: {
@@ -3908,6 +3919,7 @@ export async function fetchPromotionsPage(
           countMode ? { count: countMode } : undefined
         )
         .order('exp_date', { ascending: true })
+        .order('id', { ascending: true })
         .range(from, to);
 
       if (params.statusFilter !== 'ALL') {
@@ -3920,7 +3932,7 @@ export async function fetchPromotionsPage(
       }
       if (search) {
         q = q.or(
-          `product_code.ilike.%${search}%,barcode.ilike.%${search}%,product_name.ilike.%${search}%,pt_code.ilike.%${search}%`
+          `product_code.ilike.%${search}%,barcode.ilike.%${search}%,product_name.ilike.%${search}%`
         );
       }
       return q;
@@ -3932,7 +3944,7 @@ export async function fetchPromotionsPage(
 
   if (res.error) return { rows: [], total: 0, error: res.error };
   return {
-    rows: res.rows.map((r) => mapPromotion(r)),
+    rows: dedupePromotionsById(res.rows.map((r) => mapPromotion(r))),
     total: res.total,
     clampedPage: res.clampedPage,
   };
@@ -3957,6 +3969,7 @@ export async function fetchAllPromotionsForExport(
           'id,product_code,barcode,product_name,has_b_badge,unit,exp_date,quantity,discount_rate,regular_price,promo_price,pt_code,status,updated_by,created_at,updated_at'
         )
         .order('exp_date', { ascending: true })
+        .order('id', { ascending: true })
         .range(from, to);
 
       if (params.statusFilter !== 'ALL') {
@@ -3969,7 +3982,7 @@ export async function fetchAllPromotionsForExport(
       }
       if (search) {
         q = q.or(
-          `product_code.ilike.%${search}%,barcode.ilike.%${search}%,product_name.ilike.%${search}%,pt_code.ilike.%${search}%`
+          `product_code.ilike.%${search}%,barcode.ilike.%${search}%,product_name.ilike.%${search}%`
         );
       }
       return q;
@@ -3984,7 +3997,7 @@ export async function fetchAllPromotionsForExport(
       error: formatSupabaseReadError(res.error.message, 'xuất Chương trình khuyến mãi'),
     };
   }
-  return { rows: res.rows.map((r) => mapPromotion(r)) };
+  return { rows: dedupePromotionsById(res.rows.map((r) => mapPromotion(r))) };
 }
 
 export async function fetchAllPromotionsForSync(
