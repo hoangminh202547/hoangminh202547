@@ -307,10 +307,11 @@ export function ExpiryControlTab({
   const [staffOptions, setStaffOptions] = useState<AuthorizedStaffOption[]>([]);
   const [tablePtCodes, setTablePtCodes] = useState<string[]>([]);
 
-  // Collapsible Form & Filters
+  // Modal Form & Filters
   const [formOpen, setFormOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const captureScrollAnchor = useScrollAnchor([rows, editingId], editingId);
 
   const [search, setSearch] = useState('');
@@ -807,7 +808,7 @@ export function ExpiryControlTab({
     }
   );
 
-  const resetForm = () => {
+  const resetForm = useCallback(() => {
     if (codeLookupTimerRef.current) window.clearTimeout(codeLookupTimerRef.current);
     if (supplierLookupTimerRef.current) window.clearTimeout(supplierLookupTimerRef.current);
     autoFilledFromLookupRef.current = false;
@@ -829,7 +830,25 @@ export function ExpiryControlTab({
     setExpDate('');
     setPtCode(defaultShortPt);
     setNote('');
-  };
+  }, [defaultShortPt]);
+
+  const isFormModalOpen = formOpen || editingId !== null;
+
+  const closeFormModal = useCallback(() => {
+    resetForm();
+    setFormOpen(false);
+  }, [resetForm]);
+
+  useEffect(() => {
+    if (!isFormModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) {
+        closeFormModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFormModalOpen, saving, closeFormModal]);
 
   const startEditItem = (rawItem: ExpiryTrackingItem) => {
     if (codeLookupTimerRef.current) window.clearTimeout(codeLookupTimerRef.current);
@@ -1075,7 +1094,7 @@ export function ExpiryControlTab({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!client) return;
+    if (!client || saving) return;
     if (!productCode.trim() || !expDate) {
       onNotify('error', 'Nhập Mã hàng và Hạn sử dụng.');
       return;
@@ -1101,46 +1120,50 @@ export function ExpiryControlTab({
     );
     const shortPt = extractShortStaffName(ptCode) || defaultShortPt;
 
-    const res = await upsertExpiryItem(client, {
-      id: editingId || undefined,
-      productCode: resolvedByCode?.cat.productCode || productCode,
-      barcode: finalBarcode,
-      productName: finalProductName,
-      unit: finalUnit,
-      quantity: cleanQty,
-      itemStatus: finalStatus,
-      supplierSystemName: finalSupplier,
-      returnPolicy: finalReturnPolicy,
-      warnMonthsBefore: effectiveMonths,
-      mfgDate,
-      expDate,
-      ptCode: shortPt,
-      note,
-      updatedBy: user.email,
-    });
-    if (res.error) {
-      onNotify('error', res.error);
-      return;
-    }
-    onNotify(
-      'success',
-      editingId
-        ? `Đã cập nhật thông tin HSD mã ${productCode}`
-        : `Đã lưu hạn sử dụng cho mã ${productCode}`
-    );
-    onLogActivity(
-      editingId ? 'update' : 'create',
-      editingId || productCode,
-      `${editingId ? 'Điều chỉnh' : 'Thêm mới'} HSD ${productCode} (SL ${cleanQty}, ${
-        finalStatus === 'out_of_stock' ? 'Hết' : 'Đang KD'
-      }, HSD ${formatViDate(expDate)})`
-    );
-    captureScrollAnchor(editingId);
-    resetForm();
-    setFormOpen(false);
-    void loadRows();
-    if (client) {
-      void fetchExpiryPtOptions(client).then(setTablePtCodes);
+    setSaving(true);
+    try {
+      const res = await upsertExpiryItem(client, {
+        id: editingId || undefined,
+        productCode: resolvedByCode?.cat.productCode || productCode,
+        barcode: finalBarcode,
+        productName: finalProductName,
+        unit: finalUnit,
+        quantity: cleanQty,
+        itemStatus: finalStatus,
+        supplierSystemName: finalSupplier,
+        returnPolicy: finalReturnPolicy,
+        warnMonthsBefore: effectiveMonths,
+        mfgDate,
+        expDate,
+        ptCode: shortPt,
+        note,
+        updatedBy: user.email,
+      });
+      if (res.error) {
+        onNotify('error', res.error);
+        return;
+      }
+      onNotify(
+        'success',
+        editingId
+          ? `Đã cập nhật thông tin HSD mã ${productCode}`
+          : `Đã lưu hạn sử dụng cho mã ${productCode}`
+      );
+      onLogActivity(
+        editingId ? 'update' : 'create',
+        editingId || productCode,
+        `${editingId ? 'Điều chỉnh' : 'Thêm mới'} HSD ${productCode} (SL ${cleanQty}, ${
+          finalStatus === 'out_of_stock' ? 'Hết' : 'Đang KD'
+        }, HSD ${formatViDate(expDate)})`
+      );
+      captureScrollAnchor(editingId);
+      closeFormModal();
+      void loadRows();
+      if (client) {
+        void fetchExpiryPtOptions(client).then(setTablePtCodes);
+      }
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -1464,325 +1487,6 @@ export function ExpiryControlTab({
   const canShowAnyExport =
     canExport && (canExportImage || canExportPdf || canExportExcel);
 
-  const renderEntryForm = (isInline: boolean) => {
-    const supplierDatalistId = isInline
-      ? 'expiry-supplier-options-inline'
-      : 'expiry-supplier-options-top';
-    return (
-      <form
-        onSubmit={handleSave}
-        onClick={(e) => {
-          if (isInline) e.stopPropagation();
-        }}
-        className={
-          isInline
-            ? 'p-3.5 sm:p-4 space-y-3 bg-blue-50/55 border-y-2 border-blue-300'
-            : 'pt-4 border-t border-slate-200 space-y-3 bg-slate-50/70 -mx-4 px-4 pb-2'
-        }
-      >
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-bold text-slate-900">
-            {isInline
-              ? `Điều chỉnh tại chỗ: ${productCode || 'Mã hàng'}`
-              : 'Nhập thông tin hàng cận date mới'}
-          </h3>
-          {isInline && (
-            <button
-              type="button"
-              onClick={() => resetForm()}
-              className="text-xs font-medium text-slate-600 hover:text-slate-900 underline"
-            >
-              Hủy chỉnh sửa
-            </button>
-          )}
-        </div>
-
-        {lookupHint && (
-          <div
-            className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
-              lookupStatus === 'found'
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                : lookupStatus === 'searching'
-                  ? 'border-blue-200 bg-blue-50 text-blue-800'
-                  : 'border-amber-200 bg-amber-50 text-amber-800'
-            }`}
-          >
-            {lookupHint}
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Mã hàng / Mã vạch (nhập để tự truy xuất) *
-            </label>
-            <input
-              type="text"
-              required
-              value={productCode}
-              onChange={(e) => lookupMasterByCode(e.target.value)}
-              placeholder="Nhập mã hàng hoặc mã vạch..."
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Mã vạch (từ Danh mục hàng)
-            </label>
-            <input
-              type="text"
-              value={barcode}
-              onChange={(e) => setBarcode(e.target.value)}
-              placeholder="Tự điền theo mã hàng..."
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Tên hàng (từ Danh mục hàng)
-            </label>
-            <input
-              type="text"
-              value={productName}
-              onChange={(e) => setProductName(e.target.value)}
-              placeholder="Tự điền theo mã hàng..."
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-          <div className="grid grid-cols-12 gap-2">
-            <div className="col-span-5">
-              <label className="block text-xs font-medium text-slate-700 mb-1">ĐVT</label>
-              <input
-                type="text"
-                value={unit}
-                onChange={(e) => setUnit(e.target.value)}
-                placeholder="Từ kho..."
-                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-              />
-            </div>
-            <div className="col-span-7">
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Số lượng (0 = Hết)
-              </label>
-              <div className="flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden min-h-[42px]">
-                <button
-                  type="button"
-                  disabled={quantity <= 0}
-                  onClick={() => handleQuantityFormChange(quantity - 1)}
-                  aria-label="Giảm số lượng"
-                  className="h-[40px] w-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-40 border-r border-slate-200 shrink-0"
-                >
-                  <Minus className="h-4 w-4" />
-                </button>
-                <input
-                  type="number"
-                  min={0}
-                  value={quantity}
-                  onChange={(e) => handleQuantityFormChange(Number(e.target.value))}
-                  className="w-full min-w-0 px-2 py-1.5 text-center text-sm font-mono font-bold bg-transparent focus:outline-none tabular-nums"
-                />
-                <button
-                  type="button"
-                  onClick={() => handleQuantityFormChange(quantity + 1)}
-                  aria-label="Tăng số lượng"
-                  className="h-[40px] w-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 border-l border-slate-200 shrink-0"
-                >
-                  <Plus className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Trạng thái mã hàng (0 = Hết)
-            </label>
-            <select
-              value={quantity <= 0 ? 'out_of_stock' : itemStatus}
-              onChange={(e) =>
-                setItemStatus(e.target.value as ExpiryTrackingItem['itemStatus'])
-              }
-              disabled={quantity <= 0}
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white disabled:bg-slate-100"
-            >
-              <option value="active">Đang KD</option>
-              <option value="out_of_stock">Hết</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Tên NCC HT (từ Danh mục hàng)
-            </label>
-            <input
-              type="text"
-              list={supplierDatalistId}
-              value={supplierSystemName}
-              onChange={(e) => handleSupplierInputChange(e.target.value)}
-              placeholder="Tự điền theo mã hàng..."
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-            />
-            <datalist id={supplierDatalistId}>
-              {Array.from(
-                new Set(
-                  [
-                    ...policyCache.map((p) => p.supplierSystemName.trim()),
-                    ...catalogCache.map((c) => c.supplierName.trim()),
-                  ].filter(Boolean)
-                )
-              )
-                .sort((a, b) => a.localeCompare(b, 'vi'))
-                .slice(0, 120)
-                .map((sup) => (
-                  <option key={sup} value={sup} />
-                ))}
-            </datalist>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Chính sách đổi trả NCC (theo Tên NCC HT)
-            </label>
-            <input
-              type="text"
-              value={returnPolicy}
-              onChange={(e) => {
-                const nextPol = e.target.value;
-                setReturnPolicy(nextPol);
-                setWarnMonthsBefore(extractNoticeMonthsFromPolicy(nextPol, warnMonthsBefore));
-              }}
-              placeholder="Tự truy xuất theo Tên NCC HT..."
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Người PT (tên rút gọn phân quyền)
-            </label>
-            {staffOptions.length > 0 ? (
-              <select
-                value={ptCode}
-                onChange={(e) => setPtCode(e.target.value)}
-                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="">-- Chọn người phụ trách --</option>
-                {hasCustomPtOption && (
-                  <option value={ptCode}>{ptCode} (giá trị hiện tại)</option>
-                )}
-                {staffOptions.map((opt) => (
-                  <option key={opt.email || opt.shortName} value={opt.shortName}>
-                    {opt.shortName}
-                    {opt.displayName && opt.displayName !== opt.shortName
-                      ? ` (${opt.displayName})`
-                      : ''}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                type="text"
-                value={ptCode}
-                onChange={(e) => setPtCode(e.target.value)}
-                placeholder={defaultShortPt || 'Tên rút gọn PT'}
-                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-              />
-            )}
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Ngày sản xuất</label>
-            <input
-              type="date"
-              value={mfgDate}
-              onChange={(e) => setMfgDate(e.target.value)}
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Hạn sử dụng *</label>
-            <input
-              type="date"
-              required
-              value={expDate}
-              onChange={(e) => setExpDate(e.target.value)}
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-          <div className="sm:col-span-2">
-            <label className="block text-xs font-medium text-slate-700 mb-1">Ghi chú</label>
-            <div className="flex flex-wrap gap-2">
-              <input
-                type="text"
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                placeholder="Ghi chú lô hàng..."
-                className="flex-1 min-w-[160px] min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-              />
-              {isInline && (
-                <button
-                  type="button"
-                  onClick={() => resetForm()}
-                  className="min-h-[42px] px-3.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium hover:bg-slate-50 whitespace-nowrap shrink-0"
-                >
-                  Hủy
-                </button>
-              )}
-              <button
-                type="submit"
-                className="min-h-[42px] px-4 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 whitespace-nowrap shrink-0"
-              >
-                {isInline ? 'Cập nhật' : 'Lưu'}
-              </button>
-            </div>
-          </div>
-        </div>
-        {(expDate || supplierSystemName || returnPolicy) && (
-          <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
-            <div className="space-y-0.5">
-              {(() => {
-                const previewAlert = getExpiryAlertStatus(
-                  expDate,
-                  warnMonthsBefore,
-                  returnPolicy
-                );
-                const previewPol = lookupPolicyBySupplier(
-                  supplierSystemName,
-                  productName
-                );
-                return (
-                  <>
-                    <p className={previewAlert.cls}>
-                      Xem trước cảnh báo: {previewAlert.label}
-                    </p>
-                    {(previewAlert.subLabel || previewPol?.category) && (
-                      <p className="text-slate-600">
-                        {[
-                          previewAlert.subLabel,
-                          previewPol?.category
-                            ? `Ngành hàng NCC: ${previewPol.category}`
-                            : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </p>
-                    )}
-                  </>
-                );
-              })()}
-            </div>
-            <span
-              className={`px-2 py-0.5 rounded border text-[11px] font-bold ${
-                quantity <= 0 || itemStatus === 'out_of_stock'
-                  ? 'bg-red-50 border-red-200 text-red-700'
-                  : 'bg-emerald-50 border-emerald-200 text-emerald-700'
-              }`}
-            >
-              {quantity <= 0 || itemStatus === 'out_of_stock'
-                ? 'Trạng thái: Hết'
-                : 'Trạng thái: Đang KD'}
-            </span>
-          </div>
-        )}
-      </form>
-    );
-  };
-
   return (
     <div className="space-y-4">
       {/* Toolbar */}
@@ -1792,33 +1496,14 @@ export function ExpiryControlTab({
             <button
               type="button"
               onClick={() => {
-                if (editingId) {
-                  resetForm();
-                  setFormOpen(true);
-                  if (catalogCache.length === 0) void loadMasterCaches(false);
-                } else {
-                  setFormOpen((v) => {
-                    const nextOpen = !v;
-                    if (nextOpen && catalogCache.length === 0) {
-                      void loadMasterCaches(false);
-                    }
-                    return nextOpen;
-                  });
-                  if (!formOpen) {
-                    setEditingId(null);
-                    setPtCode((prev) => prev || defaultShortPt);
-                  }
-                }
+                resetForm();
+                setFormOpen(true);
+                if (catalogCache.length === 0) void loadMasterCaches(false);
               }}
               className="min-h-[40px] px-3.5 py-2 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 inline-flex items-center gap-1.5"
             >
               <Plus className="h-4 w-4" />
               <span>Nhập hàng cận date</span>
-              {formOpen && !editingId ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
             </button>
 
             <select
@@ -2037,8 +1722,6 @@ export function ExpiryControlTab({
           </div>
         )}
 
-        {/* Collapsible Top Add Form (only for adding new entries) */}
-        {formOpen && !editingId && renderEntryForm(false)}
       </div>
 
       {/* Data Table & Mobile Portrait Cards */}
@@ -2052,7 +1735,7 @@ export function ExpiryControlTab({
           scheduleZoomIdleReset();
         }}
         onMouseLeave={() => {
-          if (tableZoom === 100 || editingId !== null) return;
+          if (tableZoom === 100 || editingId !== null || formOpen) return;
           if (zoomLeaveTimerRef.current) window.clearTimeout(zoomLeaveTimerRef.current);
           zoomLeaveTimerRef.current = window.setTimeout(() => {
             setTableZoom(100);
@@ -2237,7 +1920,7 @@ export function ExpiryControlTab({
                         : alert.code === 'soon'
                           ? 'text-amber-700'
                           : 'text-slate-900';
-                    return [
+                    return (
                       <tr key={item.id} data-sync-row-id={item.id} className={rowHighlight}>
                         {canDelete && (
                           <td className="py-3 px-3 align-top">
@@ -2340,11 +2023,8 @@ export function ExpiryControlTab({
                         <td className="py-3 px-3 text-center whitespace-nowrap align-top">
                           <button
                             type="button"
-                            onClick={() => {
-                              if (isEditingRow) resetForm();
-                              else startEditItem(item);
-                            }}
-                            title={isEditingRow ? 'Đóng điều chỉnh' : 'Điều chỉnh thông tin & số lượng'}
+                            onClick={() => startEditItem(item)}
+                            title="Điều chỉnh thông tin & số lượng"
                             aria-label="Điều chỉnh"
                             className={`h-8 w-8 rounded-lg border inline-flex items-center justify-center ${
                               isEditingRow
@@ -2355,15 +2035,8 @@ export function ExpiryControlTab({
                             <Pencil className="h-4 w-4" />
                           </button>
                         </td>
-                      </tr>,
-                      isEditingRow ? (
-                        <tr key={`${item.id}-inline-edit`}>
-                          <td colSpan={canDelete ? 14 : 13} className="p-0">
-                            {renderEntryForm(true)}
-                          </td>
-                        </tr>
-                      ) : null,
-                    ];
+                      </tr>
+                    );
                   })
                 )}
               </tbody>
@@ -2467,10 +2140,9 @@ export function ExpiryControlTab({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (isEditingRow) resetForm();
-                          else startEditItem(item);
+                          startEditItem(item);
                         }}
-                        title={isEditingRow ? 'Đóng điều chỉnh' : 'Điều chỉnh thông tin & số lượng'}
+                        title="Điều chỉnh thông tin & số lượng"
                         aria-label="Điều chỉnh"
                         className={`h-8 w-8 rounded-lg border inline-flex items-center justify-center shrink-0 ${
                           isEditingRow
@@ -2580,12 +2252,6 @@ export function ExpiryControlTab({
                     </div>
                   )}
 
-                  {/* Inline Edit Form at Current Mobile Card Position */}
-                  {isEditingRow && (
-                    <div className="rounded-xl overflow-hidden border border-blue-200">
-                      {renderEntryForm(true)}
-                    </div>
-                  )}
                 </div>
               );
             })
@@ -2603,6 +2269,372 @@ export function ExpiryControlTab({
           }}
         />
       </div>
+
+      {/* Modal: Nhập hàng cận date mới / Điều chỉnh thông tin hàng cận date */}
+      {isFormModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+          onClick={() => {
+            if (!saving) closeFormModal();
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="expiry-form-modal-title"
+        >
+          <form
+            onSubmit={handleSave}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white border border-slate-200 rounded-xl max-w-4xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-xl"
+          >
+            {/* Modal Header */}
+            <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  {editingId ? (
+                    <Pencil className="h-4 w-4 text-blue-600 shrink-0" />
+                  ) : (
+                    <Plus className="h-4 w-4 text-blue-600 shrink-0" />
+                  )}
+                  <h3
+                    id="expiry-form-modal-title"
+                    className="text-base font-bold text-slate-900 truncate"
+                  >
+                    {editingId
+                      ? 'Điều chỉnh thông tin hàng cận date'
+                      : 'Nhập hàng cận date mới'}
+                  </h3>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500 truncate">
+                  {editingId
+                    ? `${productCode || 'Mã hàng'}${productName ? ` · ${productName}` : ''}`
+                    : 'Nhập mã hàng hoặc mã vạch để tự truy xuất danh mục & chính sách đổi trả NCC'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={closeFormModal}
+                aria-label="Đóng cửa sổ"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 disabled:opacity-50 shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-5 overflow-y-auto space-y-4">
+              {lookupHint && (
+                <div
+                  className={`rounded-lg border px-3.5 py-2 text-xs font-medium ${
+                    lookupStatus === 'found'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : lookupStatus === 'searching'
+                        ? 'border-blue-200 bg-blue-50 text-blue-800'
+                        : 'border-amber-200 bg-amber-50 text-amber-800'
+                  }`}
+                >
+                  {lookupHint}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Mã hàng / Mã vạch (nhập để tự truy xuất) *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    autoFocus
+                    value={productCode}
+                    onChange={(e) => lookupMasterByCode(e.target.value)}
+                    placeholder="Nhập mã hàng hoặc mã vạch..."
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Mã vạch (từ Danh mục hàng)
+                  </label>
+                  <input
+                    type="text"
+                    value={barcode}
+                    onChange={(e) => setBarcode(e.target.value)}
+                    placeholder="Tự điền theo mã hàng..."
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tên hàng (từ Danh mục hàng)
+                  </label>
+                  <input
+                    type="text"
+                    value={productName}
+                    onChange={(e) => setProductName(e.target.value)}
+                    placeholder="Tự điền theo mã hàng..."
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div className="grid grid-cols-12 gap-2.5">
+                  <div className="col-span-5">
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      ĐVT
+                    </label>
+                    <input
+                      type="text"
+                      value={unit}
+                      onChange={(e) => setUnit(e.target.value)}
+                      placeholder="Từ kho..."
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                  <div className="col-span-7">
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Số lượng (0 = Hết)
+                    </label>
+                    <div className="flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden min-h-[42px]">
+                      <button
+                        type="button"
+                        disabled={quantity <= 0}
+                        onClick={() => handleQuantityFormChange(quantity - 1)}
+                        aria-label="Giảm số lượng"
+                        className="h-[40px] w-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 disabled:opacity-40 border-r border-slate-200 shrink-0"
+                      >
+                        <Minus className="h-4 w-4" />
+                      </button>
+                      <input
+                        type="number"
+                        min={0}
+                        value={quantity}
+                        onChange={(e) => handleQuantityFormChange(Number(e.target.value))}
+                        className="w-full min-w-0 px-2 py-1.5 text-center text-sm font-mono font-bold bg-transparent focus:outline-none tabular-nums"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleQuantityFormChange(quantity + 1)}
+                        aria-label="Tăng số lượng"
+                        className="h-[40px] w-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 border-l border-slate-200 shrink-0"
+                      >
+                        <Plus className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Trạng thái mã hàng (0 = Hết)
+                  </label>
+                  <select
+                    value={quantity <= 0 ? 'out_of_stock' : itemStatus}
+                    onChange={(e) =>
+                      setItemStatus(e.target.value as ExpiryTrackingItem['itemStatus'])
+                    }
+                    disabled={quantity <= 0}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white disabled:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  >
+                    <option value="active">Đang KD</option>
+                    <option value="out_of_stock">Hết</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Người PT (tên rút gọn phân quyền)
+                  </label>
+                  {staffOptions.length > 0 ? (
+                    <select
+                      value={ptCode}
+                      onChange={(e) => setPtCode(e.target.value)}
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    >
+                      <option value="">-- Chọn người phụ trách --</option>
+                      {hasCustomPtOption && (
+                        <option value={ptCode}>{ptCode} (giá trị hiện tại)</option>
+                      )}
+                      {staffOptions.map((opt) => (
+                        <option key={opt.email || opt.shortName} value={opt.shortName}>
+                          {opt.shortName}
+                          {opt.displayName && opt.displayName !== opt.shortName
+                            ? ` (${opt.displayName})`
+                            : ''}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={ptCode}
+                      onChange={(e) => setPtCode(e.target.value)}
+                      placeholder={defaultShortPt || 'Tên rút gọn PT'}
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tên NCC HT (từ Danh mục hàng)
+                  </label>
+                  <input
+                    type="text"
+                    list="expiry-supplier-options-modal"
+                    value={supplierSystemName}
+                    onChange={(e) => handleSupplierInputChange(e.target.value)}
+                    placeholder="Tự điền theo mã hàng..."
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <datalist id="expiry-supplier-options-modal">
+                    {Array.from(
+                      new Set(
+                        [
+                          ...policyCache.map((p) => p.supplierSystemName.trim()),
+                          ...catalogCache.map((c) => c.supplierName.trim()),
+                        ].filter(Boolean)
+                      )
+                    )
+                      .sort((a, b) => a.localeCompare(b, 'vi'))
+                      .slice(0, 120)
+                      .map((sup) => (
+                        <option key={sup} value={sup} />
+                      ))}
+                  </datalist>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Chính sách đổi trả NCC (theo Tên NCC HT)
+                  </label>
+                  <input
+                    type="text"
+                    value={returnPolicy}
+                    onChange={(e) => {
+                      const nextPol = e.target.value;
+                      setReturnPolicy(nextPol);
+                      setWarnMonthsBefore(extractNoticeMonthsFromPolicy(nextPol, warnMonthsBefore));
+                    }}
+                    placeholder="Tự truy xuất theo Tên NCC HT..."
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Ngày sản xuất
+                  </label>
+                  <input
+                    type="date"
+                    value={mfgDate}
+                    onChange={(e) => setMfgDate(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Hạn sử dụng *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={expDate}
+                    onChange={(e) => setExpDate(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 lg:col-span-1">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Ghi chú
+                  </label>
+                  <input
+                    type="text"
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    placeholder="Ghi chú lô hàng..."
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+              </div>
+
+              {(expDate || supplierSystemName || returnPolicy) && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    {(() => {
+                      const previewAlert = getExpiryAlertStatus(
+                        expDate,
+                        warnMonthsBefore,
+                        returnPolicy
+                      );
+                      const previewPol = lookupPolicyBySupplier(
+                        supplierSystemName,
+                        productName
+                      );
+                      return (
+                        <>
+                          <p className={previewAlert.cls}>
+                            Xem trước cảnh báo: {previewAlert.label}
+                          </p>
+                          {(previewAlert.subLabel || previewPol?.category) && (
+                            <p className="text-slate-600">
+                              {[
+                                previewAlert.subLabel,
+                                previewPol?.category
+                                  ? `Ngành hàng NCC: ${previewPol.category}`
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </p>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded border text-[11px] font-bold ${
+                      quantity <= 0 || itemStatus === 'out_of_stock'
+                        ? 'bg-red-50 border-red-200 text-red-700'
+                        : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    }`}
+                  >
+                    {quantity <= 0 || itemStatus === 'out_of_stock'
+                      ? 'Trạng thái: Hết'
+                      : 'Trạng thái: Đang KD'}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={closeFormModal}
+                className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="min-h-[40px] px-5 py-2 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
+              >
+                {saving
+                  ? 'Đang lưu...'
+                  : editingId
+                    ? 'Cập nhật thông tin'
+                    : 'Lưu hàng cận date'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       <ConfirmDialog
         open={confirmDelete}

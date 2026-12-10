@@ -239,6 +239,7 @@ export function PromotionsTab({
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const captureScrollAnchor = useScrollAnchor([rows, editingId], editingId);
   const [catalogCache, setCatalogCache] = useState<ProductCatalogItem[]>([]);
   const [staffOptions, setStaffOptions] = useState<AuthorizedStaffOption[]>([]);
@@ -675,7 +676,7 @@ export function PromotionsTab({
     void loadRows();
   });
 
-  const resetForm = () => {
+  const resetForm = useCallback(() => {
     if (codeLookupTimerRef.current) window.clearTimeout(codeLookupTimerRef.current);
     latestCodeInputRef.current = '';
     setEditingId(null);
@@ -691,7 +692,25 @@ export function PromotionsTab({
       ptCode: defaultShortPt,
       status: 'active',
     });
-  };
+  }, [defaultShortPt]);
+
+  const isFormModalOpen = (formOpen || editingId !== null) && canEdit;
+
+  const closeFormModal = useCallback(() => {
+    setFormOpen(false);
+    resetForm();
+  }, [resetForm]);
+
+  useEffect(() => {
+    if (!isFormModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) {
+        closeFormModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFormModalOpen, saving, closeFormModal]);
 
   const handleCodeLookup = (codeVal: string) => {
     setForm((p) => ({ ...p, productCode: codeVal }));
@@ -757,48 +776,52 @@ export function PromotionsTab({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!client) return;
+    if (!client || saving) return;
     if (!form.productCode.trim() || !form.rawName.trim()) {
       onNotify('error', 'Nhập Mã hàng và Tên hàng.');
       return;
     }
     const parsed = parseTrailingBadgeB(form.rawName);
     const shortPt = extractShortStaffName(form.ptCode) || defaultShortPt;
-    const res = await upsertPromotionItem(client, {
-      id: editingId || undefined,
-      productCode: form.productCode,
-      barcode: form.barcode,
-      productName: parsed.cleanName,
-      hasBBadge: parsed.hasBBadge,
-      unit: form.unit,
-      expDate: form.expDate,
-      quantity: form.quantity,
-      discountRate: form.discountRate,
-      regularPrice: form.regularPrice,
-      ptCode: shortPt,
-      status: form.status,
-      updatedBy: user.email,
-    });
-    if (res.error) {
-      onNotify('error', res.error);
-      return;
+    setSaving(true);
+    try {
+      const res = await upsertPromotionItem(client, {
+        id: editingId || undefined,
+        productCode: form.productCode,
+        barcode: form.barcode,
+        productName: parsed.cleanName,
+        hasBBadge: parsed.hasBBadge,
+        unit: form.unit,
+        expDate: form.expDate,
+        quantity: form.quantity,
+        discountRate: form.discountRate,
+        regularPrice: form.regularPrice,
+        ptCode: shortPt,
+        status: form.status,
+        updatedBy: user.email,
+      });
+      if (res.error) {
+        onNotify('error', res.error);
+        return;
+      }
+      onNotify(
+        'success',
+        editingId
+          ? `Đã cập nhật khuyến mãi mã ${form.productCode}`
+          : `Đã lưu khuyến mãi cho mã ${form.productCode}`
+      );
+      onLogActivity(
+        editingId ? 'update' : 'create',
+        form.productCode,
+        `${editingId ? 'Sửa' : 'Thêm'} KM ${form.productCode} (${formatDiscountRateLabel(form.discountRate)})`
+      );
+      captureScrollAnchor(editingId);
+      closeFormModal();
+      void loadRows();
+      void loadAuxCaches();
+    } finally {
+      setSaving(false);
     }
-    onNotify(
-      'success',
-      editingId
-        ? `Đã cập nhật khuyến mãi mã ${form.productCode}`
-        : `Đã lưu khuyến mãi cho mã ${form.productCode}`
-    );
-    onLogActivity(
-      editingId ? 'update' : 'create',
-      form.productCode,
-      `${editingId ? 'Sửa' : 'Thêm'} KM ${form.productCode} (${formatDiscountRateLabel(form.discountRate)})`
-    );
-    captureScrollAnchor(editingId);
-    setFormOpen(false);
-    resetForm();
-    void loadRows();
-    void loadAuxCaches();
   };
 
   const handleInlineStatusChange = async (
@@ -1221,253 +1244,11 @@ export function PromotionsTab({
   const canShowAnyExport =
     canExport && (canExportImage || canExportPdf || canExportExcel);
 
-  const renderPromotionForm = (isInline: boolean) => {
-    const isBogo = isBuyOneGetOneRate(form.discountRate);
-    return (
-      <form
-        onSubmit={handleSave}
-        onClick={(e) => {
-          if (isInline) e.stopPropagation();
-        }}
-        className={
-          isInline
-            ? 'p-3.5 sm:p-4 space-y-3 bg-blue-50/55 border-y-2 border-blue-300'
-            : 'pt-4 border-t border-slate-200 bg-slate-50/70 -mx-4 px-4 pb-2 space-y-3'
-        }
-      >
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-bold text-slate-900">
-            {isInline
-              ? `Điều chỉnh tại chỗ (${form.productCode})`
-              : 'Thông tin sản phẩm khuyến mãi mới'}
-          </h3>
-          <button
-            type="button"
-            onClick={() => {
-              setFormOpen(false);
-              resetForm();
-            }}
-            className="text-xs font-medium text-slate-500 hover:text-slate-800 underline"
-          >
-            {isInline ? 'Hủy chỉnh sửa' : 'Thu gọn'}
-          </button>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Mã hàng (tự tra kho) *
-            </label>
-            <input
-              type="text"
-              required
-              placeholder="Nhập mã hàng..."
-              value={form.productCode}
-              onChange={(e) => handleCodeLookup(e.target.value)}
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Mã vạch</label>
-            <input
-              type="text"
-              placeholder="Tự điền hoặc nhập"
-              value={form.barcode}
-              onChange={(e) => setForm((p) => ({ ...p, barcode: e.target.value }))}
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-
-          <div className="sm:col-span-2 lg:col-span-3">
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Tên hàng * (đuôi (B) tự tách thành icon B)
-            </label>
-            <input
-              type="text"
-              required
-              placeholder="VD: Vitamin C 500mg (B)"
-              value={form.rawName}
-              onChange={(e) => setForm((p) => ({ ...p, rawName: e.target.value }))}
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">ĐVT</label>
-            <input
-              type="text"
-              placeholder="Hộp"
-              value={form.unit}
-              onChange={(e) => setForm((p) => ({ ...p, unit: e.target.value }))}
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Hạn sử dụng (HSD)
-            </label>
-            <input
-              type="date"
-              value={form.expDate}
-              onChange={(e) => setForm((p) => ({ ...p, expDate: e.target.value }))}
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Số lượng</label>
-            <input
-              type="number"
-              min={0}
-              value={form.quantity}
-              onChange={(e) => setForm((p) => ({ ...p, quantity: Number(e.target.value) }))}
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Tỷ lệ KM
-            </label>
-            <div className="flex items-center gap-1.5">
-              <select
-                value={isBogo ? 'bogo' : 'percent'}
-                onChange={(e) => {
-                  const nextMode = e.target.value;
-                  setForm((p) => ({
-                    ...p,
-                    discountRate:
-                      nextMode === 'bogo'
-                        ? BUY_1_GET_1_RATE
-                        : isBuyOneGetOneRate(p.discountRate)
-                          ? 10
-                          : p.discountRate,
-                  }));
-                }}
-                aria-label="Chọn hình thức khuyến mãi"
-                className="min-h-[42px] px-2.5 py-1.5 text-xs sm:text-sm font-medium border border-slate-300 rounded-lg bg-white flex-1 min-w-0"
-              >
-                <option value="percent">Giảm %</option>
-                <option value="bogo">Mua 1 tặng 1</option>
-              </select>
-              {!isBogo && (
-                <div className="relative w-20 shrink-0">
-                  <input
-                    type="number"
-                    min={1}
-                    max={100}
-                    value={form.discountRate}
-                    onChange={(e) => {
-                      const val = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-                      setForm((p) => ({ ...p, discountRate: val }));
-                    }}
-                    aria-label="Tỷ lệ phần trăm khuyến mãi"
-                    className="w-full min-h-[42px] pl-2.5 pr-6 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-                  />
-                  <span className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-500 pointer-events-none">
-                    %
-                  </span>
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Giá bán gốc (đ)
-            </label>
-            <input
-              type="number"
-              min={0}
-              value={form.regularPrice}
-              onChange={(e) =>
-                setForm((p) => ({ ...p, regularPrice: Number(e.target.value) }))
-              }
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              {isBogo ? 'Giá KM (= Giá bán)' : 'Giá sau KM (tự tính)'}
-            </label>
-            <div className="min-h-[42px] px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-sm flex items-center justify-between gap-2">
-              <span className="text-emerald-800 text-xs">
-                {isBogo ? 'M1T1:' : 'Còn:'}
-              </span>
-              <strong className="font-mono text-emerald-900 tabular-nums">
-                {previewPromoPrice.toLocaleString('vi-VN')} đ
-              </strong>
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Người PT</label>
-            {staffNameOptions.length > 0 ? (
-              <select
-                value={form.ptCode}
-                onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
-                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="">-- Chọn PT --</option>
-                {staffNameOptions.map((name) => (
-                  <option key={name} value={name}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                type="text"
-                value={form.ptCode}
-                onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
-                placeholder="Tên Người PT"
-                className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-              />
-            )}
-          </div>
-
-          <div className="sm:col-span-2 lg:col-span-3">
-            <label className="block text-xs font-medium text-slate-700 mb-1">Trạng thái</label>
-            <select
-              value={form.status}
-              onChange={(e) =>
-                setForm((p) => ({ ...p, status: e.target.value as PromotionItem['status'] }))
-              }
-              className="w-full min-h-[42px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
-            >
-              <option value="active">Đang áp dụng</option>
-              {form.status === 'scheduled' && (
-                <option value="scheduled">Sắp diễn ra</option>
-              )}
-              <option value="ended">Đã kết thúc</option>
-            </select>
-          </div>
-
-          <div className="sm:col-span-2 lg:col-span-3 flex items-end justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setFormOpen(false);
-                resetForm();
-              }}
-              className="min-h-[42px] px-4 rounded-lg border border-slate-300 bg-white text-sm text-slate-700 hover:bg-slate-50"
-            >
-              {isInline ? 'Hủy' : 'Đóng'}
-            </button>
-            <button
-              type="submit"
-              className="min-h-[42px] px-5 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 whitespace-nowrap"
-            >
-              {editingId ? 'Lưu điều chỉnh' : 'Lưu khuyến mãi'}
-            </button>
-          </div>
-        </div>
-      </form>
-    );
-  };
+  const hasCustomPtOption = Boolean(
+    form.ptCode &&
+      !staffNameOptions.some((name) => name.toLowerCase() === form.ptCode.toLowerCase())
+  );
+  const isModalBogo = isBuyOneGetOneRate(form.discountRate);
 
   return (
     <div className="space-y-4" onMouseMove={markInteraction} onKeyDown={markInteraction}>
@@ -1611,13 +1392,8 @@ export function PromotionsTab({
                 <button
                   type="button"
                   onClick={() => {
-                    if (editingId) {
-                      resetForm();
-                      setFormOpen(true);
-                    } else {
-                      resetForm();
-                      setFormOpen((v) => !v);
-                    }
+                    resetForm();
+                    setFormOpen(true);
                   }}
                   className="min-h-[40px] px-3.5 py-2 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 inline-flex items-center gap-1.5"
                 >
@@ -2130,8 +1906,6 @@ export function PromotionsTab({
           </div>
         )}
 
-        {/* Structured "Thêm khuyến mãi" Top Form (only for adding new entries) */}
-        {formOpen && !editingId && canEdit && renderPromotionForm(false)}
       </div>
 
       {/* Desktop Table & Mobile Vertical Cards */}
@@ -2200,7 +1974,7 @@ export function PromotionsTab({
                 visibleRows.map((item, idx) => {
                   const isEditingRow = editingId === item.id;
                   const isBogo = isBuyOneGetOneRate(item.discountRate);
-                  return [
+                  return (
                     <tr
                       key={item.id}
                       data-sync-row-id={item.id}
@@ -2304,11 +2078,8 @@ export function PromotionsTab({
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           <button
                             type="button"
-                            onClick={() => {
-                              if (isEditingRow) resetForm();
-                              else startEditItem(item);
-                            }}
-                            title={isEditingRow ? 'Đóng điều chỉnh' : 'Sửa khuyến mãi tại chỗ'}
+                            onClick={() => startEditItem(item)}
+                            title="Sửa thông tin khuyến mãi"
                             className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-medium inline-flex items-center gap-1 ${
                               isEditingRow
                                 ? 'border-blue-600 bg-blue-600 text-white'
@@ -2316,22 +2087,12 @@ export function PromotionsTab({
                             }`}
                           >
                             <Pencil className="h-3.5 w-3.5" />
-                            <span>{isEditingRow ? 'Đang sửa' : 'Sửa'}</span>
+                            <span>Sửa</span>
                           </button>
                         </td>
                       )}
-                    </tr>,
-                    isEditingRow && canEdit ? (
-                      <tr key={`${item.id}-inline-edit`}>
-                        <td
-                          colSpan={11 + (canDelete ? 1 : 0) + (canEdit ? 1 : 0) + 1}
-                          className="p-0"
-                        >
-                          {renderPromotionForm(true)}
-                        </td>
-                      </tr>
-                    ) : null,
-                  ];
+                    </tr>
+                  );
                 })
               )}
             </tbody>
@@ -2502,10 +2263,7 @@ export function PromotionsTab({
                     <div className="flex justify-end pt-1">
                       <button
                         type="button"
-                        onClick={() => {
-                          if (isEditingRow) resetForm();
-                          else startEditItem(item);
-                        }}
+                        onClick={() => startEditItem(item)}
                         className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 ${
                           isEditingRow
                             ? 'border-blue-600 bg-blue-600 text-white'
@@ -2513,14 +2271,8 @@ export function PromotionsTab({
                         }`}
                       >
                         <Pencil className="h-3.5 w-3.5" />
-                        <span>{isEditingRow ? 'Đóng điều chỉnh' : 'Điều chỉnh'}</span>
+                        <span>Điều chỉnh</span>
                       </button>
-                    </div>
-                  )}
-
-                  {isEditingRow && canEdit && (
-                    <div className="rounded-xl overflow-hidden border border-blue-200">
-                      {renderPromotionForm(true)}
                     </div>
                   )}
                 </div>
@@ -2540,6 +2292,294 @@ export function PromotionsTab({
           }}
         />
       </div>
+
+      {/* Modal: Thêm KM mới / Sửa thông tin Chương trình khuyến mãi */}
+      {isFormModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+          onClick={() => {
+            if (!saving) closeFormModal();
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="promo-form-modal-title"
+        >
+          <form
+            onSubmit={handleSave}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-xl"
+          >
+            {/* Modal Header */}
+            <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  {editingId ? (
+                    <Pencil className="h-4 w-4 text-blue-600 shrink-0" />
+                  ) : (
+                    <Plus className="h-4 w-4 text-blue-600 shrink-0" />
+                  )}
+                  <h3
+                    id="promo-form-modal-title"
+                    className="text-base font-bold text-slate-900 truncate"
+                  >
+                    {editingId
+                      ? 'Điều chỉnh chương trình khuyến mãi'
+                      : 'Thêm sản phẩm khuyến mãi mới'}
+                  </h3>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500 truncate">
+                  {editingId
+                    ? `${form.productCode || 'Mã hàng'}${form.rawName ? ` · ${form.rawName}` : ''}`
+                    : 'Nhập mã hàng để tự động tra cứu thông tin sản phẩm từ kho dữ liệu'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={closeFormModal}
+                aria-label="Đóng cửa sổ"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 disabled:opacity-50 shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-5 overflow-y-auto space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Mã hàng (tự tra kho) *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    autoFocus
+                    placeholder="Nhập mã hàng..."
+                    value={form.productCode}
+                    onChange={(e) => handleCodeLookup(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Mã vạch
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Tự điền hoặc nhập"
+                    value={form.barcode}
+                    onChange={(e) => setForm((p) => ({ ...p, barcode: e.target.value }))}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    ĐVT
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Hộp"
+                    value={form.unit}
+                    onChange={(e) => setForm((p) => ({ ...p, unit: e.target.value }))}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 lg:col-span-3">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tên hàng * (đuôi (B) tự tách thành icon B)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="VD: Vitamin C 500mg (B)"
+                    value={form.rawName}
+                    onChange={(e) => setForm((p) => ({ ...p, rawName: e.target.value }))}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Hạn sử dụng (HSD)
+                  </label>
+                  <input
+                    type="date"
+                    value={form.expDate}
+                    onChange={(e) => setForm((p) => ({ ...p, expDate: e.target.value }))}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Số lượng
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.quantity}
+                    onChange={(e) => setForm((p) => ({ ...p, quantity: Number(e.target.value) }))}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tỷ lệ KM
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={isModalBogo ? 'bogo' : 'percent'}
+                      onChange={(e) => {
+                        const nextMode = e.target.value;
+                        setForm((p) => ({
+                          ...p,
+                          discountRate:
+                            nextMode === 'bogo'
+                              ? BUY_1_GET_1_RATE
+                              : isBuyOneGetOneRate(p.discountRate)
+                                ? 10
+                                : p.discountRate,
+                        }));
+                      }}
+                      aria-label="Chọn hình thức khuyến mãi"
+                      className="min-h-[42px] px-2.5 py-2 text-xs sm:text-sm font-medium border border-slate-300 rounded-lg bg-white flex-1 min-w-0 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    >
+                      <option value="percent">Giảm %</option>
+                      <option value="bogo">Mua 1 tặng 1</option>
+                    </select>
+                    {!isModalBogo && (
+                      <div className="relative w-20 shrink-0">
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={form.discountRate}
+                          onChange={(e) => {
+                            const val = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                            setForm((p) => ({ ...p, discountRate: val }));
+                          }}
+                          aria-label="Tỷ lệ phần trăm khuyến mãi"
+                          className="w-full min-h-[42px] pl-2.5 pr-6 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                        <span className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-500 pointer-events-none">
+                          %
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Giá bán gốc (đ)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.regularPrice}
+                    onChange={(e) =>
+                      setForm((p) => ({ ...p, regularPrice: Number(e.target.value) }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {isModalBogo ? 'Giá KM (= Giá bán)' : 'Giá sau KM (tự tính)'}
+                  </label>
+                  <div className="min-h-[42px] px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-sm flex items-center justify-between gap-2">
+                    <span className="text-emerald-800 text-xs font-medium">
+                      {isModalBogo ? 'M1T1:' : 'Còn:'}
+                    </span>
+                    <strong className="font-mono text-emerald-900 tabular-nums">
+                      {previewPromoPrice.toLocaleString('vi-VN')} đ
+                    </strong>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Người PT
+                  </label>
+                  {staffNameOptions.length > 0 ? (
+                    <select
+                      value={form.ptCode}
+                      onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    >
+                      <option value="">-- Chọn PT --</option>
+                      {hasCustomPtOption && (
+                        <option value={form.ptCode}>{form.ptCode} (giá trị hiện tại)</option>
+                      )}
+                      {staffNameOptions.map((name) => (
+                        <option key={name} value={name}>
+                          {name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={form.ptCode}
+                      onChange={(e) => setForm((p) => ({ ...p, ptCode: e.target.value }))}
+                      placeholder="Tên Người PT"
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  )}
+                </div>
+
+                <div className="sm:col-span-2 lg:col-span-3">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Trạng thái
+                  </label>
+                  <select
+                    value={form.status}
+                    onChange={(e) =>
+                      setForm((p) => ({ ...p, status: e.target.value as PromotionItem['status'] }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  >
+                    <option value="active">Đang áp dụng</option>
+                    {form.status === 'scheduled' && (
+                      <option value="scheduled">Sắp diễn ra</option>
+                    )}
+                    <option value="ended">Đã kết thúc</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={closeFormModal}
+                className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="min-h-[40px] px-5 py-2 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
+              >
+                {saving
+                  ? 'Đang lưu...'
+                  : editingId
+                    ? 'Lưu điều chỉnh'
+                    : 'Lưu khuyến mãi'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       <ConfirmDialog
         open={confirmDelete}
