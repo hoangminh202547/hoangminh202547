@@ -19,6 +19,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { appCache, useDebouncedValue } from '../../lib/cache';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import {
   buildColumnIndexResolver,
   downloadExpiryTemplate,
@@ -298,6 +299,8 @@ export function ExpiryControlTab({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const hasLoadedOnceRef = useRef(false);
 
   const [catalogCache, setCatalogCache] = useState<ProductCatalogItem[]>([]);
   const [policyCache, setPolicyCache] = useState<SupplierPolicyItem[]>([]);
@@ -308,6 +311,7 @@ export function ExpiryControlTab({
   const [formOpen, setFormOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const captureScrollAnchor = useScrollAnchor([rows, editingId], editingId);
 
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 380);
@@ -700,10 +704,17 @@ export function ExpiryControlTab({
 
   const loadRows = useCallback(async () => {
     if (!client) {
+      hasLoadedOnceRef.current = false;
       setLoading(false);
+      setRefreshing(false);
       return;
     }
-    setLoading(true);
+    const isInitialLoad = !hasLoadedOnceRef.current;
+    if (isInitialLoad) {
+      setLoading(true);
+    } else {
+      setRefreshing(true);
+    }
     const hasPtFilter = debouncedPt.trim().length > 0;
     if (alertFilter === 'ALL' && !hasPtFilter) {
       const res = await fetchExpiryPage(client, {
@@ -716,6 +727,8 @@ export function ExpiryControlTab({
       });
       if (res.error) onNotify('error', res.error);
       else {
+        captureScrollAnchor();
+        hasLoadedOnceRef.current = true;
         setRows(dedupeRowsById(res.rows));
         setTotal(res.total);
         if (res.clampedPage && res.clampedPage !== page) {
@@ -753,6 +766,8 @@ export function ExpiryControlTab({
         const maxPage = Math.max(1, Math.ceil(totalFiltered / pageSize));
         const safePage = Math.min(Math.max(1, page), maxPage);
         const startIdx = (safePage - 1) * pageSize;
+        captureScrollAnchor();
+        hasLoadedOnceRef.current = true;
         setRows(filtered.slice(startIdx, startIdx + pageSize));
         setTotal(totalFiltered);
         if (safePage !== page) {
@@ -761,6 +776,7 @@ export function ExpiryControlTab({
       }
     }
     setLoading(false);
+    setRefreshing(false);
   }, [
     client,
     page,
@@ -773,6 +789,7 @@ export function ExpiryControlTab({
     resolveDbPtFilter,
     matchesPtFilter,
     resolveLiveExpiryRow,
+    captureScrollAnchor,
     onNotify,
   ]);
 
@@ -1118,6 +1135,7 @@ export function ExpiryControlTab({
         finalStatus === 'out_of_stock' ? 'Hết' : 'Đang KD'
       }, HSD ${formatViDate(expDate)})`
     );
+    captureScrollAnchor(editingId);
     resetForm();
     setFormOpen(false);
     void loadRows();
@@ -2175,8 +2193,12 @@ export function ExpiryControlTab({
                   <th className="py-3 px-3 text-center whitespace-nowrap">Điều chỉnh</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
-                {loading ? (
+              <tbody
+                className={`divide-y divide-slate-100 transition-opacity duration-150 ${
+                  refreshing ? 'opacity-80' : 'opacity-100'
+                }`}
+              >
+                {loading && visibleRows.length === 0 ? (
                   <tr>
                     <td colSpan={canDelete ? 14 : 13} className="py-8 text-center text-slate-500">
                       Đang tải dữ liệu hạn sử dụng...
@@ -2216,7 +2238,7 @@ export function ExpiryControlTab({
                           ? 'text-amber-700'
                           : 'text-slate-900';
                     return [
-                      <tr key={item.id} className={rowHighlight}>
+                      <tr key={item.id} data-sync-row-id={item.id} className={rowHighlight}>
                         {canDelete && (
                           <td className="py-3 px-3 align-top">
                             <input
@@ -2352,9 +2374,11 @@ export function ExpiryControlTab({
         {/* Mobile Portrait Vertical Cards (Compact by default; tap to expand full details) */}
         <div
           onScroll={() => scheduleZoomIdleReset()}
-          className={`md:hidden divide-y divide-slate-200 ${TABLE_ZOOM_CLASS[tableZoom]} transition-all duration-200 origin-top-left`}
+          className={`md:hidden divide-y divide-slate-200 ${TABLE_ZOOM_CLASS[tableZoom]} transition-all duration-200 origin-top-left ${
+            refreshing ? 'opacity-80' : 'opacity-100'
+          }`}
         >
-          {loading ? (
+          {loading && visibleRows.length === 0 ? (
             <div className="p-6 text-center text-sm text-slate-500">
               Đang tải dữ liệu hạn sử dụng...
             </div>
@@ -2393,6 +2417,7 @@ export function ExpiryControlTab({
               return (
                 <div
                   key={item.id}
+                  data-sync-row-id={item.id}
                   onClick={() => toggleMobileCardExpand(item.id)}
                   className={`p-3.5 space-y-2.5 text-[15px] cursor-pointer transition-colors ${
                     isEditingRow ? 'bg-blue-50/40' : 'active:bg-slate-50'

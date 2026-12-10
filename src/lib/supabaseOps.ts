@@ -300,6 +300,7 @@ export function useScopedRealtime(
     if (!client || !enabled || tables.length === 0) return;
 
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let visTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingWhileHidden = false;
 
     const triggerRefresh = () => {
@@ -324,7 +325,12 @@ export function useScopedRealtime(
       if (typeof document !== 'undefined' && !document.hidden && pendingWhileHidden) {
         if (timer) clearTimeout(timer);
         timer = null;
-        triggerRefresh();
+        if (visTimer) clearTimeout(visTimer);
+        // Let the browser complete tab/app viewport & scroll restoration before applying React updates
+        visTimer = setTimeout(() => {
+          visTimer = null;
+          triggerRefresh();
+        }, 180);
       }
     };
 
@@ -347,6 +353,7 @@ export function useScopedRealtime(
 
     return () => {
       if (timer) clearTimeout(timer);
+      if (visTimer) clearTimeout(visTimer);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
@@ -4797,3 +4804,86 @@ export async function fetchSupabaseUsageMetrics(
   usageInFlight.set(cacheKey, reqPromise);
   return reqPromise;
 }
+
+export type ManualSyncScope = 'returns' | 'promotions';
+
+export async function fetchLastManualSyncTime(
+  client: SupabaseClient,
+  scope: ManualSyncScope
+): Promise<Date | null> {
+  const settingKey =
+    scope === 'returns' ? 'manual_sync_returns_at' : 'manual_sync_promotions_at';
+  const targetId =
+    scope === 'returns' ? 'manual_sync_returns' : 'manual_sync_promotions';
+
+  const candidates: number[] = [];
+
+  try {
+    const [settingRes, logRes] = await Promise.all([
+      client
+        .from('system_settings')
+        .select('value,updated_at')
+        .eq('key', settingKey)
+        .maybeSingle(),
+      client
+        .from('activity_logs')
+        .select('changes,created_at')
+        .eq('target_id', targetId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]);
+
+    if (!settingRes.error && settingRes.data) {
+      const val = (settingRes.data.value || {}) as Record<string, unknown>;
+      const iso = typeof val.synced_at === 'string' ? val.synced_at : String(settingRes.data.updated_at || '');
+      const parsed = iso ? new Date(iso) : null;
+      if (parsed && !Number.isNaN(parsed.getTime())) {
+        candidates.push(parsed.getTime());
+      }
+    }
+
+    if (!logRes.error && logRes.data) {
+      const ch = (logRes.data.changes || {}) as Record<string, unknown>;
+      const iso = typeof ch.synced_at === 'string' ? ch.synced_at : String(logRes.data.created_at || '');
+      const parsed = iso ? new Date(iso) : null;
+      if (parsed && !Number.isNaN(parsed.getTime())) {
+        candidates.push(parsed.getTime());
+      }
+    }
+  } catch {
+    // Ignore transient fetch errors; localStorage fallback remains intact
+  }
+
+  if (candidates.length === 0) return null;
+  return new Date(Math.max(...candidates));
+}
+
+export async function saveManualSyncTime(
+  client: SupabaseClient,
+  scope: ManualSyncScope,
+  clickedAt: Date,
+  actorEmail: string
+): Promise<void> {
+  const iso = clickedAt.toISOString();
+  const settingKey =
+    scope === 'returns' ? 'manual_sync_returns_at' : 'manual_sync_promotions_at';
+
+  try {
+    const authCheck = await requireAuthenticatedSession(client);
+    if (!authCheck.ok) return;
+
+    await client.from('system_settings').upsert(
+      {
+        key: settingKey,
+        value: { synced_at: iso },
+        updated_by: authCheck.email || normalizeEmail(actorEmail),
+        updated_at: iso,
+      },
+      { onConflict: 'key' }
+    );
+  } catch {
+    // Non-manager roles cannot write system_settings; activity_logs still records the timestamp
+  }
+}
+

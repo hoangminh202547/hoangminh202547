@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { useDebouncedValue } from '../../lib/cache';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import {
   buildColumnIndexResolver,
   downloadPromotionTemplate,
@@ -45,9 +46,11 @@ import {
   fetchAllPromotionsForExport,
   fetchAllPromotionsForSync,
   fetchAuthorizedStaffOptions,
+  fetchLastManualSyncTime,
   fetchPromotionsPage,
   fetchPromotionSummaryStats,
   lookupCatalogItemDirect,
+  saveManualSyncTime,
   upsertPromotionItem,
   useScopedRealtime,
   type AuthorizedStaffOption,
@@ -214,6 +217,8 @@ export function PromotionsTab({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const hasLoadedOnceRef = useRef(false);
 
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 380);
@@ -234,6 +239,7 @@ export function PromotionsTab({
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const captureScrollAnchor = useScrollAnchor([rows, editingId], editingId);
   const [catalogCache, setCatalogCache] = useState<ProductCatalogItem[]>([]);
   const [staffOptions, setStaffOptions] = useState<AuthorizedStaffOption[]>([]);
   const [form, setForm] = useState({
@@ -273,14 +279,35 @@ export function PromotionsTab({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  // Idle auto-reset filters ONLY when user is NOT actively typing/interacting
+  // Idle auto-reset filters ONLY when user is NOT actively viewing/editing or returning from another view
   const lastInteractionRef = useRef<number>(Date.now());
   const markInteraction = () => {
     lastInteractionRef.current = Date.now();
   };
 
   useEffect(() => {
-    if (!autoResetIdle) return;
+    const bump = () => {
+      lastInteractionRef.current = Date.now();
+    };
+    const handleVisibility = () => {
+      if (!document.hidden) {
+        lastInteractionRef.current = Date.now();
+      }
+    };
+    window.addEventListener('scroll', bump, { passive: true });
+    window.addEventListener('pointerdown', bump, { passive: true });
+    window.addEventListener('keydown', bump, { passive: true });
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('scroll', bump);
+      window.removeEventListener('pointerdown', bump);
+      window.removeEventListener('keydown', bump);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!autoResetIdle || editingId !== null || formOpen) return;
     const hasFilter =
       search.trim() !== '' ||
       ptFilter.trim() !== '' ||
@@ -289,6 +316,10 @@ export function PromotionsTab({
     if (!hasFilter) return;
 
     const timer = window.setInterval(() => {
+      if (document.hidden) {
+        lastInteractionRef.current = Date.now();
+        return;
+      }
       if (Date.now() - lastInteractionRef.current > 60_000) {
         setSearch('');
         setPtFilter('');
@@ -298,7 +329,7 @@ export function PromotionsTab({
       }
     }, 10_000);
     return () => window.clearInterval(timer);
-  }, [autoResetIdle, search, ptFilter, statusFilter, bBadgeFilter]);
+  }, [autoResetIdle, editingId, formOpen, search, ptFilter, statusFilter, bBadgeFilter]);
 
   const latestCodeInputRef = useRef('');
   const codeLookupTimerRef = useRef<number | null>(null);
@@ -514,10 +545,17 @@ export function PromotionsTab({
 
   const loadRows = useCallback(async () => {
     if (!client) {
+      hasLoadedOnceRef.current = false;
       setLoading(false);
+      setRefreshing(false);
       return;
     }
-    setLoading(true);
+    const isInitialLoad = !hasLoadedOnceRef.current;
+    if (isInitialLoad) {
+      setLoading(true);
+    } else {
+      setRefreshing(true);
+    }
     const hasPtFilter = debouncedPt.trim().length > 0;
 
     if (!hasPtFilter) {
@@ -530,6 +568,8 @@ export function PromotionsTab({
       });
       if (res.error) onNotify('error', res.error);
       else {
+        captureScrollAnchor();
+        hasLoadedOnceRef.current = true;
         setRows(dedupePromotionsById(res.rows));
         setTotal(res.total);
         if (res.clampedPage && res.clampedPage !== page) {
@@ -552,6 +592,8 @@ export function PromotionsTab({
         const maxPage = Math.max(1, Math.ceil(totalFiltered / pageSize));
         const safePage = Math.min(Math.max(1, page), maxPage);
         const startIdx = (safePage - 1) * pageSize;
+        captureScrollAnchor();
+        hasLoadedOnceRef.current = true;
         setRows(filtered.slice(startIdx, startIdx + pageSize));
         setTotal(totalFiltered);
         if (safePage !== page) {
@@ -560,6 +602,7 @@ export function PromotionsTab({
       }
     }
     setLoading(false);
+    setRefreshing(false);
   }, [
     client,
     page,
@@ -569,6 +612,7 @@ export function PromotionsTab({
     statusFilter,
     bBadgeFilter,
     matchesPtFilter,
+    captureScrollAnchor,
     onNotify,
   ]);
 
@@ -576,22 +620,54 @@ export function PromotionsTab({
     void loadRows();
   }, [loadRows]);
 
+  useEffect(() => {
+    if (!client) return;
+    let active = true;
+    void fetchLastManualSyncTime(client, 'promotions').then((remoteDate) => {
+      if (!active || !remoteDate) return;
+      setLastRealtimeSyncedAt((prev) => {
+        if (prev && prev.getTime() >= remoteDate.getTime()) return prev;
+        try {
+          localStorage.setItem(PROMOS_SYNC_TIME_STORAGE_KEY, remoteDate.toISOString());
+        } catch {
+          // Ignore storage errors
+        }
+        return remoteDate;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [client]);
+
   const handleRealtimeRefresh = async () => {
     if (!client || realtimeRefreshing) return;
     const clickedAt = new Date();
-    setRealtimeRefreshing(true);
-    await Promise.all([loadAuxCaches(), loadRows()]);
     setLastRealtimeSyncedAt(clickedAt);
     try {
       localStorage.setItem(PROMOS_SYNC_TIME_STORAGE_KEY, clickedAt.toISOString());
     } catch {
       // Ignore storage errors
     }
-    setRealtimeRefreshing(false);
-    onNotify(
-      'success',
-      `Đã cập nhật chương trình khuyến mãi theo thời gian thực lúc ${formatRealtimeStamp(clickedAt)}`
-    );
+    setRealtimeRefreshing(true);
+    try {
+      await Promise.all([
+        loadAuxCaches(),
+        loadRows(),
+        saveManualSyncTime(client, 'promotions', clickedAt, user.email),
+      ]);
+      onLogActivity(
+        'update',
+        'manual_sync_promotions',
+        `Cập nhật thủ công Chương trình khuyến mãi lúc ${formatRealtimeStamp(clickedAt)}`
+      );
+      onNotify(
+        'success',
+        `Đã cập nhật chương trình khuyến mãi theo thời gian thực lúc ${formatRealtimeStamp(clickedAt)}`
+      );
+    } finally {
+      setRealtimeRefreshing(false);
+    }
   };
 
   useScopedRealtime(client, Boolean(client), ['promotions', 'product_catalog'], () => {
@@ -718,6 +794,7 @@ export function PromotionsTab({
       form.productCode,
       `${editingId ? 'Sửa' : 'Thêm'} KM ${form.productCode} (${formatDiscountRateLabel(form.discountRate)})`
     );
+    captureScrollAnchor(editingId);
     setFormOpen(false);
     resetForm();
     void loadRows();
@@ -1407,7 +1484,12 @@ export function PromotionsTab({
                 </span>
               </>
             ) : (
-              'Nhấn "Cập nhật ngay" để cập nhật chương trình khuyến mãi theo thời gian thực.'
+              <>
+                Nhấn &quot;Cập nhật ngay&quot; để cập nhật chương trình khuyến mãi lúc{' '}
+                <span className="font-mono font-bold tabular-nums text-emerald-700">
+                  --:--:-- · --/--/----
+                </span>
+              </>
             )}
           </p>
         </div>
@@ -2091,8 +2173,12 @@ export function PromotionsTab({
                 {canEdit && <th className="py-3 px-3 text-right">Sửa</th>}
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading ? (
+            <tbody
+              className={`divide-y divide-slate-100 transition-opacity duration-150 ${
+                refreshing ? 'opacity-80' : 'opacity-100'
+              }`}
+            >
+              {loading && visibleRows.length === 0 ? (
                 <tr>
                   <td
                     colSpan={11 + (canDelete ? 1 : 0) + (canEdit ? 1 : 0) + 1}
@@ -2117,6 +2203,7 @@ export function PromotionsTab({
                   return [
                     <tr
                       key={item.id}
+                      data-sync-row-id={item.id}
                       className={isEditingRow ? 'bg-blue-50/40' : 'hover:bg-slate-50/70'}
                     >
                       {canDelete && (
@@ -2252,8 +2339,12 @@ export function PromotionsTab({
         </div>
 
         {/* Mobile Portrait Vertical Cards */}
-        <div className="md:hidden divide-y divide-slate-200">
-          {loading ? (
+        <div
+          className={`md:hidden divide-y divide-slate-200 transition-opacity duration-150 ${
+            refreshing ? 'opacity-80' : 'opacity-100'
+          }`}
+        >
+          {loading && visibleRows.length === 0 ? (
             <div className="p-6 text-center text-sm text-slate-500">
               Đang tải chương trình khuyến mãi...
             </div>
@@ -2268,6 +2359,7 @@ export function PromotionsTab({
               return (
                 <div
                   key={item.id}
+                  data-sync-row-id={item.id}
                   className={`p-4 space-y-2.5 text-[15px] transition-colors ${
                     isEditingRow ? 'bg-blue-50/40' : ''
                   }`}

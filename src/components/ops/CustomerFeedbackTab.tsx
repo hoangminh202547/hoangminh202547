@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   Camera,
@@ -13,6 +13,7 @@ import {
 import { exportCustomerFeedbackToExcel } from '../../lib/excel';
 import { compressImageToWebP } from '../../lib/media';
 import { formatViDate, formatViDateTime, formatYmd, getWeekBoundsYmd, parseYmd } from '../../lib/scheduleMeta';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import {
   createCustomerFeedback,
   deleteCustomerFeedback,
@@ -58,6 +59,7 @@ export function CustomerFeedbackTab({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
   const [loading, setLoading] = useState(true);
+  const hasLoadedOnceRef = useRef(false);
   const [exporting, setExporting] = useState(false);
 
   // Filters
@@ -89,35 +91,43 @@ export function CustomerFeedbackTab({
     return dateValue.slice(0, 7);
   }, [dateScope, dateValue]);
 
+  useScrollAnchor([rows]);
+
   const loadRows = useCallback(async () => {
     if (!client) {
       setLoading(false);
       return;
     }
-    setLoading(true);
-    const [res, todayCnt] = await Promise.all([
-      fetchFeedbackPage(client, {
-        page,
-        pageSize,
-        datePrefix,
-        dateFrom: dateScope === 'week' ? weekBounds.mon : undefined,
-        dateTo: dateScope === 'week' ? weekBounds.sun : undefined,
-        ownerFilter: selectedStaffEmail || undefined,
-        categoryFilter,
-      }),
-      fetchMyTodayFeedbackCount(client, user.email, todayStr),
-    ]);
-    if (res.error) {
-      onNotify('error', res.error);
-    } else {
-      setRows(res.rows);
-      setTotal(res.total);
-      if (res.clampedPage && res.clampedPage !== page) {
-        setPage(res.clampedPage);
-      }
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
     }
-    setMyTodayCount(todayCnt);
-    setLoading(false);
+    try {
+      const [res, todayCnt] = await Promise.all([
+        fetchFeedbackPage(client, {
+          page,
+          pageSize,
+          datePrefix,
+          dateFrom: dateScope === 'week' ? weekBounds.mon : undefined,
+          dateTo: dateScope === 'week' ? weekBounds.sun : undefined,
+          ownerFilter: selectedStaffEmail || undefined,
+          categoryFilter,
+        }),
+        fetchMyTodayFeedbackCount(client, user.email, todayStr),
+      ]);
+      if (res.error) {
+        onNotify('error', res.error);
+      } else {
+        setRows(res.rows);
+        setTotal(res.total);
+        if (res.clampedPage && res.clampedPage !== page) {
+          setPage(res.clampedPage);
+        }
+      }
+      setMyTodayCount(todayCnt);
+    } finally {
+      hasLoadedOnceRef.current = true;
+      setLoading(false);
+    }
   }, [
     client,
     page,
@@ -556,7 +566,7 @@ export function CustomerFeedbackTab({
         </div>
 
         <div className="divide-y divide-slate-100">
-          {loading ? (
+          {loading && rows.length === 0 ? (
             <div className="p-6 text-sm text-slate-500">Đang tải danh sách ý kiến...</div>
           ) : rows.length === 0 ? (
             <div className="p-10 text-center text-sm text-slate-500">
@@ -567,7 +577,7 @@ export function CustomerFeedbackTab({
               const canDelete =
                 canDeleteAny || item.ownerEmail.toLowerCase() === user.email.toLowerCase();
               return (
-                <div key={item.id} className="p-4 flex items-start justify-between gap-4">
+                <div key={item.id} data-sync-row-id={item.id} className="p-4 flex items-start justify-between gap-4">
                   <div className="flex items-start gap-3 min-w-0">
                     <span className="text-xs font-mono text-slate-400 pt-1 tabular-nums">
                       #{(page - 1) * pageSize + idx + 1}

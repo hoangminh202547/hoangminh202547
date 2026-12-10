@@ -6,6 +6,7 @@ import {
   filterLogsLast60Days,
 } from '../lib/permissions';
 import { formatViDateTime } from '../lib/scheduleMeta';
+import { useScrollAnchor } from '../lib/useScrollAnchor';
 import type { ActivityAction, ActivityLog, ActivityModule } from '../types';
 
 interface ActivityLogTabProps {
@@ -50,6 +51,7 @@ export function ActivityLogTab({ logs, loading }: ActivityLogTabProps) {
   const [actionFilter, setActionFilter] = useState<'ALL' | ActivityAction>('ALL');
 
   const recentLogs = useMemo(() => filterLogsLast60Days(logs), [logs]);
+  useScrollAnchor([recentLogs]);
 
   const filteredLogs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -166,7 +168,7 @@ export function ActivityLogTab({ logs, loading }: ActivityLogTabProps) {
           </div>
         </div>
 
-        {loading ? (
+        {loading && logs.length === 0 ? (
           <div className="p-6 space-y-3">
             {[1, 2, 3].map((n) => (
               <div key={n} className="h-14 bg-slate-100 rounded-lg" />
@@ -192,7 +194,7 @@ export function ActivityLogTab({ logs, loading }: ActivityLogTabProps) {
               const changeEntries = Object.entries(log.changes || {});
 
               return (
-                <div key={log.id} className="p-4 sm:p-5 space-y-1.5 hover:bg-slate-50/70">
+                <div key={log.id} data-sync-row-id={log.id} className="p-4 sm:p-5 space-y-1.5 hover:bg-slate-50/70">
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-medium">
                     <span className={actionMeta.textClass}>{actionMeta.label}</span>
                     <span aria-hidden="true" className="text-slate-300">

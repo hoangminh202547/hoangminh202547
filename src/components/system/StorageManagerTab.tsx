@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   CheckSquare,
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '../../lib/media';
 import { formatViDate } from '../../lib/scheduleMeta';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import {
   STORAGE_BUCKET,
   createSignedMediaUrl,
@@ -43,6 +44,7 @@ export function StorageManagerTab({
   const [files, setFiles] = useState<StorageFileEntry[]>([]);
   const [referencedPaths, setReferencedPaths] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
+  const hasLoadedOnceRef = useRef(false);
 
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<'ALL' | StorageFileEntry['category']>('ALL');
@@ -54,23 +56,31 @@ export function StorageManagerTab({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
+  useScrollAnchor([files]);
+
   const loadStorage = useCallback(async () => {
     if (!client) {
       setLoading(false);
       return;
     }
-    setLoading(true);
-    const [listRes, refs] = await Promise.all([
-      listAllStorageObjectsRecursive(client, STORAGE_BUCKET),
-      getReferencedStoragePaths(client),
-    ]);
-    if (listRes.error) {
-      onNotify('error', `Lỗi đọc Storage: ${listRes.error}`);
-    } else {
-      setFiles(listRes.files);
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
     }
-    setReferencedPaths(refs);
-    setLoading(false);
+    try {
+      const [listRes, refs] = await Promise.all([
+        listAllStorageObjectsRecursive(client, STORAGE_BUCKET),
+        getReferencedStoragePaths(client),
+      ]);
+      if (listRes.error) {
+        onNotify('error', `Lỗi đọc Storage: ${listRes.error}`);
+      } else {
+        setFiles(listRes.files);
+      }
+      setReferencedPaths(refs);
+    } finally {
+      hasLoadedOnceRef.current = true;
+      setLoading(false);
+    }
   }, [client, onNotify]);
 
   useEffect(() => {
@@ -308,7 +318,7 @@ export function StorageManagerTab({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {loading ? (
+              {loading && files.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="py-8 text-center text-slate-500">
                     Đang đọc metadata bucket {STORAGE_BUCKET}...
@@ -325,7 +335,7 @@ export function StorageManagerTab({
                   const isReferenced = referencedPaths.has(f.path);
                   const canDeleteThis = canManageAll || f.ownerFolder === user.uid;
                   return (
-                    <tr key={f.path} className="hover:bg-slate-50/70">
+                    <tr key={f.path} data-sync-row-id={f.path} className="hover:bg-slate-50/70">
                       <td className="py-2.5 px-3">
                         <input
                           type="checkbox"
@@ -380,7 +390,7 @@ export function StorageManagerTab({
         </div>
 
         <div className="md:hidden divide-y divide-slate-200">
-          {loading ? (
+          {loading && files.length === 0 ? (
             <div className="p-6 text-center text-sm text-slate-500">
               Đang đọc metadata bucket {STORAGE_BUCKET}...
             </div>
@@ -393,7 +403,7 @@ export function StorageManagerTab({
               const isReferenced = referencedPaths.has(f.path);
               const canDeleteThis = canManageAll || f.ownerFolder === user.uid;
               return (
-                <div key={f.path} className="p-4 space-y-2 text-[15px]">
+                <div key={f.path} data-sync-row-id={f.path} className="p-4 space-y-2 text-[15px]">
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-start gap-2 min-w-0">
                       <input

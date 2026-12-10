@@ -12,6 +12,8 @@
     line-height: 1.5;
     color: #0f172a;
     background-color: #f8fafc;
+    overflow-anchor: auto;
+    scroll-behavior: auto;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
@@ -26,6 +28,7 @@
     font-family: var(--font-sans);
     color: #0f172a;
     background-color: #f8fafc;
+    overflow-anchor: auto;
   }
 
   h1, h2, h3 {

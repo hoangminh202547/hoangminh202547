@@ -20,6 +20,7 @@ import {
   normalizeEmail,
 } from '../lib/permissions';
 import { SCHEDULE_LEVEL_LABELS } from '../lib/scheduleMeta';
+import { useScrollAnchor } from '../lib/useScrollAnchor';
 import type {
   AuthorizedEmail,
   ModuleAccessFlags,
@@ -65,6 +66,7 @@ export function AccessControlTab({
   onDeleteMember,
   onNotify,
 }: AccessControlTabProps) {
+  useScrollAnchor([members]);
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<'ALL' | UserRole>('ALL');
 
@@ -334,7 +336,7 @@ export function AccessControlTab({
           </select>
         </div>
 
-        {loading ? (
+        {loading && members.length === 0 ? (
           <div className="p-6 space-y-3">
             {[1, 2, 3].map((n) => (
               <div key={n} className="h-14 bg-slate-100 rounded-lg" />
@@ -359,6 +361,7 @@ export function AccessControlTab({
               return (
                 <div
                   key={member.id}
+                  data-sync-row-id={member.id}
                   className="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 hover:bg-slate-50/70 transition-colors"
                 >
                   <div className="space-y-1 min-w-0">

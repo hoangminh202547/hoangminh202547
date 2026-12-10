@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
@@ -17,6 +17,7 @@ import { db } from '../../lib/firebase';
 import { compressImageToWebP } from '../../lib/media';
 import { ROLE_LABELS, SUPER_ADMIN_EMAIL, normalizeEmail } from '../../lib/permissions';
 import { formatViDate } from '../../lib/scheduleMeta';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import {
   adminUpdateStaffProfile,
   fetchUserProfiles,
@@ -71,6 +72,7 @@ export function StaffProfileTab({
   const [subTab, setSubTab] = useState<'profile' | 'directory'>('profile');
   const [profiles, setProfiles] = useState<UserProfileRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const hasLoadedOnceRef = useRef(false);
   const [search, setSearch] = useState('');
 
   // Editable personal profile form
@@ -109,6 +111,8 @@ export function StaffProfileTab({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [avatarPreview, editingPerson, savingEdit]);
 
+  useScrollAnchor([profiles, subTab], editingPerson?.email || null);
+
   const loadProfiles = useCallback(
     async (forceRefresh = false) => {
       if (!client) {
@@ -116,25 +120,31 @@ export function StaffProfileTab({
         setLoading(false);
         return;
       }
-      setLoading(true);
-      const list = await fetchUserProfiles(client, forceRefresh);
-      setProfiles(list);
-      const mine = list.find(
-        (p) =>
-          p.id === user.uid ||
-          normalizeEmail(p.email) === normalizeEmail(user.email)
-      );
-      if (mine) {
-        setDisplayName(mine.displayName || user.displayName);
-        setPosition(mine.position || '');
-        setBirthDate(mine.birthDate || '');
-        setGender(mine.gender || '');
-        setPhone(mine.phone || '');
-        setAvatarPath(mine.avatarPath || '');
-      } else {
-        setDisplayName(user.displayName);
+      if (!hasLoadedOnceRef.current) {
+        setLoading(true);
       }
-      setLoading(false);
+      try {
+        const list = await fetchUserProfiles(client, forceRefresh);
+        setProfiles(list);
+        const mine = list.find(
+          (p) =>
+            p.id === user.uid ||
+            normalizeEmail(p.email) === normalizeEmail(user.email)
+        );
+        if (mine) {
+          setDisplayName(mine.displayName || user.displayName);
+          setPosition(mine.position || '');
+          setBirthDate(mine.birthDate || '');
+          setGender(mine.gender || '');
+          setPhone(mine.phone || '');
+          setAvatarPath(mine.avatarPath || '');
+        } else {
+          setDisplayName(user.displayName);
+        }
+      } finally {
+        hasLoadedOnceRef.current = true;
+        setLoading(false);
+      }
     },
     [client, user.uid, user.email, user.displayName]
   );
@@ -565,7 +575,7 @@ export function StaffProfileTab({
             )}
           </div>
 
-          {loading ? (
+          {loading && profiles.length === 0 ? (
             <div className="p-6 text-sm text-slate-500">Đang tải danh sách nhân sự...</div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 p-4">
@@ -574,6 +584,7 @@ export function StaffProfileTab({
                 return (
                   <div
                     key={person.email}
+                    data-sync-row-id={person.email}
                     className="border border-slate-200 rounded-xl p-4 flex items-start gap-3"
                   >
                     {person.avatarPath ? (

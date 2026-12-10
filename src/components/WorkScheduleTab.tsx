@@ -45,6 +45,7 @@ import {
   useScopedRealtime,
   type AuthorizedStaffOption,
 } from '../lib/supabaseOps';
+import { useScrollAnchor } from '../lib/useScrollAnchor';
 import {
   canApproveWeekendOverQuotaDo,
   evaluateDoSubmission,
@@ -186,9 +187,11 @@ export function WorkScheduleTab({
   // Realtime Firestore state
   const [registrations, setRegistrations] = useState<ShiftRegistration[]>([]);
   const [regsLoading, setRegsLoading] = useState(true);
+  const hasLoadedRegsRef = useRef(false);
 
   const [officialSchedules, setOfficialSchedules] = useState<OfficialWorkSchedule[]>([]);
   const [schedulesLoading, setSchedulesLoading] = useState(true);
+  const hasLoadedSchedsRef = useRef(false);
 
   const [matrixConfig, setMatrixConfig] = useState<ScheduleMatrixConfig | null>(null);
   const [firestoreAccessIssue, setFirestoreAccessIssue] = useState<string | null>(null);
@@ -197,6 +200,7 @@ export function WorkScheduleTab({
   // Active authorized staff directory synced from Supabase user_access for non-admin roles
   const [directoryOptions, setDirectoryOptions] = useState<AuthorizedStaffOption[]>([]);
   const [directoryLoading, setDirectoryLoading] = useState(false);
+  const hasLoadedDirRef = useRef(false);
 
   // Week navigation shared across matrix & top header exports
   const [weekAnchor, setWeekAnchor] = useState<Date>(() => getMondayOfWeek(new Date()));
@@ -220,6 +224,11 @@ export function WorkScheduleTab({
   const firestoreAccessIssueRef = useRef<string | null>(null);
   firestoreAccessIssueRef.current = firestoreAccessIssue;
   const inFlightQuickShiftsRef = useRef<Set<string>>(new Set());
+
+  useScrollAnchor(
+    [officialSchedules, registrations, directoryOptions, subTab],
+    editingSchedule?.staffUid || presetStaffUid || null
+  );
 
   const appEmail = normalizeEmail(currentUser.email || '');
   const googleEmail = normalizeEmail(firebaseUser?.email || '');
@@ -312,17 +321,19 @@ export function WorkScheduleTab({
       return;
     }
 
-    setRegsLoading(true);
-    setSchedulesLoading(true);
+    if (!hasLoadedRegsRef.current) setRegsLoading(true);
+    if (!hasLoadedSchedsRef.current) setSchedulesLoading(true);
 
     const unsubRegs = subscribeShiftRegistrations(
       firebaseUser.uid,
       canManage,
       (rows) => {
         setRegistrations(rows);
+        hasLoadedRegsRef.current = true;
         setRegsLoading(false);
       },
       (err) => {
+        hasLoadedRegsRef.current = true;
         setRegsLoading(false);
         if (!firestoreAccessIssueRef.current) {
           onNotifyRef.current(
@@ -337,9 +348,11 @@ export function WorkScheduleTab({
       canEdit,
       (rows) => {
         setOfficialSchedules(rows);
+        hasLoadedSchedsRef.current = true;
         setSchedulesLoading(false);
       },
       (err) => {
+        hasLoadedSchedsRef.current = true;
         setSchedulesLoading(false);
         if (!firestoreAccessIssueRef.current) {
           onNotifyRef.current(
@@ -373,11 +386,14 @@ export function WorkScheduleTab({
         setDirectoryLoading(false);
         return;
       }
-      setDirectoryLoading(true);
+      if (!hasLoadedDirRef.current) {
+        setDirectoryLoading(true);
+      }
       try {
         const list = await fetchAuthorizedStaffOptions(supabaseClient, [], forceRefresh);
         setDirectoryOptions(list);
       } finally {
+        hasLoadedDirRef.current = true;
         setDirectoryLoading(false);
       }
     },

@@ -27,6 +27,7 @@ import {
   getShiftMeta,
   type WeekDayInfo,
 } from '../../lib/scheduleMeta';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import type {
   OfficialWorkSchedule,
   ScheduleMatrixConfig,
@@ -142,6 +143,12 @@ export function WeeklyMatrixTab({
   const [activeBrush, setActiveBrush] = useState<'modal' | ScheduleShiftCode>('modal');
   const [brushTrucDam, setBrushTrucDam] = useState(false);
   const [busyCellKey, setBusyCellKey] = useState<string | null>(null);
+  const hasRenderedRef = useRef(false);
+  if (!loading || staffDirectory.length > 0 || schedules.length > 0) {
+    hasRenderedRef.current = true;
+  }
+
+  useScrollAnchor([schedules, staffDirectory, weekDays]);
 
   useEffect(() => {
     try {
@@ -782,7 +789,7 @@ export function WeeklyMatrixTab({
 
       {/* Matrix Table (Desktop md+) */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        {loading ? (
+        {loading && !hasRenderedRef.current ? (
           <div className="p-6 space-y-3">
             {[1, 2, 3, 4].map((n) => (
               <div key={n} className="h-14 bg-slate-100 rounded-lg animate-pulse" />
@@ -834,7 +841,7 @@ export function WeeklyMatrixTab({
                     </tr>
                   ) : (
                     visibleRows.map((row, rowIdx) => (
-                      <tr key={row.staff.uid} className="group hover:bg-slate-50/40">
+                      <tr key={row.staff.uid} data-sync-row-id={row.staff.uid} className="group hover:bg-slate-50/40">
                         <td className="py-2.5 px-3.5 sticky left-0 bg-white group-hover:bg-slate-50 z-10 border-r border-slate-200 align-top">
                           <div className="flex items-start justify-between gap-1.5">
                             <div className="min-w-0">
@@ -1072,6 +1079,7 @@ export function WeeklyMatrixTab({
                           return (
                             <div
                               key={`${d.ymd}_${row.staff.uid}`}
+                              data-sync-row-id={`${d.ymd}_${row.staff.uid}`}
                               className="p-2.5 rounded-lg border border-slate-200 bg-white flex items-start justify-between gap-2"
                             >
                               <div className="min-w-0">

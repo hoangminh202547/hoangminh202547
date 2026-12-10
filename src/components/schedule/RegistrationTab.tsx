@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -24,6 +24,7 @@ import {
   getMondayOfWeek,
   isWeekendOverQuotaPendingDo,
 } from '../../lib/scheduleMeta';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import type {
   OfficialWorkSchedule,
   SchedulePermissionLevel,
@@ -97,6 +98,12 @@ export function RegistrationTab({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [approvingAll, setApprovingAll] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ShiftRegistration | null>(null);
+  const hasRenderedRef = useRef(false);
+  if (!loading || registrations.length > 0) {
+    hasRenderedRef.current = true;
+  }
+
+  useScrollAnchor([registrations]);
 
   const personalWeek1Regs = useMemo(
     () => countPersonalWeekRegistrations(registrations, currentUid, date1),
@@ -691,7 +698,7 @@ export function RegistrationTab({
         </div>
 
         {/* Content */}
-        {loading ? (
+        {loading && !hasRenderedRef.current && registrations.length === 0 ? (
           <div className="p-6 space-y-3">
             {[1, 2, 3, 4].map((n) => (
               <div key={n} className="h-12 bg-slate-100 rounded-lg animate-pulse" />
@@ -729,7 +736,7 @@ export function RegistrationTab({
                       (reg.staffUid === currentUid && reg.status === 'pending');
 
                     return (
-                      <tr key={reg.id} className="hover:bg-slate-50/70">
+                      <tr key={reg.id} data-sync-row-id={reg.id} className="hover:bg-slate-50/70">
                         <td className="py-3 px-4">
                           <p className="font-bold text-slate-900">{reg.staffName}</p>
                           <p className="text-[11px] text-slate-500">
@@ -841,7 +848,7 @@ export function RegistrationTab({
                   (reg.staffUid === currentUid && reg.status === 'pending');
 
                 return (
-                  <div key={reg.id} className="p-4 space-y-2.5">
+                  <div key={reg.id} data-sync-row-id={reg.id} className="p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
                       <div>
                         <p className="text-sm font-bold text-slate-900">

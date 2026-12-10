@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   CheckCircle2,
@@ -16,6 +16,7 @@ import { useDebouncedValue } from '../../lib/cache';
 import { exportAttendanceToExcel } from '../../lib/excel';
 import { normalizeEmail } from '../../lib/permissions';
 import { formatViDate, formatViDateTime, formatYmd } from '../../lib/scheduleMeta';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import {
   appendAttendanceNoteOrCheckout,
   createAttendanceCheckIn,
@@ -134,6 +135,7 @@ export function AttendanceTab({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
   const [loading, setLoading] = useState(true);
+  const hasLoadedOnceRef = useRef(false);
 
   const [filterMode, setFilterMode] = useState<'day' | 'month' | 'year' | 'all'>('month');
   const [filterDate, setFilterDate] = useState(() => formatYmd(new Date()));
@@ -178,6 +180,11 @@ export function AttendanceTab({
   const [deleteTarget, setDeleteTarget] = useState<AttendanceRecord | null>(null);
   const [exporting, setExporting] = useState(false);
 
+  const captureScrollAnchor = useScrollAnchor(
+    [rows, quickRecordId],
+    editTarget?.id || noteTarget?.id || quickRecordId || null
+  );
+
   const datePrefix = useMemo(() => {
     if (filterMode === 'all') return '';
     if (filterMode === 'day') return filterDate.slice(0, 10);
@@ -190,27 +197,33 @@ export function AttendanceTab({
       setLoading(false);
       return;
     }
-    setLoading(true);
-    const [res, ownToday] = await Promise.all([
-      fetchAttendancePage(client, {
-        page,
-        pageSize,
-        search: debouncedSearch,
-        datePrefix,
-      }),
-      fetchMyTodayAttendance(client, user.email, todayStr),
-    ]);
-    if (res.error) {
-      onNotify('error', res.error);
-    } else {
-      setRows(res.rows);
-      setTotal(res.total);
-      if (res.clampedPage && res.clampedPage !== page) {
-        setPage(res.clampedPage);
-      }
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
     }
-    setMyTodayRecords(ownToday);
-    setLoading(false);
+    try {
+      const [res, ownToday] = await Promise.all([
+        fetchAttendancePage(client, {
+          page,
+          pageSize,
+          search: debouncedSearch,
+          datePrefix,
+        }),
+        fetchMyTodayAttendance(client, user.email, todayStr),
+      ]);
+      if (res.error) {
+        onNotify('error', res.error);
+      } else {
+        setRows(res.rows);
+        setTotal(res.total);
+        if (res.clampedPage && res.clampedPage !== page) {
+          setPage(res.clampedPage);
+        }
+      }
+      setMyTodayRecords(ownToday);
+    } finally {
+      hasLoadedOnceRef.current = true;
+      setLoading(false);
+    }
   }, [client, page, pageSize, debouncedSearch, datePrefix, user.email, todayStr, onNotify]);
 
   useEffect(() => {
@@ -389,6 +402,7 @@ export function AttendanceTab({
       return;
     }
 
+    captureScrollAnchor(target.id);
     setQuickNoteContent('');
     setQuickActionMode('note_only');
     onNotify(
@@ -444,6 +458,7 @@ export function AttendanceTab({
       onNotify('error', res.error);
       return;
     }
+    captureScrollAnchor(noteTarget.id);
     onNotify('success', 'Đã lưu cập nhật chấm công.');
     onLogActivity('update', noteTarget.id, `Cập nhật chấm công: ${NOTE_TYPE_LABELS[noteType]}`);
     setNoteTarget(null);
@@ -497,6 +512,7 @@ export function AttendanceTab({
       onNotify('error', res.error);
       return;
     }
+    captureScrollAnchor(editTarget.id);
     onNotify('success', 'Đã điều chỉnh thông tin chấm công.');
     onLogActivity('update', editTarget.id, `Điều chỉnh chấm công ${editTarget.employeeName} (${editWorkDate})`);
     setEditTarget(null);
@@ -511,6 +527,7 @@ export function AttendanceTab({
     if (res.error) {
       onNotify('error', res.error);
     } else {
+      captureScrollAnchor();
       onNotify('success', 'Đã xóa bản ghi chấm công.');
       onLogActivity(
         'delete',
@@ -956,7 +973,7 @@ export function AttendanceTab({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {loading ? (
+              {loading && rows.length === 0 ? (
                 Array.from({ length: 4 }).map((_, i) => (
                   <tr key={i}>
                     <td colSpan={7} className="py-4 px-4">
@@ -975,7 +992,7 @@ export function AttendanceTab({
                   const badge = STATUS_BADGE[r.status] || STATUS_BADGE.checked_in;
                   const editable = canModifyRecord(r);
                   return (
-                    <tr key={r.id} className="hover:bg-slate-50/70">
+                    <tr key={r.id} data-sync-row-id={r.id} className="hover:bg-slate-50/70">
                       <td className="py-3 px-4 font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
                         {formatViDate(r.workDate)}
                       </td>
@@ -1076,7 +1093,7 @@ export function AttendanceTab({
 
         {/* Mobile Portrait Vertical Cards */}
         <div className="md:hidden divide-y divide-slate-200">
-          {loading ? (
+          {loading && rows.length === 0 ? (
             <div className="p-6 text-center text-sm text-slate-500">
               Đang tải dữ liệu chấm công...
             </div>
@@ -1089,7 +1106,7 @@ export function AttendanceTab({
               const badge = STATUS_BADGE[r.status] || STATUS_BADGE.checked_in;
               const editable = canModifyRecord(r);
               return (
-                <div key={r.id} className="p-4 space-y-2.5 text-[15px]">
+                <div key={r.id} data-sync-row-id={r.id} className="p-4 space-y-2.5 text-[15px]">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <p className="font-bold text-slate-900">{r.employeeName}</p>

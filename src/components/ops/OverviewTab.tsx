@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   AlertTriangle,
@@ -14,6 +14,7 @@ import {
 import { extractShortStaffName } from '../../lib/permissions';
 import { formatDiscountRateLabel } from '../../lib/promoUtils';
 import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import {
   fetchOverviewSummary,
   useScopedRealtime,
@@ -52,18 +53,28 @@ export function OverviewTab({
 }: OverviewTabProps) {
   const [summary, setSummary] = useState<OverviewSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const hasLoadedOnceRef = useRef(false);
+
+  useScrollAnchor([summary]);
 
   const loadSummary = useCallback(async (forceRefresh = false) => {
     if (!client) {
       setLoading(false);
       return;
     }
-    setLoading(true);
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
+    } else {
+      setRefreshing(true);
+    }
     try {
       const res = await fetchOverviewSummary(client, user.email, forceRefresh);
       setSummary(res);
     } finally {
+      hasLoadedOnceRef.current = true;
       setLoading(false);
+      setRefreshing(false);
     }
   }, [client, user.email]);
 
@@ -107,10 +118,10 @@ export function OverviewTab({
         <button
           type="button"
           onClick={() => void loadSummary(true)}
-          disabled={loading || !client}
+          disabled={loading || refreshing || !client}
           className="min-h-[42px] px-4 py-2 inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
         >
-          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`h-4 w-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
           <span>Làm mới</span>
         </button>
       </div>
@@ -130,7 +141,7 @@ export function OverviewTab({
               <span className="text-xs font-medium text-slate-500">Lịch làm việc hôm nay</span>
               <CalendarDays className="h-4 w-4 text-blue-600" />
             </div>
-            {loading ? (
+            {loading && !summary ? (
               <div className="mt-3 h-10 bg-slate-100 rounded animate-pulse" />
             ) : summary && summary.myTodaySchedules.length > 0 ? (
               <div className="mt-2.5 space-y-1.5">
@@ -172,7 +183,7 @@ export function OverviewTab({
               <span className="text-xs font-medium text-slate-500">Trạng thái chấm công</span>
               <Clock className="h-4 w-4 text-emerald-600" />
             </div>
-            {loading ? (
+            {loading && !summary ? (
               <div className="mt-3 h-10 bg-slate-100 rounded animate-pulse" />
             ) : summary?.myTodayAttendance ? (
               <div className="mt-2.5">
@@ -215,7 +226,7 @@ export function OverviewTab({
               <span className="text-xs font-medium text-slate-500">Ý kiến khách hàng hôm nay</span>
               <MessageSquareText className="h-4 w-4 text-blue-600" />
             </div>
-            {loading ? (
+            {loading && !summary ? (
               <div className="mt-3 h-10 bg-slate-100 rounded animate-pulse" />
             ) : (
               <div className="mt-2.5">
@@ -265,7 +276,7 @@ export function OverviewTab({
               <AlertTriangle className="h-4 w-4 text-amber-600" />
             </div>
             <p className="mt-2 text-2xl font-bold text-amber-700 tabular-nums">
-              {loading ? '—' : summary?.expiringSoonCount ?? 0}
+              {loading && !summary ? '—' : summary?.expiringSoonCount ?? 0}
             </p>
             <p className="mt-1 text-xs text-slate-500">Kiểm tra hạn sử dụng &amp; chính sách đổi trả</p>
           </button>
@@ -281,7 +292,7 @@ export function OverviewTab({
               <RotateCcw className="h-4 w-4 text-red-600" />
             </div>
             <p className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-              {loading ? '—' : summary?.processingReturnsCount ?? 0}
+              {loading && !summary ? '—' : summary?.processingReturnsCount ?? 0}
             </p>
             <p className="mt-1 text-xs text-slate-500">Cập nhật tiến độ với nhà cung cấp</p>
           </button>
@@ -297,7 +308,7 @@ export function OverviewTab({
               <Tag className="h-4 w-4 text-emerald-600" />
             </div>
             <p className="mt-2 text-2xl font-bold text-emerald-700 tabular-nums">
-              {loading ? '—' : summary?.activePromosCount ?? 0}
+              {loading && !summary ? '—' : summary?.activePromosCount ?? 0}
             </p>
             <p className="mt-1 text-xs text-slate-500">Theo dõi giá KM &amp; tồn HSD ngắn</p>
           </button>
@@ -317,7 +328,7 @@ export function OverviewTab({
                   Cảnh báo rút huỷ hàng
                 </h3>
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800 tabular-nums">
-                  {loading ? '—' : tomorrowWithdrawPromos.length} mã
+                  {loading && !summary ? '—' : tomorrowWithdrawPromos.length} mã
                 </span>
               </div>
               <p className="mt-0.5 text-xs text-slate-600">
@@ -342,7 +353,7 @@ export function OverviewTab({
           )}
         </div>
 
-        {loading ? (
+        {loading && !summary ? (
           <div className="mt-4 h-16 bg-slate-100 rounded-lg animate-pulse" />
         ) : tomorrowWithdrawPromos.length === 0 ? (
           <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">

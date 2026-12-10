@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   CheckSquare,
@@ -9,6 +9,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useDebouncedValue } from '../../lib/cache';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import {
   buildColumnIndexResolver,
   downloadCatalogTemplate,
@@ -100,6 +101,11 @@ export function DataWarehouseTab({
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 380);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const loadedSubTabsRef = useRef<{ catalog: boolean; policies: boolean }>({
+    catalog: false,
+    policies: false,
+  });
 
   // Catalog state
   const [catalogRows, setCatalogRows] = useState<ProductCatalogItem[]>([]);
@@ -137,12 +143,21 @@ export function DataWarehouseTab({
   const [deletingAll, setDeletingAll] = useState(false);
   const [importing, setImporting] = useState(false);
 
+  const captureScrollAnchor = useScrollAnchor([subTab, catalogRows, policyRows]);
+
   const loadData = useCallback(async () => {
     if (!client) {
+      loadedSubTabsRef.current = { catalog: false, policies: false };
       setLoading(false);
+      setRefreshing(false);
       return;
     }
-    setLoading(true);
+    const isInitialLoad = !loadedSubTabsRef.current[subTab];
+    if (isInitialLoad) {
+      setLoading(true);
+    } else {
+      setRefreshing(true);
+    }
     if (subTab === 'catalog') {
       const res = await fetchCatalogPage(client, {
         page,
@@ -151,6 +166,8 @@ export function DataWarehouseTab({
       });
       if (res.error) onNotify('error', res.error);
       else {
+        captureScrollAnchor();
+        loadedSubTabsRef.current.catalog = true;
         setCatalogRows(res.rows);
         setCatalogTotal(res.total);
         if (res.clampedPage && res.clampedPage !== page) {
@@ -165,6 +182,8 @@ export function DataWarehouseTab({
       });
       if (res.error) onNotify('error', res.error);
       else {
+        captureScrollAnchor();
+        loadedSubTabsRef.current.policies = true;
         setPolicyRows(res.rows);
         setPolicyTotal(res.total);
         if (res.clampedPage && res.clampedPage !== page) {
@@ -173,7 +192,8 @@ export function DataWarehouseTab({
       }
     }
     setLoading(false);
-  }, [client, subTab, page, pageSize, debouncedSearch, onNotify]);
+    setRefreshing(false);
+  }, [client, subTab, page, pageSize, debouncedSearch, captureScrollAnchor, onNotify]);
 
   useEffect(() => {
     void loadData();
@@ -1414,8 +1434,12 @@ export function DataWarehouseTab({
                   <th className="py-3 px-3">Nhà cung cấp</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
-                {loading ? (
+              <tbody
+                className={`divide-y divide-slate-100 transition-opacity duration-150 ${
+                  refreshing ? 'opacity-80' : 'opacity-100'
+                }`}
+              >
+                {loading && catalogRows.length === 0 ? (
                   <tr>
                     <td colSpan={canEdit ? 8 : 7} className="py-8 text-center text-slate-500">
                       Đang tải danh mục hàng...
@@ -1429,7 +1453,7 @@ export function DataWarehouseTab({
                   </tr>
                 ) : (
                   catalogRows.map((item, idx) => (
-                    <tr key={item.id} className="hover:bg-slate-50/60">
+                    <tr key={item.id} data-sync-row-id={item.id} className="hover:bg-slate-50/60">
                       {canEdit && (
                         <td className="py-3 px-3">
                           <input
@@ -1484,8 +1508,12 @@ export function DataWarehouseTab({
                   <th className="py-3 px-3">Đổi trả SP</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
-                {loading ? (
+              <tbody
+                className={`divide-y divide-slate-100 transition-opacity duration-150 ${
+                  refreshing ? 'opacity-80' : 'opacity-100'
+                }`}
+              >
+                {loading && policyRows.length === 0 ? (
                   <tr>
                     <td colSpan={canEdit ? 7 : 6} className="py-8 text-center text-slate-500">
                       Đang tải chính sách NCC...
@@ -1499,7 +1527,7 @@ export function DataWarehouseTab({
                   </tr>
                 ) : (
                   policyRows.map((item, idx) => (
-                    <tr key={item.id} className="hover:bg-slate-50/60">
+                    <tr key={item.id} data-sync-row-id={item.id} className="hover:bg-slate-50/60">
                       {canEdit && (
                         <td className="py-3 px-3">
                           <input
@@ -1536,8 +1564,12 @@ export function DataWarehouseTab({
         </div>
 
         {/* Mobile Portrait Vertical Cards */}
-        <div className="md:hidden divide-y divide-slate-200">
-          {loading ? (
+        <div
+          className={`md:hidden divide-y divide-slate-200 transition-opacity duration-150 ${
+            refreshing ? 'opacity-80' : 'opacity-100'
+          }`}
+        >
+          {loading && (subTab === 'catalog' ? catalogRows.length === 0 : policyRows.length === 0) ? (
             <div className="p-6 text-center text-sm text-slate-500">Đang tải dữ liệu...</div>
           ) : subTab === 'catalog' ? (
             catalogRows.length === 0 ? (
@@ -1546,7 +1578,7 @@ export function DataWarehouseTab({
               </div>
             ) : (
               catalogRows.map((item, idx) => (
-                <div key={item.id} className="p-4 space-y-2.5 text-[15px]">
+                <div key={item.id} data-sync-row-id={item.id} className="p-4 space-y-2.5 text-[15px]">
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       {canEdit && (
@@ -1601,7 +1633,7 @@ export function DataWarehouseTab({
             </div>
           ) : (
             policyRows.map((item, idx) => (
-              <div key={item.id} className="p-4 space-y-2.5 text-[15px]">
+              <div key={item.id} data-sync-row-id={item.id} className="p-4 space-y-2.5 text-[15px]">
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     {canEdit && (

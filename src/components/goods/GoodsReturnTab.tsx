@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { appCache, useDebouncedValue } from '../../lib/cache';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import {
   buildColumnIndexResolver,
   downloadReturnTemplate,
@@ -36,10 +37,12 @@ import {
   fetchAllPoliciesForCache,
   fetchAllReturnsForExport,
   fetchAuthorizedStaffOptions,
+  fetchLastManualSyncTime,
   fetchReturnFilterOptions,
   fetchReturnKeysForSmartFilter,
   fetchReturnsPage,
   fetchReturnSummaryStats,
+  saveManualSyncTime,
   upsertReturnRecord,
   useScopedRealtime,
   type AuthorizedStaffOption,
@@ -225,6 +228,8 @@ export function GoodsReturnTab({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const hasLoadedOnceRef = useRef(false);
   const [importing, setImporting] = useState(false);
   const [returnSyncPreview, setReturnSyncPreview] = useState<ReturnSyncPreview | null>(null);
   const [showDuplicatesList, setShowDuplicatesList] = useState(false);
@@ -247,6 +252,7 @@ export function GoodsReturnTab({
   const supplierComboRef = useRef<HTMLDivElement | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editingRecord, setEditingRecord] = useState<ReturnRecordItem | null>(null);
+  const captureScrollAnchor = useScrollAnchor([rows, editingRecord?.id], editingRecord?.id);
   const [expandedMobilePolicyIds, setExpandedMobilePolicyIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -420,10 +426,17 @@ export function GoodsReturnTab({
 
   const loadRows = useCallback(async () => {
     if (!client) {
+      hasLoadedOnceRef.current = false;
       setLoading(false);
+      setRefreshing(false);
       return;
     }
-    setLoading(true);
+    const isInitialLoad = !hasLoadedOnceRef.current;
+    if (isInitialLoad) {
+      setLoading(true);
+    } else {
+      setRefreshing(true);
+    }
     const res = await fetchReturnsPage(client, {
       page,
       pageSize,
@@ -436,6 +449,8 @@ export function GoodsReturnTab({
     });
     if (res.error) onNotify('error', res.error);
     else {
+      captureScrollAnchor();
+      hasLoadedOnceRef.current = true;
       setRows(res.rows);
       setTotal(res.total);
       if (res.clampedPage && res.clampedPage !== page) {
@@ -443,6 +458,7 @@ export function GoodsReturnTab({
       }
     }
     setLoading(false);
+    setRefreshing(false);
   }, [
     client,
     page,
@@ -453,6 +469,7 @@ export function GoodsReturnTab({
     ptFilter,
     progressFilter,
     sortBy,
+    captureScrollAnchor,
     onNotify,
   ]);
 
@@ -460,22 +477,54 @@ export function GoodsReturnTab({
     void loadRows();
   }, [loadRows]);
 
+  useEffect(() => {
+    if (!client) return;
+    let active = true;
+    void fetchLastManualSyncTime(client, 'returns').then((remoteDate) => {
+      if (!active || !remoteDate) return;
+      setLastRealtimeSyncedAt((prev) => {
+        if (prev && prev.getTime() >= remoteDate.getTime()) return prev;
+        try {
+          localStorage.setItem(RETURNS_SYNC_TIME_STORAGE_KEY, remoteDate.toISOString());
+        } catch {
+          // Ignore storage errors
+        }
+        return remoteDate;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [client]);
+
   const handleRealtimeRefresh = async () => {
     if (!client || realtimeRefreshing) return;
     const clickedAt = new Date();
-    setRealtimeRefreshing(true);
-    await Promise.all([loadRows(), loadAuxOptions(true)]);
     setLastRealtimeSyncedAt(clickedAt);
     try {
       localStorage.setItem(RETURNS_SYNC_TIME_STORAGE_KEY, clickedAt.toISOString());
     } catch {
       // Ignore storage errors
     }
-    setRealtimeRefreshing(false);
-    onNotify(
-      'success',
-      `Đã cập nhật đổi trả hàng hoá theo thời gian thực lúc ${formatRealtimeStamp(clickedAt)}`
-    );
+    setRealtimeRefreshing(true);
+    try {
+      await Promise.all([
+        loadRows(),
+        loadAuxOptions(true),
+        saveManualSyncTime(client, 'returns', clickedAt, user.email),
+      ]);
+      onLogActivity(
+        'update',
+        'manual_sync_returns',
+        `Cập nhật thủ công Đổi trả hàng hoá lúc ${formatRealtimeStamp(clickedAt)}`
+      );
+      onNotify(
+        'success',
+        `Đã cập nhật đổi trả hàng hoá theo thời gian thực lúc ${formatRealtimeStamp(clickedAt)}`
+      );
+    } finally {
+      setRealtimeRefreshing(false);
+    }
   };
 
   useScopedRealtime(client, Boolean(client), ['return_records'], () => {
@@ -564,6 +613,7 @@ export function GoodsReturnTab({
       isEdit ? 'Đã cập nhật thông tin phiếu đổi trả.' : 'Đã ghi nhận phiếu đổi trả hàng hóa.'
     );
     onLogActivity(isEdit ? 'update' : 'create', editingRecord?.id || form.supplierSystemName, noteText);
+    captureScrollAnchor(editingRecord?.id);
     resetForm();
     setFormOpen(false);
     void loadRows();
@@ -1125,7 +1175,12 @@ export function GoodsReturnTab({
                 </span>
               </>
             ) : (
-              'Nhấn "Cập nhật ngay" để cập nhật đổi trả hàng hoá theo thời gian thực.'
+              <>
+                Nhấn &quot;Cập nhật ngay&quot; để cập nhật đổi trả hàng hoá lúc{' '}
+                <span className="font-mono font-bold tabular-nums text-emerald-700">
+                  --:--:-- · --/--/----
+                </span>
+              </>
             )}
           </p>
         </div>
@@ -1677,8 +1732,12 @@ export function GoodsReturnTab({
                 </th>
               </tr>
             </thead>
-            <tbody>
-              {loading ? (
+            <tbody
+              className={`transition-opacity duration-150 ${
+                refreshing ? 'opacity-80' : 'opacity-100'
+              }`}
+            >
+              {loading && visibleRows.length === 0 ? (
                 <tr>
                   <td
                     colSpan={9}
@@ -1704,6 +1763,7 @@ export function GoodsReturnTab({
                   return [
                     <tr
                       key={item.id}
+                      data-sync-row-id={item.id}
                       className={`transition-colors ${
                         isEditingRow ? 'bg-blue-50/40' : 'hover:bg-slate-50/80'
                       }`}
@@ -1836,8 +1896,12 @@ export function GoodsReturnTab({
         </div>
 
         {/* Mobile Portrait Vertical Cards */}
-        <div className="md:hidden divide-y divide-black/20">
-          {loading ? (
+        <div
+          className={`md:hidden divide-y divide-black/20 transition-opacity duration-150 ${
+            refreshing ? 'opacity-80' : 'opacity-100'
+          }`}
+        >
+          {loading && visibleRows.length === 0 ? (
             <div className="p-6 text-center text-sm text-slate-500">Đang tải hồ sơ đổi trả...</div>
           ) : visibleRows.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500">
@@ -1850,6 +1914,7 @@ export function GoodsReturnTab({
               return (
                 <div
                   key={item.id}
+                  data-sync-row-id={item.id}
                   className={`p-4 space-y-2.5 text-[15px] transition-colors ${
                     isEditingRow ? 'bg-blue-50/40' : ''
                   }`}

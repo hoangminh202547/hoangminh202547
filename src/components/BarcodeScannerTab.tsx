@@ -20,6 +20,7 @@ import {
 import { exportBarcodesToCsv, exportBarcodesToExcel } from '../lib/excel';
 import { extractShortStaffName, normalizeEmail } from '../lib/permissions';
 import { formatViDateTime, formatYmd } from '../lib/scheduleMeta';
+import { useScrollAnchor } from '../lib/useScrollAnchor';
 import {
   fetchAuthorizedStaffOptions,
   type AuthorizedStaffOption,
@@ -73,7 +74,73 @@ const SUPPORTED_FORMATS = [
   Html5QrcodeSupportedFormats.CODE_93,
   Html5QrcodeSupportedFormats.ITF,
   Html5QrcodeSupportedFormats.DATA_MATRIX,
+  Html5QrcodeSupportedFormats.CODABAR,
 ];
+
+const NATIVE_FORMAT_MAP: Record<string, string> = {
+  ean_13: 'EAN_13',
+  ean_8: 'EAN_8',
+  upc_a: 'UPC_A',
+  upc_e: 'UPC_E',
+  code_128: 'CODE_128',
+  code_39: 'CODE_39',
+  code_93: 'CODE_93',
+  itf: 'ITF',
+  qr_code: 'QR_CODE',
+  data_matrix: 'DATA_MATRIX',
+  codabar: 'CODABAR',
+};
+
+interface NativeDetectedBarcode {
+  rawValue?: string;
+  format?: string;
+  boundingBox?: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+}
+
+interface NativeBarcodeDetector {
+  detect: (
+    source: HTMLVideoElement | HTMLCanvasElement | ImageBitmap
+  ) => Promise<NativeDetectedBarcode[]>;
+}
+
+interface NativeBarcodeDetectorCtor {
+  new (options?: { formats?: string[] }): NativeBarcodeDetector;
+  getSupportedFormats?: () => Promise<string[]>;
+}
+
+interface ExtendedCameraCapabilities {
+  focusMode?: string[];
+  focusDistance?: { min?: number; max?: number; step?: number };
+  zoom?: { min?: number; max?: number; step?: number };
+  torch?: boolean;
+  pointsOfInterest?: unknown;
+  exposureMode?: string[];
+  whiteBalanceMode?: string[];
+}
+
+function pickBestRearCamera(
+  available: Array<{ id: string; label: string }>
+): { id: string; label: string } | null {
+  if (available.length === 0) return null;
+  const scored = available.map((cam, idx) => {
+    const label = (cam.label || '').toLowerCase();
+    let score = 0;
+    if (/back|rear|environment|sau/.test(label)) score += 100;
+    if (/front|user|trước|facetime|integrated|webcam/.test(label)) score -= 80;
+    if (/macro|cận|main|chính|wide/.test(label) && !/ultra/.test(label)) score += 35;
+    if (/camera2 0|0, facing back/.test(label)) score += 25;
+    if (/ultra|0\.5x|tele|depth|tof|mono|ir/.test(label)) score -= 45;
+    // Slight preference for first/main camera when scores tie
+    return { cam, score: score - idx * 0.1 };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored[0]?.cam ?? null;
+}
 
 function playScanBeep() {
   try {
@@ -242,11 +309,23 @@ export function BarcodeScannerTab({
   const [selectedCameraId, setSelectedCameraId] = useState<string>('');
   const [lastScannedFlash, setLastScannedFlash] = useState<string | null>(null);
   const [focusLabel, setFocusLabel] = useState<string>('');
+  const [focusModeSetting, setFocusModeSetting] = useState<'auto' | 'macro'>('auto');
+  const [focusDistanceRange, setFocusDistanceRange] = useState<{
+    min: number;
+    max: number;
+    step: number;
+  } | null>(null);
+  const [focusDistanceValue, setFocusDistanceValue] = useState<number>(0);
   const [zoomRange, setZoomRange] = useState<{ min: number; max: number; step: number } | null>(null);
   const [zoomValue, setZoomValue] = useState<number>(1);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [refocusing, setRefocusing] = useState(false);
+  const [tapFocusPoint, setTapFocusPoint] = useState<{
+    x: number;
+    y: number;
+    key: number;
+  } | null>(null);
 
   // Filter & editing state (default ALL, newest to oldest)
   const [searchQuery, setSearchQuery] = useState('');
@@ -262,6 +341,19 @@ export function BarcodeScannerTab({
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const videoTrackRef = useRef<MediaStreamTrack | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const nativeDetectorRef = useRef<NativeBarcodeDetector | null>(null);
+  const assistTimerRef = useRef<number | null>(null);
+  const assistBusyRef = useRef(false);
+  const roiCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const isScanningRef = useRef(false);
+  isScanningRef.current = isScanning;
+  const focusModeSettingRef = useRef(focusModeSetting);
+  focusModeSettingRef.current = focusModeSetting;
+  const lastActivityAtRef = useRef<number>(0);
+  const lastAutoNudgeAtRef = useRef<number>(0);
+  const refocusingRef = useRef(false);
+  refocusingRef.current = refocusing;
   const lastScanRef = useRef<{ code: string; timestamp: number }>({
     code: '',
     timestamp: 0,
@@ -279,106 +371,237 @@ export function BarcodeScannerTab({
   const cooldownRef = useRef(cooldownMs);
   cooldownRef.current = cooldownMs;
 
-  const configureCloseUpFocus = useCallback(async (preferredZoom?: number) => {
-    const readerEl = document.getElementById('barcode-reader');
-    const videoEl = readerEl?.querySelector('video') as HTMLVideoElement | null;
-    const stream = (videoEl?.srcObject as MediaStream | null) ?? null;
-    const track = stream?.getVideoTracks?.()[0] ?? null;
-    videoTrackRef.current = track;
-
-    if (!track || typeof track.getCapabilities !== 'function') {
-      setFocusLabel('Lấy nét tự động mặc định');
-      return;
-    }
-
-    try {
-      const caps = track.getCapabilities() as Record<string, unknown>;
-      const advanced: Record<string, unknown>[] = [];
-      let statusParts: string[] = [];
-
-      const focusModes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
-      if (focusModes.includes('continuous')) {
-        advanced.push({ focusMode: 'continuous' });
-        statusParts.push('Tự động lấy nét cận cảnh');
-      } else if (focusModes.includes('single-shot')) {
-        advanced.push({ focusMode: 'single-shot' });
-        statusParts.push('Lấy nét tự động');
-      }
-
-      const zoomCap = caps.zoom as { min?: number; max?: number; step?: number } | undefined;
-      if (zoomCap && typeof zoomCap.min === 'number' && typeof zoomCap.max === 'number' && zoomCap.max > zoomCap.min) {
-        const step = typeof zoomCap.step === 'number' && zoomCap.step > 0 ? zoomCap.step : 0.1;
-        setZoomRange({ min: zoomCap.min, max: zoomCap.max, step });
-        const initialZoom =
-          typeof preferredZoom === 'number'
-            ? preferredZoom
-            : Math.min(zoomCap.max, Math.max(zoomCap.min, 1.5));
-        advanced.push({ zoom: initialZoom });
-        setZoomValue(initialZoom);
-        statusParts.push(`Zoom ${initialZoom.toFixed(1)}x`);
-      } else {
-        setZoomRange(null);
-      }
-
-      setTorchSupported(Boolean(caps.torch));
-
-      if (advanced.length > 0) {
+  const applyTrackAdvanced = useCallback(
+    async (track: MediaStreamTrack, advanced: Record<string, unknown>[]) => {
+      if (advanced.length === 0) return false;
+      try {
         await track.applyConstraints({
           advanced: advanced as unknown as MediaTrackConstraintSet[],
         });
+        return true;
+      } catch {
+        // Fallback: apply individual constraints one-by-one so one unsupported key does not block others
+        let anyOk = false;
+        for (const item of advanced) {
+          try {
+            await track.applyConstraints({
+              advanced: [item] as unknown as MediaTrackConstraintSet[],
+            });
+            anyOk = true;
+          } catch {
+            // Skip unsupported constraint on this driver
+          }
+        }
+        return anyOk;
       }
-      setFocusLabel(statusParts.length > 0 ? statusParts.join(' · ') : 'Lấy nét tự động');
-    } catch {
-      setFocusLabel('Lấy nét tự động mặc định');
-    }
-  }, []);
+    },
+    []
+  );
 
-  const triggerManualRefocus = useCallback(async () => {
+  const configureCloseUpFocus = useCallback(
+    async (preferredZoom?: number) => {
+      const readerEl = document.getElementById('barcode-reader');
+      const videoEl = readerEl?.querySelector('video') as HTMLVideoElement | null;
+      const stream = (videoEl?.srcObject as MediaStream | null) ?? null;
+      const track = stream?.getVideoTracks?.()[0] ?? null;
+      videoTrackRef.current = track;
+
+      if (!track || typeof track.getCapabilities !== 'function') {
+        setFocusLabel('Lấy nét tự động mặc định');
+        return false;
+      }
+
+      try {
+        const caps = track.getCapabilities() as ExtendedCameraCapabilities;
+        const advanced: Record<string, unknown>[] = [];
+        const statusParts: string[] = [];
+
+        const focusModes = Array.isArray(caps.focusMode) ? caps.focusMode : [];
+        if (focusModes.includes('continuous')) {
+          advanced.push({ focusMode: 'continuous' });
+          statusParts.push('Bắt nét tiệm cận tự động');
+        } else if (focusModes.includes('single-shot')) {
+          advanced.push({ focusMode: 'single-shot' });
+          statusParts.push('Lấy nét tự động');
+        }
+
+        if ('pointsOfInterest' in caps) {
+          advanced.push({ pointsOfInterest: [{ x: 0.5, y: 0.5 }] });
+        }
+
+        const expModes = Array.isArray(caps.exposureMode) ? caps.exposureMode : [];
+        if (expModes.includes('continuous')) {
+          advanced.push({ exposureMode: 'continuous' });
+        }
+
+        const wbModes = Array.isArray(caps.whiteBalanceMode) ? caps.whiteBalanceMode : [];
+        if (wbModes.includes('continuous')) {
+          advanced.push({ whiteBalanceMode: 'continuous' });
+        }
+
+        const fdCap = caps.focusDistance;
+        if (
+          fdCap &&
+          typeof fdCap.min === 'number' &&
+          typeof fdCap.max === 'number' &&
+          fdCap.max > fdCap.min &&
+          focusModes.includes('manual')
+        ) {
+          const fdStep =
+            typeof fdCap.step === 'number' && fdCap.step > 0
+              ? fdCap.step
+              : Number(((fdCap.max - fdCap.min) / 20).toFixed(3)) || 0.01;
+          setFocusDistanceRange({ min: fdCap.min, max: fdCap.max, step: fdStep });
+          setFocusDistanceValue(fdCap.min);
+        } else {
+          setFocusDistanceRange(null);
+        }
+
+        const zoomCap = caps.zoom;
+        if (
+          zoomCap &&
+          typeof zoomCap.min === 'number' &&
+          typeof zoomCap.max === 'number' &&
+          zoomCap.max > zoomCap.min
+        ) {
+          const step = typeof zoomCap.step === 'number' && zoomCap.step > 0 ? zoomCap.step : 0.1;
+          setZoomRange({ min: zoomCap.min, max: zoomCap.max, step });
+          const initialZoom =
+            typeof preferredZoom === 'number'
+              ? Math.min(zoomCap.max, Math.max(zoomCap.min, preferredZoom))
+              : Math.min(zoomCap.max, Math.max(zoomCap.min, 1.5));
+          advanced.push({ zoom: initialZoom });
+          setZoomValue(initialZoom);
+          statusParts.push(`Zoom ${initialZoom.toFixed(1)}x`);
+        } else {
+          setZoomRange(null);
+        }
+
+        setTorchSupported(Boolean(caps.torch));
+        setFocusModeSetting('auto');
+
+        await applyTrackAdvanced(track, advanced);
+        setFocusLabel(statusParts.length > 0 ? statusParts.join(' · ') : 'Lấy nét tự động');
+        return true;
+      } catch {
+        setFocusLabel('Lấy nét tự động mặc định');
+        return false;
+      }
+    },
+    [applyTrackAdvanced]
+  );
+
+  const triggerManualRefocus = useCallback(
+    async (point?: { x: number; y: number }, silent = false) => {
+      const track = videoTrackRef.current;
+      if (!track || typeof track.getCapabilities !== 'function') return;
+      if (!silent) {
+        setRefocusing(true);
+      }
+      lastAutoNudgeAtRef.current = Date.now();
+      const targetPoint = point ?? { x: 0.5, y: 0.5 };
+      try {
+        const caps = track.getCapabilities() as ExtendedCameraCapabilities;
+        const focusModes = Array.isArray(caps.focusMode) ? caps.focusMode : [];
+        const supportsPoi = 'pointsOfInterest' in caps;
+
+        if (focusModeSettingRef.current === 'macro' && focusModes.includes('manual')) {
+          const macroConstraints: Record<string, unknown>[] = [{ focusMode: 'manual' }];
+          if (supportsPoi) macroConstraints.push({ pointsOfInterest: [targetPoint] });
+          await applyTrackAdvanced(track, macroConstraints);
+          return;
+        }
+
+        if (focusModes.includes('single-shot')) {
+          const shotConstraints: Record<string, unknown>[] = [{ focusMode: 'single-shot' }];
+          if (supportsPoi) shotConstraints.push({ pointsOfInterest: [targetPoint] });
+          await applyTrackAdvanced(track, shotConstraints);
+
+          window.setTimeout(() => {
+            if (
+              videoTrackRef.current === track &&
+              isScanningRef.current &&
+              focusModeSettingRef.current === 'auto' &&
+              focusModes.includes('continuous')
+            ) {
+              const contConstraints: Record<string, unknown>[] = [{ focusMode: 'continuous' }];
+              if (supportsPoi) contConstraints.push({ pointsOfInterest: [targetPoint] });
+              void applyTrackAdvanced(track, contConstraints);
+            }
+          }, 520);
+        } else if (focusModes.includes('continuous')) {
+          const contConstraints: Record<string, unknown>[] = [{ focusMode: 'continuous' }];
+          if (supportsPoi) contConstraints.push({ pointsOfInterest: [targetPoint] });
+          await applyTrackAdvanced(track, contConstraints);
+        }
+      } catch {
+        // Ignore camera driver limitation
+      } finally {
+        if (!silent) {
+          window.setTimeout(() => setRefocusing(false), 550);
+        }
+      }
+    },
+    [applyTrackAdvanced]
+  );
+
+  const handleToggleMacroFocus = async (nextMode: 'auto' | 'macro') => {
+    setFocusModeSetting(nextMode);
     const track = videoTrackRef.current;
     if (!track || typeof track.getCapabilities !== 'function') return;
-    setRefocusing(true);
-    try {
-      const caps = track.getCapabilities() as Record<string, unknown>;
-      const focusModes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
-      if (focusModes.includes('single-shot')) {
-        await track.applyConstraints({
-          advanced: [{ focusMode: 'single-shot' }] as unknown as MediaTrackConstraintSet[],
-        });
-        window.setTimeout(() => {
-          if (videoTrackRef.current === track && focusModes.includes('continuous')) {
-            void track
-              .applyConstraints({
-                advanced: [{ focusMode: 'continuous' }] as unknown as MediaTrackConstraintSet[],
-              })
-              .catch(() => {});
-          }
-        }, 450);
-      } else if (focusModes.includes('continuous')) {
-        await track.applyConstraints({
-          advanced: [{ focusMode: 'continuous' }] as unknown as MediaTrackConstraintSet[],
-        });
+    const caps = track.getCapabilities() as ExtendedCameraCapabilities;
+    const focusModes = Array.isArray(caps.focusMode) ? caps.focusMode : [];
+
+    if (nextMode === 'macro' && focusDistanceRange && focusModes.includes('manual')) {
+      const dist = Math.min(
+        focusDistanceRange.max,
+        Math.max(focusDistanceRange.min, focusDistanceValue || focusDistanceRange.min)
+      );
+      setFocusDistanceValue(dist);
+      await applyTrackAdvanced(track, [
+        { focusMode: 'manual' },
+        { focusDistance: dist },
+      ]);
+      setFocusLabel(
+        `Nét cận cảnh cố định${zoomRange ? ` · Zoom ${zoomValue.toFixed(1)}x` : ''}`
+      );
+    } else {
+      const constraints: Record<string, unknown>[] = [];
+      if (focusModes.includes('continuous')) constraints.push({ focusMode: 'continuous' });
+      if ('pointsOfInterest' in caps) {
+        constraints.push({ pointsOfInterest: [{ x: 0.5, y: 0.5 }] });
       }
-    } catch {
-      // Ignore camera driver limitation
-    } finally {
-      window.setTimeout(() => setRefocusing(false), 500);
+      await applyTrackAdvanced(track, constraints);
+      setFocusLabel(
+        `Bắt nét tiệm cận tự động${zoomRange ? ` · Zoom ${zoomValue.toFixed(1)}x` : ''}`
+      );
     }
-  }, []);
+  };
+
+  const handleFocusDistanceChange = async (nextDist: number) => {
+    setFocusDistanceValue(nextDist);
+    setFocusModeSetting('macro');
+    const track = videoTrackRef.current;
+    if (!track) return;
+    await applyTrackAdvanced(track, [
+      { focusMode: 'manual' },
+      { focusDistance: nextDist },
+    ]);
+    setFocusLabel(
+      `Nét cận cảnh cố định${zoomRange ? ` · Zoom ${zoomValue.toFixed(1)}x` : ''}`
+    );
+  };
 
   const handleZoomChange = async (nextZoom: number) => {
     setZoomValue(nextZoom);
     const track = videoTrackRef.current;
     if (!track) return;
-    try {
-      await track.applyConstraints({
-        advanced: [{ zoom: nextZoom }] as unknown as MediaTrackConstraintSet[],
-      });
+    const ok = await applyTrackAdvanced(track, [{ zoom: nextZoom }]);
+    if (ok) {
       setFocusLabel((prev) => {
-        const base = prev.split(' · Zoom')[0] || 'Tự động lấy nét cận cảnh';
+        const base = prev.split(' · Zoom')[0] || 'Bắt nét tiệm cận tự động';
         return `${base} · Zoom ${nextZoom.toFixed(1)}x`;
       });
-    } catch {
-      // Ignore unsupported zoom updates
     }
   };
 
@@ -386,17 +609,25 @@ export function BarcodeScannerTab({
     const track = videoTrackRef.current;
     if (!track || !torchSupported) return;
     const next = !torchOn;
-    try {
-      await track.applyConstraints({
-        advanced: [{ torch: next }] as unknown as MediaTrackConstraintSet[],
-      });
+    const ok = await applyTrackAdvanced(track, [{ torch: next }]);
+    if (ok) {
       setTorchOn(next);
-    } catch {
+    } else {
       onNotify('info', 'Thiết bị không cho phép bật đèn flash trên trình duyệt này.');
     }
   };
 
+  const stopAssistLoop = useCallback(() => {
+    if (assistTimerRef.current !== null) {
+      window.clearInterval(assistTimerRef.current);
+      assistTimerRef.current = null;
+    }
+    assistBusyRef.current = false;
+    nativeDetectorRef.current = null;
+  }, []);
+
   const stopCamera = useCallback(async () => {
+    stopAssistLoop();
     const instance = scannerRef.current;
     if (instance) {
       try {
@@ -411,14 +642,18 @@ export function BarcodeScannerTab({
     }
     videoTrackRef.current = null;
     setZoomRange(null);
+    setFocusDistanceRange(null);
+    setFocusModeSetting('auto');
     setTorchSupported(false);
     setTorchOn(false);
+    setTapFocusPoint(null);
     setFocusLabel('');
     setIsScanning(false);
-  }, []);
+  }, [stopAssistLoop]);
 
   useEffect(() => {
     return () => {
+      stopAssistLoop();
       if (scannerRef.current) {
         const inst = scannerRef.current;
         scannerRef.current = null;
@@ -427,14 +662,15 @@ export function BarcodeScannerTab({
         }
       }
     };
-  }, []);
+  }, [stopAssistLoop]);
 
   const handleDecodedBarcode = useCallback(
     async (decodedText: string, formatName: string) => {
-      const cleanCode = decodedText.trim();
+      const cleanCode = decodedText.trim().replace(/[\r\n\t]+/g, '');
       if (!cleanCode) return;
 
       const now = Date.now();
+      lastActivityAtRef.current = now;
       if (
         lastScanRef.current.code === cleanCode &&
         now - lastScanRef.current.timestamp < cooldownRef.current
@@ -454,7 +690,7 @@ export function BarcodeScannerTab({
       try {
         await onAddRef.current({
           code: cleanCode,
-          format: formatName || 'BARCODE',
+          format: (formatName || 'BARCODE').trim().toUpperCase(),
           sessionName: sessionNameRef.current.trim() || 'Mặc định',
           note: '',
           accumulate: accumulateRef.current,
@@ -473,6 +709,126 @@ export function BarcodeScannerTab({
     [onNotify]
   );
 
+  const startAssistLoop = useCallback(async () => {
+    stopAssistLoop();
+    const DetectorCtor = (
+      window as unknown as { BarcodeDetector?: NativeBarcodeDetectorCtor }
+    ).BarcodeDetector;
+
+    if (DetectorCtor) {
+      try {
+        const desiredFormats = Object.keys(NATIVE_FORMAT_MAP);
+        let supported = desiredFormats;
+        if (typeof DetectorCtor.getSupportedFormats === 'function') {
+          const avail = await DetectorCtor.getSupportedFormats();
+          const availSet = new Set(avail);
+          const filtered = desiredFormats.filter((f) => availSet.has(f));
+          if (filtered.length > 0) supported = filtered;
+        }
+        nativeDetectorRef.current = new DetectorCtor({ formats: supported });
+      } catch {
+        nativeDetectorRef.current = null;
+      }
+    }
+
+    lastActivityAtRef.current = Date.now();
+    lastAutoNudgeAtRef.current = Date.now();
+
+    assistTimerRef.current = window.setInterval(() => {
+      if (!isScanningRef.current) return;
+
+      const now = Date.now();
+      // Automatic close-up proximity autofocus nudge when no barcode decoded recently
+      if (
+        focusModeSettingRef.current === 'auto' &&
+        !refocusingRef.current &&
+        now - lastActivityAtRef.current > 2400 &&
+        now - lastAutoNudgeAtRef.current > 2800
+      ) {
+        void triggerManualRefocus({ x: 0.5, y: 0.5 }, true);
+      }
+
+      const detector = nativeDetectorRef.current;
+      if (!detector || assistBusyRef.current) return;
+
+      const readerEl = document.getElementById('barcode-reader');
+      const videoEl = readerEl?.querySelector('video') as HTMLVideoElement | null;
+      if (
+        !videoEl ||
+        videoEl.readyState < 2 ||
+        videoEl.videoWidth <= 0 ||
+        videoEl.videoHeight <= 0
+      ) {
+        return;
+      }
+
+      assistBusyRef.current = true;
+      void (async () => {
+        try {
+          // Pass 1: full native sensor resolution
+          let barcodes = await detector.detect(videoEl);
+
+          // Pass 2: high-contrast grayscale center ROI crop when raw frame misses glossy/dim barcodes
+          if (!barcodes || barcodes.length === 0) {
+            const vw = videoEl.videoWidth;
+            const vh = videoEl.videoHeight;
+            const cropW = Math.round(vw * 0.84);
+            const cropH = Math.round(vh * 0.52);
+            const sx = Math.max(0, Math.round((vw - cropW) / 2));
+            const sy = Math.max(0, Math.round((vh - cropH) / 2));
+
+            let canvas = roiCanvasRef.current;
+            if (!canvas) {
+              canvas = document.createElement('canvas');
+              roiCanvasRef.current = canvas;
+            }
+            const targetW = Math.min(1280, Math.max(cropW, 720));
+            const targetH = Math.max(240, Math.round((targetW * cropH) / Math.max(1, cropW)));
+            if (canvas.width !== targetW || canvas.height !== targetH) {
+              canvas.width = targetW;
+              canvas.height = targetH;
+            }
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+              ctx.save();
+              ctx.imageSmoothingEnabled = false;
+              try {
+                ctx.filter = 'grayscale(1) contrast(1.45) brightness(1.05)';
+              } catch {
+                // Ignore if canvas filter unsupported
+              }
+              ctx.drawImage(videoEl, sx, sy, cropW, cropH, 0, 0, targetW, targetH);
+              ctx.restore();
+              barcodes = await detector.detect(canvas);
+            }
+          }
+
+          if (barcodes && barcodes.length > 0) {
+            // Prefer barcode closest to center aim line, breaking ties by largest area
+            const best = [...barcodes]
+              .filter((b) => Boolean(b.rawValue && b.rawValue.trim()))
+              .sort((a, b) => {
+                const areaA = (a.boundingBox?.width || 0) * (a.boundingBox?.height || 0);
+                const areaB = (b.boundingBox?.width || 0) * (b.boundingBox?.height || 0);
+                return areaB - areaA;
+              })[0];
+
+            if (best?.rawValue) {
+              const fmt =
+                NATIVE_FORMAT_MAP[String(best.format || '').toLowerCase()] ||
+                String(best.format || 'BARCODE').toUpperCase();
+              await handleDecodedBarcode(best.rawValue, fmt);
+            }
+          }
+        } catch {
+          // Ignore per-frame detector errors
+        } finally {
+          assistBusyRef.current = false;
+        }
+      })();
+    }, 95);
+  }, [handleDecodedBarcode, stopAssistLoop, triggerManualRefocus]);
+
   const startCamera = async () => {
     setCameraError(null);
     setStartingCamera(true);
@@ -483,36 +839,77 @@ export function BarcodeScannerTab({
 
       const scanner = new Html5Qrcode('barcode-reader', {
         formatsToSupport: SUPPORTED_FORMATS,
+        useBarCodeDetectorIfSupported: true,
+        experimentalFeatures: {
+          useBarCodeDetectorIfSupported: true,
+        },
         verbose: false,
       });
       scannerRef.current = scanner;
 
-      const cameraConfig: string | { facingMode: string } =
-        selectedCameraId ||
-        available.find((c) => /back|rear|environment/i.test(c.label))?.id ||
-        { facingMode: 'environment' };
+      const autoCamera = pickBestRearCamera(available);
+      const targetCameraId = selectedCameraId || autoCamera?.id || '';
+      const targetLabel = (
+        available.find((c) => c.id === targetCameraId)?.label || ''
+      ).toLowerCase();
+      const isFrontCamera = /front|user|trước|facetime|integrated|webcam/.test(targetLabel);
 
-      await scanner.start(
-        cameraConfig,
-        {
-          fps: 15,
-          qrbox: { width: 270, height: 140 },
-          aspectRatio: 1.777778,
-        },
-        (decodedText, decodedResult) => {
-          const fmt =
-            decodedResult?.result?.format?.formatName || 'BARCODE';
-          void handleDecodedBarcode(decodedText, fmt);
-        },
-        () => {
-          // Ignore per-frame miss logs
-        }
-      );
+      const cameraConfig: string | { facingMode: string } =
+        targetCameraId || { facingMode: 'environment' };
+
+      const highResConstraints: MediaTrackConstraints = {
+        ...(targetCameraId
+          ? { deviceId: { exact: targetCameraId } }
+          : { facingMode: { ideal: 'environment' } }),
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      };
+
+      const onDecodeSuccess = (
+        decodedText: string,
+        decodedResult: { result?: { format?: { formatName?: string } } }
+      ) => {
+        const fmt = decodedResult?.result?.format?.formatName || 'BARCODE';
+        void handleDecodedBarcode(decodedText, fmt);
+      };
+
+      try {
+        await scanner.start(
+          cameraConfig,
+          {
+            fps: 20,
+            disableFlip: !isFrontCamera,
+            videoConstraints: highResConstraints,
+          },
+          onDecodeSuccess,
+          () => {
+            // Ignore per-frame miss logs
+          }
+        );
+      } catch {
+        // Fallback for older webcams/drivers rejecting ideal 1080p videoConstraints
+        await scanner.start(
+          cameraConfig,
+          {
+            fps: 18,
+            disableFlip: !isFrontCamera,
+          },
+          onDecodeSuccess,
+          () => {}
+        );
+      }
 
       setIsScanning(true);
+      void startAssistLoop();
       window.setTimeout(() => {
-        void configureCloseUpFocus();
-      }, 280);
+        void configureCloseUpFocus().then((ok) => {
+          if (!ok && isScanningRef.current) {
+            window.setTimeout(() => {
+              if (isScanningRef.current) void configureCloseUpFocus();
+            }, 500);
+          }
+        });
+      }, 240);
     } catch (err) {
       const rawMsg =
         err instanceof Error
@@ -632,6 +1029,8 @@ export function BarcodeScannerTab({
     });
   }, [scans, sessionFilter, userFilter, searchQuery, getScanUserLabel]);
 
+  useScrollAnchor([filteredScans], editingNoteId);
+
   const totalItemsQty = useMemo(
     () => filteredScans.reduce((acc, item) => acc + item.quantity, 0),
     [filteredScans]
@@ -744,32 +1143,59 @@ export function BarcodeScannerTab({
 
               {/* Camera viewport with close-up tap-to-focus & red laser aim line */}
               <div
-                onClick={() => {
-                  if (isScanning) void triggerManualRefocus();
+                ref={viewportRef}
+                onClick={(e) => {
+                  if (!isScanning) return;
+                  const rect = viewportRef.current?.getBoundingClientRect();
+                  if (rect && rect.width > 0 && rect.height > 0) {
+                    const nx = Math.min(0.95, Math.max(0.05, (e.clientX - rect.left) / rect.width));
+                    const ny = Math.min(0.95, Math.max(0.05, (e.clientY - rect.top) / rect.height));
+                    const tapKey = Date.now();
+                    setTapFocusPoint({ x: nx, y: ny, key: tapKey });
+                    window.setTimeout(() => {
+                      setTapFocusPoint((prev) => (prev?.key === tapKey ? null : prev));
+                    }, 950);
+                    void triggerManualRefocus({ x: nx, y: ny });
+                  } else {
+                    void triggerManualRefocus();
+                  }
                 }}
-                className={`mt-4 relative rounded-xl overflow-hidden bg-slate-900 aspect-video max-h-[340px] w-full flex items-center justify-center border-2 transition-colors ${
+                className={`mt-4 relative rounded-xl overflow-hidden bg-slate-900 aspect-[4/3] sm:aspect-video max-h-[400px] w-full flex items-center justify-center border-2 transition-colors ${
                   lastScannedFlash ? 'border-emerald-500' : 'border-slate-200'
                 } ${isScanning ? 'cursor-crosshair' : ''}`}
-                title={isScanning ? 'Chạm vào khung hình để lấy nét lại cận cảnh' : undefined}
+                title={isScanning ? 'Chạm vào mã vạch trên màn hình để lấy nét lại cận cảnh' : undefined}
               >
                 <div id="barcode-reader" className="w-full h-full" />
 
                 {isScanning && (
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                     {/* Crisp viewfinder target frame + centered red laser aim line */}
-                    <div className="relative w-[78%] max-w-[300px] h-[46%] max-h-[150px] rounded-lg border border-white/35 bg-black/5">
-                      <span className="absolute -top-0.5 -left-0.5 h-4 w-4 border-t-2 border-l-2 border-red-500 rounded-tl" />
-                      <span className="absolute -top-0.5 -right-0.5 h-4 w-4 border-t-2 border-r-2 border-red-500 rounded-tr" />
-                      <span className="absolute -bottom-0.5 -left-0.5 h-4 w-4 border-b-2 border-l-2 border-red-500 rounded-bl" />
-                      <span className="absolute -bottom-0.5 -right-0.5 h-4 w-4 border-b-2 border-r-2 border-red-500 rounded-br" />
+                    <div className="relative w-[82%] max-w-[340px] h-[48%] max-h-[175px] rounded-lg border border-white/40 bg-black/5">
+                      <span className="absolute -top-0.5 -left-0.5 h-5 w-5 border-t-2 border-l-2 border-red-500 rounded-tl" />
+                      <span className="absolute -top-0.5 -right-0.5 h-5 w-5 border-t-2 border-r-2 border-red-500 rounded-tr" />
+                      <span className="absolute -bottom-0.5 -left-0.5 h-5 w-5 border-b-2 border-l-2 border-red-500 rounded-bl" />
+                      <span className="absolute -bottom-0.5 -right-0.5 h-5 w-5 border-b-2 border-r-2 border-red-500 rounded-br" />
 
                       {/* Red horizontal scan aim line */}
                       <div className="absolute left-2 right-2 top-1/2 -translate-y-1/2 h-[2px] bg-red-500 shadow-[0_0_10px_rgba(239,68,68,0.95)]" />
 
-                      <span className="absolute -bottom-6 left-1/2 -translate-x-1/2 whitespace-nowrap text-xs font-medium text-white/90 bg-slate-950/75 px-2 py-0.5 rounded">
-                        {refocusing ? 'Đang lấy nét cận cảnh...' : 'Canh mã vạch ngang vạch đỏ'}
+                      <span className="absolute -bottom-6 left-1/2 -translate-x-1/2 whitespace-nowrap text-xs font-medium text-white/95 bg-slate-950/80 px-2.5 py-0.5 rounded">
+                        {refocusing
+                          ? 'Đang lấy nét cận cảnh...'
+                          : 'Đưa mã vạch vào khung · Chạm để lấy nét'}
                       </span>
                     </div>
+
+                    {tapFocusPoint && (
+                      <div
+                        key={tapFocusPoint.key}
+                        style={{
+                          left: `${tapFocusPoint.x * 100}%`,
+                          top: `${tapFocusPoint.y * 100}%`,
+                        }}
+                        className="absolute -translate-x-1/2 -translate-y-1/2 h-14 w-14 rounded-full border-2 border-amber-300 shadow-[0_0_12px_rgba(252,211,77,0.85)] animate-ping"
+                      />
+                    )}
 
                     {focusLabel && (
                       <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded bg-slate-950/75 text-white text-xs font-medium tabular-nums">
@@ -811,7 +1237,7 @@ export function BarcodeScannerTab({
               )}
             </div>
 
-            {/* Camera controls + close-up focus / zoom / torch */}
+            {/* Camera controls + close-up focus / macro / zoom / torch */}
             <div className="mt-4 pt-4 border-t border-slate-100 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
@@ -896,10 +1322,28 @@ export function BarcodeScannerTab({
               </div>
 
               {isScanning && zoomRange && (
-                <div className="flex items-center gap-3 pt-1">
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <span className="text-xs font-medium text-slate-600 whitespace-nowrap">
                     Thu phóng cận cảnh:
                   </span>
+                  <div className="inline-flex items-center gap-1">
+                    {[1.0, 1.5, 2.0]
+                      .filter((z) => z >= zoomRange.min && z <= zoomRange.max)
+                      .map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => void handleZoomChange(preset)}
+                          className={`px-2 py-1 text-xs font-medium rounded border transition-colors tabular-nums ${
+                            Math.abs(zoomValue - preset) < 0.12
+                              ? 'bg-blue-600 border-blue-600 text-white'
+                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {preset.toFixed(1)}x
+                        </button>
+                      ))}
+                  </div>
                   <input
                     type="range"
                     min={zoomRange.min}
@@ -907,12 +1351,56 @@ export function BarcodeScannerTab({
                     step={zoomRange.step}
                     value={zoomValue}
                     onChange={(e) => void handleZoomChange(Number(e.target.value))}
-                    className="flex-1 accent-blue-600"
+                    className="flex-1 min-w-[120px] accent-blue-600"
                     aria-label="Thu phóng cận cảnh camera"
                   />
                   <span className="text-xs font-semibold text-slate-800 tabular-nums whitespace-nowrap">
                     {zoomValue.toFixed(1)}x
                   </span>
+                </div>
+              )}
+
+              {isScanning && focusDistanceRange && (
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <span className="text-xs font-medium text-slate-600 whitespace-nowrap">
+                    Khoảng lấy nét:
+                  </span>
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleMacroFocus('auto')}
+                      className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors ${
+                        focusModeSetting === 'auto'
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Tự động (AF)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleMacroFocus('macro')}
+                      className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors ${
+                        focusModeSetting === 'macro'
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Cận cảnh (Macro)
+                    </button>
+                  </div>
+                  {focusModeSetting === 'macro' && (
+                    <input
+                      type="range"
+                      min={focusDistanceRange.min}
+                      max={focusDistanceRange.max}
+                      step={focusDistanceRange.step}
+                      value={focusDistanceValue}
+                      onChange={(e) => void handleFocusDistanceChange(Number(e.target.value))}
+                      className="flex-1 min-w-[120px] accent-blue-600"
+                      aria-label="Điều chỉnh khoảng lấy nét cận cảnh"
+                    />
+                  )}
                 </div>
               )}
             </div>
@@ -1143,7 +1631,7 @@ export function BarcodeScannerTab({
         </div>
 
         {/* Loading / Empty / Data views */}
-        {loading ? (
+        {loading && scans.length === 0 ? (
           <div className="p-6 space-y-3">
             {[1, 2, 3].map((n) => (
               <div key={n} className="h-12 bg-slate-100 rounded-lg" />
@@ -1176,7 +1664,7 @@ export function BarcodeScannerTab({
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
                   {filteredScans.map((scan, index) => (
-                    <tr key={scan.id} className="hover:bg-slate-50/80 transition-colors">
+                    <tr key={scan.id} data-sync-row-id={scan.id} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3 px-4 text-slate-500 tabular-nums">
                         {index + 1}
                       </td>
@@ -1298,7 +1786,7 @@ export function BarcodeScannerTab({
             {/* Mobile Card List */}
             <div className="md:hidden divide-y divide-slate-100">
               {filteredScans.map((scan) => (
-                <div key={scan.id} className="p-4 space-y-3">
+                <div key={scan.id} data-sync-row-id={scan.id} className="p-4 space-y-3">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <p className="font-mono text-base font-bold text-slate-900 break-all">

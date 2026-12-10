@@ -543,35 +543,57 @@ function MainApp() {
     [backendMode, supabaseClient]
   );
 
+  const sbUser = supabaseSession?.user ?? null;
+  const sbMeta = (sbUser?.user_metadata || {}) as Record<string, unknown>;
+  const sbUid = sbUser?.id || '';
+  const sbEmail = sbUser?.email || '';
+  const sbDisplayName = sbUser
+    ? customDisplayName ||
+      String(sbMeta.full_name || sbMeta.name || '').trim() ||
+      (sbEmail ? sbEmail.split('@')[0] : 'Người dùng')
+    : '';
+  const sbPhotoURL =
+    sbUser && typeof sbMeta.avatar_url === 'string' ? sbMeta.avatar_url : undefined;
+
+  const fbUid = firebaseUser?.uid || '';
+  const fbEmail = firebaseUser?.email || '';
+  const fbDisplayName = firebaseUser
+    ? customDisplayName ||
+      firebaseUser.displayName ||
+      (fbEmail ? fbEmail.split('@')[0] : 'Người dùng')
+    : '';
+  const fbPhotoURL = firebaseUser?.photoURL || undefined;
+
   const currentUser: AuthenticatedUser | null = useMemo(() => {
-    if (supabaseSession?.user) {
-      const u = supabaseSession.user;
-      const meta = (u.user_metadata || {}) as Record<string, unknown>;
+    if (sbUid) {
       return {
-        uid: u.id,
-        email: u.email || '',
-        displayName:
-          customDisplayName ||
-          String(meta.full_name || meta.name || '').trim() ||
-          (u.email ? u.email.split('@')[0] : 'Người dùng'),
-        photoURL: typeof meta.avatar_url === 'string' ? meta.avatar_url : undefined,
+        uid: sbUid,
+        email: sbEmail,
+        displayName: sbDisplayName,
+        photoURL: sbPhotoURL,
         provider: 'supabase',
       };
     }
-    if (firebaseUser) {
+    if (fbUid) {
       return {
-        uid: firebaseUser.uid,
-        email: firebaseUser.email || '',
-        displayName:
-          customDisplayName ||
-          firebaseUser.displayName ||
-          (firebaseUser.email ? firebaseUser.email.split('@')[0] : 'Người dùng'),
-        photoURL: firebaseUser.photoURL || undefined,
+        uid: fbUid,
+        email: fbEmail,
+        displayName: fbDisplayName,
+        photoURL: fbPhotoURL,
         provider: 'firebase',
       };
     }
     return null;
-  }, [supabaseSession, firebaseUser, customDisplayName]);
+  }, [
+    sbUid,
+    sbEmail,
+    sbDisplayName,
+    sbPhotoURL,
+    fbUid,
+    fbEmail,
+    fbDisplayName,
+    fbPhotoURL,
+  ]);
 
   const currentUserUid = currentUser?.uid || '';
   const currentUserEmail = currentUser?.email || '';
@@ -665,6 +687,8 @@ function MainApp() {
   const schemaWarningShownRef = useRef(false);
   const syncedProfileUidRef = useRef<string | null>(null);
   const hydrateInFlightRef = useRef<Promise<void> | null>(null);
+  const hasHydratedOnceRef = useRef(false);
+  const checkedAccessKeyRef = useRef<string>('');
   const lastKnownAccessMetaRef = useRef<{
     role: string;
     scopeAll: boolean;
@@ -796,14 +820,24 @@ function MainApp() {
 
     const { data: sub } = supabaseClient.auth.onAuthStateChange((_event, session) => {
       if (mounted) {
-        setSupabaseSession(session ?? null);
+        const nextSession = session ?? null;
+        setSupabaseSession((prev) => {
+          if (
+            prev?.access_token === nextSession?.access_token &&
+            prev?.user?.id === nextSession?.user?.id &&
+            prev?.user?.email === nextSession?.user?.email
+          ) {
+            return prev;
+          }
+          return nextSession;
+        });
         setSupabaseAuthReady(true);
-        const oauthToken = session?.provider_token || getOAuthProviderToken();
-        if (session?.user && oauthToken) {
+        const oauthToken = nextSession?.provider_token || getOAuthProviderToken();
+        if (nextSession?.user && oauthToken) {
           void signInWithFirebaseGoogleToken(
             null,
             oauthToken,
-            session.user.email || null
+            nextSession.user.email || null
           )
             .then(() => clearOAuthProviderToken())
             .catch(() => {});
@@ -818,7 +852,17 @@ function MainApp() {
         .getSession()
         .then(({ data }) => {
           if (mounted) {
-            setSupabaseSession(data.session ?? null);
+            const nextSession = data.session ?? null;
+            setSupabaseSession((prev) => {
+              if (
+                prev?.access_token === nextSession?.access_token &&
+                prev?.user?.id === nextSession?.user?.id &&
+                prev?.user?.email === nextSession?.user?.email
+              ) {
+                return prev;
+              }
+              return nextSession;
+            });
             setSupabaseAuthReady(true);
           }
         })
@@ -943,6 +987,8 @@ function MainApp() {
   useEffect(() => {
     if (!currentUserUid) {
       syncedProfileUidRef.current = null;
+      hasHydratedOnceRef.current = false;
+      checkedAccessKeyRef.current = '';
       lastKnownAccessMetaRef.current = null;
       setCustomDisplayName(null);
       setAccessChecked(false);
@@ -1017,15 +1063,24 @@ function MainApp() {
 
   useEffect(() => {
     if (!currentUserUid || !currentUserEmail) return;
+    const accessKey = `${backendMode}:${currentUserUid}:${normalizeEmail(currentUserEmail)}`;
+    const needsInitialAccessGate = checkedAccessKeyRef.current !== accessKey;
 
     if (backendMode === 'supabase') {
-      setAccessChecked(false);
-      void refreshSupabaseAccess().catch(() => {
-        const resolved = buildEffectivePermissions(currentUserEmail, null);
-        setPermissions(resolved.permissions);
-        setAccessDeactivated(resolved.deactivated);
-        setAccessChecked(true);
-      });
+      if (needsInitialAccessGate) {
+        setAccessChecked(false);
+      }
+      void refreshSupabaseAccess()
+        .then(() => {
+          checkedAccessKeyRef.current = accessKey;
+        })
+        .catch(() => {
+          const resolved = buildEffectivePermissions(currentUserEmail, null);
+          setPermissions(resolved.permissions);
+          setAccessDeactivated(resolved.deactivated);
+          checkedAccessKeyRef.current = accessKey;
+          setAccessChecked(true);
+        });
       return;
     }
 
@@ -1034,13 +1089,16 @@ function MainApp() {
       const resolved = buildEffectivePermissions(cleanEmail, null);
       setPermissions(resolved.permissions);
       setAccessDeactivated(false);
+      checkedAccessKeyRef.current = accessKey;
       setAccessChecked(true);
       return;
     }
 
     const emailDocId = emailToKey(cleanEmail);
     const accessPath = `authorized_emails/${emailDocId}`;
-    setAccessChecked(false);
+    if (needsInitialAccessGate) {
+      setAccessChecked(false);
+    }
 
     const unsub = onSnapshot(
       doc(db, 'authorized_emails', emailDocId),
@@ -1049,6 +1107,7 @@ function MainApp() {
           const resolved = buildEffectivePermissions(cleanEmail, null);
           setPermissions(resolved.permissions);
           setAccessDeactivated(false);
+          checkedAccessKeyRef.current = accessKey;
           setAccessChecked(true);
           return;
         }
@@ -1092,9 +1151,11 @@ function MainApp() {
         const resolved = buildEffectivePermissions(cleanEmail, mapped);
         setPermissions(resolved.permissions);
         setAccessDeactivated(resolved.deactivated);
+        checkedAccessKeyRef.current = accessKey;
         setAccessChecked(true);
       },
       (error) => {
+        checkedAccessKeyRef.current = accessKey;
         setAccessChecked(true);
         reportFirestoreError(
           error,
@@ -1183,11 +1244,14 @@ function MainApp() {
     }
 
     const run = (async () => {
+      const isInitialHydration = !hasHydratedOnceRef.current;
       setSyncState('syncing');
-      setScansLoading(true);
-      setSchedulesLoading(true);
-      if (permissions.role === 'store_manager') setMembersLoading(true);
-      if (permissions.activityView) setActivityLoading(true);
+      if (isInitialHydration) {
+        setScansLoading(true);
+        setSchedulesLoading(true);
+        if (permissions.role === 'store_manager') setMembersLoading(true);
+        if (permissions.activityView) setActivityLoading(true);
+      }
 
       const [res] = await Promise.all([
         fetchAllSyncedData(supabaseClient, {
@@ -1207,6 +1271,7 @@ function MainApp() {
         return;
       }
 
+      hasHydratedOnceRef.current = true;
       setScans(
         [...res.scans].sort((a, b) => {
           const ta = new Date(a.updatedAt || a.scannedAt || 0).getTime() || 0;
@@ -1449,8 +1514,11 @@ function MainApp() {
       if (cancelled) return;
       realtimeRetryCountRef.current = 0;
       setSyncState('connecting');
-      setRealtimeEpoch((n) => n + 1);
-      void hydrateSupabaseData();
+      if (prevChannelDisconnectedRef.current) {
+        setRealtimeEpoch((n) => n + 1);
+      } else {
+        void hydrateSupabaseData();
+      }
     };
     const handleOffline = () => {
       if (cancelled) return;
@@ -2393,6 +2461,8 @@ function MainApp() {
           await supabaseClient.auth.signOut();
         }
         resetCachedSupabaseClient();
+        hasHydratedOnceRef.current = false;
+        checkedAccessKeyRef.current = '';
         setSupabaseSession(null);
         setScans([]);
         setSchedules([]);
