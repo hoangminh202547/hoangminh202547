@@ -1,10 +1,11 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
   CalendarPlus,
   Check,
   CheckCheck,
+  Lock,
   RotateCcw,
   Trash2,
   X,
@@ -20,6 +21,7 @@ import {
   formatViDate,
   formatYmd,
   getShiftMeta,
+  getWeekBoundsYmd,
   getWeekDays,
   getMondayOfWeek,
   isWeekendOverQuotaPendingDo,
@@ -128,10 +130,55 @@ export function RegistrationTab({
     [date1]
   );
 
+  const showSeparateWeek2Grid = useMemo(() => {
+    if (!enableDate2 || !date2) return false;
+    return getWeekBoundsYmd(date2).mon !== week1DoSummary.weekStart;
+  }, [enableDate2, date2, week1DoSummary.weekStart]);
+
+  const week2DoSummary = useMemo(
+    () =>
+      showSeparateWeek2Grid && date2
+        ? computeWeekDoSummary(registrations, officialSchedules, date2)
+        : null,
+    [showSeparateWeek2Grid, date2, registrations, officialSchedules]
+  );
+
+  const week2Days = useMemo(
+    () => (showSeparateWeek2Grid && date2 ? getWeekDays(getMondayOfWeek(date2)) : []),
+    [showSeparateWeek2Grid, date2]
+  );
+
+  const doQuotaStatus = useMemo(() => {
+    if (!date1) {
+      return {
+        locked: false,
+        date1Locked: false,
+        date2Locked: false,
+        message: '',
+        date1Message: '',
+        date2Message: '',
+      };
+    }
+    const eval1 = evaluateDoSubmission(registrations, officialSchedules, date1);
+    const eval2 =
+      enableDate2 && date2
+        ? evaluateDoSubmission(registrations, officialSchedules, date2, [date1])
+        : { allowed: true, level: 'ok' as const, message: '' };
+    return {
+      locked: !eval1.allowed || !eval2.allowed,
+      date1Locked: !eval1.allowed,
+      date2Locked: !eval2.allowed,
+      message: !eval1.allowed ? eval1.message : !eval2.allowed ? eval2.message : '',
+      date1Message: !eval1.allowed ? eval1.message : '',
+      date2Message: !eval2.allowed ? eval2.message : '',
+    };
+  }, [registrations, officialSchedules, date1, enableDate2, date2]);
+
   const formValidation = useMemo(() => {
     if (!canCreate) {
       return {
         blocked: true,
+        doLocked: false,
         blockMessage: 'Bạn chưa được cấp quyền gửi đăng ký lịch làm việc.',
         warnings: [] as string[],
       };
@@ -139,17 +186,24 @@ export function RegistrationTab({
     if (firestoreAccessIssue) {
       return {
         blocked: true,
+        doLocked: false,
         blockMessage: firestoreAccessIssue,
         warnings: [] as string[],
       };
     }
     const selectedDates = enableDate2 ? [date1, date2] : [date1];
     if (!date1 || (enableDate2 && !date2)) {
-      return { blocked: true, blockMessage: 'Vui lòng chọn đầy đủ ngày đăng ký.', warnings: [] as string[] };
+      return {
+        blocked: true,
+        doLocked: false,
+        blockMessage: 'Vui lòng chọn đầy đủ ngày đăng ký.',
+        warnings: [] as string[],
+      };
     }
     if (enableDate2 && date1 === date2) {
       return {
         blocked: true,
+        doLocked: false,
         blockMessage: 'Ngày đăng ký 1 và Ngày đăng ký 2 không được trùng nhau.',
         warnings: [] as string[],
       };
@@ -163,6 +217,7 @@ export function RegistrationTab({
       if (existsSameDay) {
         return {
           blocked: true,
+          doLocked: false,
           blockMessage: `Bạn đã có đơn đăng ký cho ngày ${formatViDate(d)} trong tuần này.`,
           warnings: [] as string[],
         };
@@ -183,6 +238,7 @@ export function RegistrationTab({
       if (totalCount > 2) {
         return {
           blocked: true,
+          doLocked: false,
           blockMessage:
             'Mỗi nhân sự chỉ được đăng ký tối đa 2 ngày/tuần (tính cả chờ duyệt và đã duyệt).',
           warnings: [] as string[],
@@ -191,27 +247,16 @@ export function RegistrationTab({
     }
 
     const warnings: string[] = [];
-    if (shiftType === 'do') {
-      const eval1 = evaluateDoSubmission(registrations, officialSchedules, date1);
-      if (!eval1.allowed) {
-        return { blocked: true, blockMessage: eval1.message, warnings };
-      }
-      if (eval1.level === 'warning_admin') warnings.push(eval1.message);
-
-      if (enableDate2) {
-        const eval2 = evaluateDoSubmission(registrations, officialSchedules, date2, [
-          date1,
-        ]);
-        if (!eval2.allowed) {
-          return { blocked: true, blockMessage: eval2.message, warnings };
-        }
-        if (eval2.level === 'warning_admin' && !warnings.includes(eval2.message)) {
-          warnings.push(eval2.message);
-        }
-      }
+    if (shiftType === 'do' && doQuotaStatus.locked) {
+      return {
+        blocked: true,
+        doLocked: true,
+        blockMessage: doQuotaStatus.message,
+        warnings,
+      };
     }
 
-    return { blocked: false, blockMessage: '', warnings };
+    return { blocked: false, doLocked: false, blockMessage: '', warnings };
   }, [
     canCreate,
     firestoreAccessIssue,
@@ -219,11 +264,32 @@ export function RegistrationTab({
     date2,
     enableDate2,
     shiftType,
+    doQuotaStatus,
     registrations,
-    officialSchedules,
     currentUid,
     personalWeek1Regs.length,
     personalWeek2Regs.length,
+  ]);
+
+  const lastDoLockToastRef = useRef('');
+  useEffect(() => {
+    if (shiftType === 'do' && formValidation.doLocked && formValidation.blockMessage) {
+      const sig = `${shiftType}__${date1}__${enableDate2 ? date2 : ''}__${formValidation.blockMessage}`;
+      if (lastDoLockToastRef.current !== sig) {
+        lastDoLockToastRef.current = sig;
+        onNotify('error', formValidation.blockMessage);
+      }
+    } else {
+      lastDoLockToastRef.current = '';
+    }
+  }, [
+    shiftType,
+    date1,
+    enableDate2,
+    date2,
+    formValidation.doLocked,
+    formValidation.blockMessage,
+    onNotify,
   ]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -256,11 +322,14 @@ export function RegistrationTab({
 
   const yearOptions = useMemo(() => {
     const years = new Set<string>([todayYmd.slice(0, 4)]);
-    for (const r of registrations) {
+    const source = canManage
+      ? registrations
+      : registrations.filter((r) => r.staffUid === currentUid);
+    for (const r of source) {
       if (r.date.length >= 4) years.add(r.date.slice(0, 4));
     }
     return Array.from(years).sort((a, b) => b.localeCompare(a));
-  }, [registrations, todayYmd]);
+  }, [canManage, registrations, currentUid, todayYmd]);
 
   const visibleRegistrations = useMemo(() => {
     const base = canManage
@@ -427,13 +496,20 @@ export function RegistrationTab({
           <select
             value={shiftType}
             onChange={(e) => setShiftType(e.target.value as ScheduleShiftCode)}
-            className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+            className={`w-full min-h-[42px] px-3 py-2 text-sm border rounded-lg bg-white ${
+              shiftType === 'do' && doQuotaStatus.locked
+                ? 'border-red-400 bg-red-50/40 text-red-900'
+                : 'border-slate-300'
+            }`}
           >
             {SHIFT_ORDER.map((code) => {
               const m = SHIFT_META[code];
+              const isDoOptionLocked = code === 'do' && doQuotaStatus.locked;
               return (
                 <option key={code} value={code}>
-                  {m.label} ({m.isOffDay ? 'Nghỉ cả ngày' : `${m.startTime}–${m.endTime}`})
+                  {m.label} (
+                  {m.isOffDay ? 'Nghỉ cả ngày' : `${m.startTime}–${m.endTime}`}
+                  {isDoOptionLocked ? ' · Đã khóa - đủ SL' : ''})
                 </option>
               );
             })}
@@ -443,15 +519,27 @@ export function RegistrationTab({
         {/* Date 1 + Date 2 */}
         <div className="space-y-3">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Ngày đăng ký 1 *
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-medium text-slate-700">
+                Ngày đăng ký 1 *
+              </label>
+              {shiftType === 'do' && doQuotaStatus.date1Locked && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
+                  <Lock className="h-3 w-3" />
+                  Đã khóa (đủ SL DO)
+                </span>
+              )}
+            </div>
             <input
               type="date"
               required
               value={date1}
               onChange={(e) => setDate1(e.target.value)}
-              className="w-full min-h-[42px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+              className={`w-full min-h-[42px] px-3 py-2 text-sm font-mono border rounded-lg ${
+                shiftType === 'do' && doQuotaStatus.date1Locked
+                  ? 'border-red-400 bg-red-50/40 text-red-900'
+                  : 'border-slate-300'
+              }`}
             />
           </div>
 
@@ -469,70 +557,151 @@ export function RegistrationTab({
 
           {enableDate2 && (
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Ngày đăng ký 2 *
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-slate-700">
+                  Ngày đăng ký 2 *
+                </label>
+                {shiftType === 'do' && doQuotaStatus.date2Locked && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
+                    <Lock className="h-3 w-3" />
+                    Đã khóa (đủ SL DO)
+                  </span>
+                )}
+              </div>
               <input
                 type="date"
                 required
                 value={date2}
                 onChange={(e) => setDate2(e.target.value)}
-                className="w-full min-h-[42px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                className={`w-full min-h-[42px] px-3 py-2 text-sm font-mono border rounded-lg ${
+                  shiftType === 'do' && doQuotaStatus.date2Locked
+                    ? 'border-red-400 bg-red-50/40 text-red-900'
+                    : 'border-slate-300'
+                }`}
               />
             </div>
           )}
         </div>
 
-        {/* 7-cell DO Quota Visual Grid */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-slate-700">
-              Số người nghỉ DO trong tuần
-            </span>
-            <span className="text-[11px] text-slate-500">
-              T2–T6: 2/ngày · T7+CN: 1/tuần
-            </span>
-          </div>
-          <div className="grid grid-cols-7 gap-1">
-            {week1Days.map((d) => {
-              const count = week1DoSummary.byDateCount[d.ymd] || 0;
-              const isWeekend = d.isWeekend;
-              const isOverOrFull = isWeekend
-                ? week1DoSummary.weekendTotal >= 1
-                : count >= 2;
-              return (
-                <div
-                  key={d.ymd}
-                  className={`rounded-lg border p-1.5 text-center ${
-                    isOverOrFull
-                      ? isWeekend
-                        ? 'bg-amber-50 border-amber-300 text-amber-900'
-                        : 'bg-red-50 border-red-200 text-red-800'
-                      : 'bg-slate-50 border-slate-200 text-slate-700'
-                  }`}
-                  title={`${d.weekday} (${formatViDate(d.ymd)})`}
-                >
-                  <div className="text-[11px] font-bold">{d.weekday}</div>
-                  <div className="text-[10px] text-slate-500">{d.ddMm}</div>
-                  <div className="mt-1 text-[10px] font-bold tabular-nums">
-                    {isWeekend
-                      ? `${week1DoSummary.weekendTotal}/1 tuần`
-                      : `${count}/2`}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+        {/* 7-cell DO Quota Visual Grid (Week 1 & optional Week 2) */}
+        {[
+          {
+            key: 'week1',
+            label: 'Số người nghỉ DO trong tuần',
+            days: week1Days,
+            summary: week1DoSummary,
+            targetField: 'date1' as const,
+          },
+          ...(showSeparateWeek2Grid && week2DoSummary
+            ? [
+                {
+                  key: 'week2',
+                  label: `Số người nghỉ DO tuần Ngày 2 (${formatViDate(week2Days[0].ymd)} – ${formatViDate(week2Days[6].ymd)})`,
+                  days: week2Days,
+                  summary: week2DoSummary,
+                  targetField: 'date2' as const,
+                },
+              ]
+            : []),
+        ].map((grid) => (
+          <div key={grid.key} className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs gap-2">
+              <span className="font-medium text-slate-700">{grid.label}</span>
+              <span className="text-[11px] text-slate-500 shrink-0">
+                T2–T6: 2/ngày · T7+CN: 1/tuần
+              </span>
+            </div>
+            <div className="grid grid-cols-7 gap-1">
+              {grid.days.map((d) => {
+                const count = grid.summary.byDateCount[d.ymd] || 0;
+                const isWeekend = d.isWeekend;
+                const isFull = isWeekend
+                  ? grid.summary.weekendTotal >= 1
+                  : count >= 2;
+                const isSelected =
+                  d.ymd === date1 || (enableDate2 && d.ymd === date2);
 
-        {/* Validation Block / Admin Warning Banners */}
+                return (
+                  <button
+                    key={d.ymd}
+                    type="button"
+                    onClick={() => {
+                      if (grid.targetField === 'date2') {
+                        setDate2(d.ymd);
+                      } else if (enableDate2 && !doQuotaStatus.date1Locked && d.ymd !== date1) {
+                        setDate2(d.ymd);
+                      } else {
+                        setDate1(d.ymd);
+                      }
+                      if (isFull && shiftType === 'do') {
+                        const evalClicked = evaluateDoSubmission(
+                          registrations,
+                          officialSchedules,
+                          d.ymd
+                        );
+                        if (!evalClicked.allowed) {
+                          onNotify('error', evalClicked.message);
+                        }
+                      }
+                    }}
+                    className={`rounded-lg border p-1.5 text-center transition-all ${
+                      isFull
+                        ? 'bg-red-50 border-red-300 text-red-800 cursor-not-allowed'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-blue-300 hover:bg-blue-50/50 cursor-pointer'
+                    } ${
+                      isSelected
+                        ? isFull && shiftType === 'do'
+                          ? 'ring-2 ring-red-500 ring-offset-1'
+                          : 'ring-2 ring-blue-500 ring-offset-1'
+                        : ''
+                    }`}
+                    title={
+                      isFull
+                        ? `${d.weekday} (${formatViDate(d.ymd)}) — Đã đủ người nghỉ DO (khóa đăng ký DO)`
+                        : `${d.weekday} (${formatViDate(d.ymd)}) — Nhấn để chọn ngày`
+                    }
+                  >
+                    <div className="text-[11px] font-bold flex items-center justify-center gap-0.5">
+                      <span>{d.weekday}</span>
+                      {isFull && <Lock className="h-2.5 w-2.5 text-red-600 shrink-0" />}
+                    </div>
+                    <div className="text-[10px] text-slate-500">{d.ddMm}</div>
+                    <div className="mt-1 text-[10px] font-bold tabular-nums">
+                      {isWeekend
+                        ? `${grid.summary.weekendTotal}/1`
+                        : `${count}/2`}
+                    </div>
+                    {isFull && (
+                      <div className="text-[9px] font-semibold text-red-700 leading-tight mt-0.5">
+                        Khóa
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+
+        {/* Validation Block / Lock Banners */}
         {formValidation.blocked && (
           <div
             role="alert"
             className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2"
           >
-            <Ban className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
-            <span>{formValidation.blockMessage}</span>
+            {formValidation.doLocked ? (
+              <Lock className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+            ) : (
+              <Ban className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+            )}
+            <div>
+              {formValidation.doLocked && (
+                <p className="font-bold text-red-900 mb-0.5">
+                  Đã khóa điều kiện đăng ký DO
+                </p>
+              )}
+              <span>{formValidation.blockMessage}</span>
+            </div>
           </div>
         )}
 
@@ -571,15 +740,25 @@ export function RegistrationTab({
         <button
           type="submit"
           disabled={submitting || formValidation.blocked}
-          className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-50 inline-flex items-center justify-center gap-2 transition-colors"
+          className={`w-full min-h-[44px] px-4 py-2.5 rounded-lg text-white text-sm font-medium disabled:opacity-60 inline-flex items-center justify-center gap-2 transition-colors ${
+            formValidation.doLocked
+              ? 'bg-red-600 cursor-not-allowed'
+              : 'bg-blue-600 hover:bg-blue-700'
+          }`}
         >
-          <CalendarPlus className="h-4 w-4" />
+          {formValidation.doLocked ? (
+            <Lock className="h-4 w-4" />
+          ) : (
+            <CalendarPlus className="h-4 w-4" />
+          )}
           <span>
             {submitting
               ? 'Đang gửi...'
-              : enableDate2
-                ? 'Gửi đăng ký 2 ngày'
-                : 'Gửi đăng ký lịch'}
+              : formValidation.doLocked
+                ? 'Đã khóa đăng ký DO · Chọn ngày khác'
+                : enableDate2
+                  ? 'Gửi đăng ký 2 ngày'
+                  : 'Gửi đăng ký lịch'}
           </span>
         </button>
       </form>

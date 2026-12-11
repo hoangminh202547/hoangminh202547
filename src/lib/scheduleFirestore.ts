@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -114,26 +115,79 @@ export function subscribeShiftRegistrations(
   onError: (err: Error) => void
 ): Unsubscribe {
   const path = 'shiftRegistrations';
-  const ref = canManageAll
-    ? collection(db, path)
-    : query(collection(db, path), where('staffUid', '==', staffUid));
-
-  return onSnapshot(
-    ref,
-    (snapshot) => {
-      const list = snapshot.docs.map((d) =>
-        mapRegistration(d.id, d.data() as Record<string, unknown>)
-      );
-      onData(list);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, path);
-      } catch (wrapped) {
-        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+  if (canManageAll) {
+    return onSnapshot(
+      query(collection(db, path), limit(1000)),
+      (snapshot) => {
+        const list = snapshot.docs.map((d) =>
+          mapRegistration(d.id, d.data() as Record<string, unknown>)
+        );
+        onData(list);
+      },
+      (error) => {
+        try {
+          handleFirestoreError(error, OperationType.LIST, path);
+        } catch (wrapped) {
+          onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
       }
+    );
+  }
+
+  let ownDocs = new Map<string, ShiftRegistration>();
+  let doDocs = new Map<string, ShiftRegistration>();
+  let reportedError = false;
+
+  const emitMerged = () => {
+    const merged = new Map<string, ShiftRegistration>(doDocs);
+    for (const [id, item] of ownDocs) {
+      merged.set(id, item);
     }
+    onData(Array.from(merged.values()));
+  };
+
+  const handleSubError = (error: unknown) => {
+    if (reportedError) return;
+    reportedError = true;
+    try {
+      handleFirestoreError(error, OperationType.LIST, path);
+    } catch (wrapped) {
+      onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+    }
+  };
+
+  const unsubOwn = onSnapshot(
+    query(collection(db, path), where('staffUid', '==', staffUid), limit(500)),
+    (snapshot) => {
+      ownDocs = new Map(
+        snapshot.docs.map((d) => [
+          d.id,
+          mapRegistration(d.id, d.data() as Record<string, unknown>),
+        ])
+      );
+      emitMerged();
+    },
+    handleSubError
   );
+
+  const unsubDo = onSnapshot(
+    query(collection(db, path), where('shiftType', '==', 'do'), limit(500)),
+    (snapshot) => {
+      doDocs = new Map(
+        snapshot.docs.map((d) => [
+          d.id,
+          mapRegistration(d.id, d.data() as Record<string, unknown>),
+        ])
+      );
+      emitMerged();
+    },
+    handleSubError
+  );
+
+  return () => {
+    unsubOwn();
+    unsubDo();
+  };
 }
 
 export function subscribeWorkSchedules(

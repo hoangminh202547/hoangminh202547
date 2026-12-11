@@ -431,19 +431,22 @@ export function evaluateDoSubmission(
   registrations: ShiftRegistration[],
   schedules: OfficialWorkSchedule[],
   targetYmd: string,
-  extraSameWeekDates: string[] = []
+  extraSameWeekDates: string[] = [],
+  limits: { weekdayMax?: number; weekendMax?: number } = {}
 ): DoQuotaEvaluation {
+  const weekdayMax = Math.max(1, limits.weekdayMax ?? 2);
+  const weekendMax = Math.max(1, limits.weekendMax ?? 1);
   const summary = computeWeekDoSummary(registrations, schedules, targetYmd);
   const currentDayCount = summary.byDateCount[targetYmd] || 0;
   const weekend = isWeekendYmd(targetYmd);
 
   if (!weekend) {
     const extraSameDay = extraSameWeekDates.filter((d) => d === targetYmd).length;
-    if (currentDayCount + extraSameDay >= 2) {
+    if (currentDayCount + extraSameDay >= weekdayMax) {
       return {
         allowed: false,
         level: 'blocked',
-        message: `Ngày ${formatViDate(targetYmd)} đã đủ tối đa 2 người nghỉ DO (T2–T6). Không thể đăng ký thêm.`,
+        message: `Ngày ${formatViDate(targetYmd)} đã đủ người đăng ký nghỉ DO (tối đa ${weekdayMax} người), vui lòng chọn ngày khác.`,
       };
     }
     return { allowed: true, level: 'ok', message: '' };
@@ -455,12 +458,18 @@ export function evaluateDoSubmission(
       d <= summary.weekEnd &&
       isWeekendYmd(d)
   ).length;
-  if (summary.weekendTotal + extraWeekend >= 1) {
+  if (summary.weekendTotal + extraWeekend >= weekendMax) {
+    if (summary.weekendTotal === 0 && extraWeekend >= weekendMax) {
+      return {
+        allowed: false,
+        level: 'blocked',
+        message: `Thứ 7 & Chủ nhật tối đa ${weekendMax} người nghỉ DO trong tuần, đã đủ SL theo lựa chọn. Vui lòng chọn ngày khác cho ${formatViDate(targetYmd)}.`,
+      };
+    }
     return {
-      allowed: true,
-      level: 'warning_admin',
-      message:
-        'Cuối tuần (Thứ 7 & Chủ nhật) đã có người nghỉ DO trong tuần này (định mức 1 người/tuần). Bạn vẫn có thể gửi, nhưng cần Quản trị (Admin) phê duyệt.',
+      allowed: false,
+      level: 'blocked',
+      message: `Ngày ${formatViDate(targetYmd)} (T7 & CN tối đa ${weekendMax} người) đã đủ người đăng ký nghỉ DO, vui lòng chọn ngày khác.`,
     };
   }
   return { allowed: true, level: 'ok', message: '' };

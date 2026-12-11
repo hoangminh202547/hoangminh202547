@@ -480,11 +480,13 @@ service cloud.firestore {
         existing().staffUid == request.auth.uid
         || request.auth.uid in existing().memberUids
         || isScheduleManager()
+        || (canUseSchedule() && existing().shiftType == 'do')
       );
       allow list: if isAuthorizedUser() && (
         existing().staffUid == request.auth.uid
         || request.auth.uid in existing().memberUids
         || isScheduleManager()
+        || (canUseSchedule() && existing().shiftType == 'do')
       );
       allow create: if canUseSchedule() && isValidId(regId)
         && isValidShiftRegistration(incoming())

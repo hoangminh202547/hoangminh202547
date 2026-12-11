@@ -5,7 +5,7 @@
 2. **Prevent Self-Assigned Privileges**: Only verified Admins (`isAdmin()`) can create, update, list, or delete entries in `authorized_emails`. Users can only read (`get`) their own `authorized_emails/{authEmailKey()}` record.
 3. **Immutable Super Admin Protection**: `hoangminh202547@gmail.com` cannot be deactivated or deleted via `authorized_emails` mutations.
 4. **Work Schedule 4-Tier RBAC (`view` / `edit` / `manage` / `admin`)**:
-   - `view`: Can register own shifts (`shiftRegistrations` with `status == 'pending'`, `staffUid == request.auth.uid`, `createdBy == request.auth.uid`), read/list own registrations, delete own `pending` registrations, read published `workSchedules` (`isPublished == true`), and read `scheduleConfigs/weekly_matrix`.
+   - `view`: Can register own shifts (`shiftRegistrations` with `status == 'pending'`, `staffUid == request.auth.uid`, `createdBy == request.auth.uid`), read/list own registrations plus `shiftType == 'do'` registrations for real-time DO quota locking, delete own `pending` registrations, read published `workSchedules` (`isPublished == true`), and read `scheduleConfigs/weekly_matrix`.
    - `edit`: All `view` rights + create/update `workSchedules` and create/update `scheduleConfigs/weekly_matrix`. Cannot approve/reject/delete registrations or delete `workSchedules`.
    - `manage`: All `edit` rights + list/read all `shiftRegistrations`, approve/reject/delete `shiftRegistrations`, and delete `workSchedules`.
    - `admin`: Full rights including `authorized_emails` management and terminal state overrides.

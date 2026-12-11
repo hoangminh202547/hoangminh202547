@@ -1380,10 +1380,19 @@ export function WorkScheduleTab({
     [allowExcelExport, weekDays, excelOrientation, onExportLogged, onScheduleActivity, onNotify]
   );
 
-  const pendingCount = useMemo(
-    () => registrations.filter((r) => r.status === 'pending').length,
-    [registrations]
-  );
+  const canonicalSelfUid = useMemo(() => {
+    if (!firebaseUser?.uid) return '';
+    return aliasUidToCanonicalUid.get(firebaseUser.uid) || firebaseUser.uid;
+  }, [firebaseUser?.uid, aliasUidToCanonicalUid]);
+
+  const pendingCount = useMemo(() => {
+    if (canManage) {
+      return syncedRegistrations.filter((r) => r.status === 'pending').length;
+    }
+    return syncedRegistrations.filter(
+      (r) => r.status === 'pending' && r.staffUid === canonicalSelfUid
+    ).length;
+  }, [canManage, syncedRegistrations, canonicalSelfUid]);
 
   if (!firebaseUser) {
     return (
@@ -1609,14 +1618,14 @@ export function WorkScheduleTab({
       {/* Active Sub-Tab Body */}
       {subTab === 'register' ? (
         <RegistrationTab
-          currentUid={firebaseUser.uid}
+          currentUid={canonicalSelfUid || firebaseUser.uid}
           currentName={
-            staffByCanonicalUid.get(firebaseUser.uid)?.name ||
+            staffByCanonicalUid.get(canonicalSelfUid || firebaseUser.uid)?.name ||
             currentUser.displayName ||
             'Nhân viên'
           }
           currentDepartment={
-            staffByCanonicalUid.get(firebaseUser.uid)?.department ||
+            staffByCanonicalUid.get(canonicalSelfUid || firebaseUser.uid)?.department ||
             departmentLabel ||
             'Nhân viên'
           }
