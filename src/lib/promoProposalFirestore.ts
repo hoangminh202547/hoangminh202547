@@ -101,6 +101,7 @@ function mapPromoProposal(
         : null,
     approvedBy: String(data.approvedBy || ''),
     approvedAt: toIso(data.approvedAt),
+    rejectionReason: String(data.rejectionReason || ''),
     memberUids: Array.isArray(data.memberUids)
       ? data.memberUids.filter((x): x is string => typeof x === 'string')
       : [],
@@ -164,6 +165,7 @@ export interface PromoProposalInput {
   status?: PromoProposalStatus;
   sourceExpiryId?: string | null;
   approvedBy?: string;
+  rejectionReason?: string;
   updatedBy: string;
 }
 
@@ -249,6 +251,7 @@ export async function createPromoProposal(
       status: targetStatus,
       approvedBy: cleanApprovedBy,
       approvedAt: targetStatus === 'approved' ? serverTimestamp() : null,
+      rejectionReason: '',
       createdBy: actorUid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -268,6 +271,12 @@ export async function updatePromoProposal(
   try {
     const updateData: Record<string, unknown> = {
       ...payload,
+      rejectionReason:
+        input.status === 'rejected'
+          ? (input.rejectionReason || '').trim().slice(0, 500)
+          : input.status === 'approved' || input.status === 'pending'
+            ? ''
+            : (input.rejectionReason ?? '').trim().slice(0, 500),
       updatedAt: serverTimestamp(),
     };
     if (input.status) {
@@ -290,17 +299,24 @@ export async function reviewPromoProposal(
   proposalId: string,
   decision: 'approved' | 'rejected',
   approverShortName: string,
-  actorEmail: string
+  actorEmail: string,
+  rejectionReason = ''
 ): Promise<void> {
   const path = `promoProposals/${proposalId}`;
   const cleanApprover = (
     extractShortStaffName(approverShortName, actorEmail) || 'Quản lý'
   ).slice(0, 120);
+  const cleanRejectionReason =
+    decision === 'rejected' ? rejectionReason.trim().slice(0, 500) : '';
+  if (decision === 'rejected' && !cleanRejectionReason) {
+    throw new Error('Vui lòng nhập ghi chú lý do không duyệt đề xuất.');
+  }
   try {
     await updateDoc(doc(db, 'promoProposals', proposalId), {
       status: decision,
       approvedBy: cleanApprover,
       approvedAt: serverTimestamp(),
+      rejectionReason: cleanRejectionReason,
       updatedBy: actorEmail.trim().toLowerCase().slice(0, 254),
       updatedAt: serverTimestamp(),
     });
@@ -328,6 +344,7 @@ export async function approvePromoProposalsBatch(
         status: 'approved',
         approvedBy: cleanApprover,
         approvedAt: serverTimestamp(),
+        rejectionReason: '',
         updatedBy: cleanUpdater,
         updatedAt: serverTimestamp(),
       });

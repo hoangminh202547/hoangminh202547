@@ -566,7 +566,7 @@ service cloud.firestore {
           'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
           'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
           'reason', 'status', 'sourceExpiryId', 'approvedBy', 'approvedAt',
-          'memberUids', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+          'rejectionReason', 'memberUids', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'proposalDate', 'staffUid', 'staffEmail', 'staffShortName',
@@ -574,7 +574,7 @@ service cloud.firestore {
           'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
           'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
           'reason', 'status', 'sourceExpiryId', 'approvedBy', 'approvedAt',
-          'memberUids', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+          'rejectionReason', 'memberUids', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
         ])
         && isValidYmdId(data.proposalDate)
         && isValidId(data.staffUid)
@@ -627,6 +627,9 @@ service cloud.firestore {
         && data.approvedBy is string
         && data.approvedBy.size() <= 120
         && (data.approvedAt == null || data.approvedAt is timestamp)
+        && data.rejectionReason is string
+        && data.rejectionReason.size() <= 500
+        && (data.status != 'rejected' || data.rejectionReason.size() >= 1)
         && isValidMemberUids(data.memberUids)
         && isValidId(data.createdBy)
         && data.updatedBy is string
@@ -917,6 +920,7 @@ service cloud.firestore {
         && isValidPromoProposal(incoming())
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
+        && incoming().rejectionReason == ''
         && (
           (incoming().status == 'pending'
             && incoming().approvedBy == ''
@@ -939,7 +943,7 @@ service cloud.firestore {
                 && incoming().approvedBy.size() >= 1
                 && incoming().approvedAt == request.time
                 && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'approvedBy', 'approvedAt', 'updatedBy', 'updatedAt'
+                  'status', 'approvedBy', 'approvedAt', 'rejectionReason', 'updatedBy', 'updatedAt'
                 ])) ||
               (incoming().diff(existing()).affectedKeys().hasOnly([
                 'proposalDate', 'staffUid', 'staffEmail', 'staffShortName',
@@ -947,7 +951,7 @@ service cloud.firestore {
                 'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
                 'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
                 'reason', 'status', 'sourceExpiryId', 'approvedBy', 'approvedAt',
-                'memberUids', 'updatedBy', 'updatedAt'
+                'rejectionReason', 'memberUids', 'updatedBy', 'updatedAt'
               ]))
             )) ||
           // Tier 2: Regular staff can only edit their own pending proposal without self-approving
@@ -956,12 +960,13 @@ service cloud.firestore {
             && incoming().status == 'pending'
             && incoming().approvedBy == ''
             && incoming().approvedAt == null
+            && incoming().rejectionReason == ''
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'proposalDate', 'staffUid', 'staffEmail', 'staffShortName',
               'productCode', 'barcode', 'productName', 'isParallelPromo',
               'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
               'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
-              'reason', 'memberUids', 'updatedBy', 'updatedAt'
+              'reason', 'rejectionReason', 'memberUids', 'updatedBy', 'updatedAt'
             ]))
         );
       allow delete: if isAuthorizedUser() && !isViewer() && isValidId(proposalId)

@@ -3438,6 +3438,8 @@ function MainApp() {
               <OverviewTab
                 client={activeSupabaseClient}
                 user={currentUser}
+                role={permissions.role}
+                authorizedMembers={authorizedMembers}
                 modules={permissions.modules}
                 onNavigate={selectTab}
               />

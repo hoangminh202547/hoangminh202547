@@ -97,14 +97,18 @@ export function formatProposalProductName(
 
 export function buildExpiryPromoNoteTag(
   newDiscountRate: number,
-  status: 'pending' | 'approved' | 'rejected'
+  status: 'pending' | 'approved' | 'rejected',
+  rejectionReason = ''
 ): string {
   const rate = Math.max(0, Math.min(100, Number(newDiscountRate) || 0));
   if (status === 'approved') {
     return `Đã đề xuất CTKM (Tỷ lệ KM ${rate}% - Đã duyệt)`;
   }
   if (status === 'rejected') {
-    return `Đề xuất CTKM (Tỷ lệ KM ${rate}% - Từ chối)`;
+    const cleanReason = String(rejectionReason || '').trim();
+    return cleanReason
+      ? `Đề xuất CTKM (Tỷ lệ KM ${rate}% - Từ chối: ${cleanReason})`
+      : `Đề xuất CTKM (Tỷ lệ KM ${rate}% - Từ chối)`;
   }
   return `Đã đề xuất CTKM (Tỷ lệ KM ${rate}% - Chờ duyệt)`;
 }
@@ -112,9 +116,10 @@ export function buildExpiryPromoNoteTag(
 export function mergeExpiryPromoNote(
   existingNote: string | null | undefined,
   newDiscountRate: number,
-  status: 'pending' | 'approved' | 'rejected'
+  status: 'pending' | 'approved' | 'rejected',
+  rejectionReason = ''
 ): string {
-  const tag = buildExpiryPromoNoteTag(newDiscountRate, status);
+  const tag = buildExpiryPromoNoteTag(newDiscountRate, status, rejectionReason);
   const raw = String(existingNote || '').trim();
   const stripped = raw
     .replace(

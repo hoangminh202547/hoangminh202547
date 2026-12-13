@@ -486,6 +486,7 @@ export interface PromoProposalItem {
   sourceExpiryId: string | null;
   approvedBy: string;
   approvedAt: string | null;
+  rejectionReason: string;
   memberUids: string[];
   createdBy: string;
   updatedBy: string;

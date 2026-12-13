@@ -2319,7 +2319,7 @@ export function ExpiryControlTab({
                                     {linkedProp.status === 'approved'
                                       ? `CTKM đã duyệt: KM ${linkedProp.newDiscountRate}% (${linkedProp.approvedBy || 'QL'})`
                                       : linkedProp.status === 'rejected'
-                                        ? `ĐX CTKM bị từ chối (${linkedProp.newDiscountRate}%)`
+                                        ? `ĐX CTKM bị từ chối (${linkedProp.newDiscountRate}%)${linkedProp.rejectionReason ? `: ${linkedProp.rejectionReason}` : ''}`
                                         : `Đang chờ duyệt ĐX CTKM (${linkedProp.newDiscountRate}%)`}
                                   </p>
                                 )}
@@ -2560,7 +2560,7 @@ export function ExpiryControlTab({
                           {linkedProp.status === 'approved'
                             ? `CTKM đã duyệt: KM ${linkedProp.newDiscountRate}%`
                             : linkedProp.status === 'rejected'
-                              ? `ĐX CTKM bị từ chối (${linkedProp.newDiscountRate}%)`
+                              ? `ĐX CTKM bị từ chối (${linkedProp.newDiscountRate}%)${linkedProp.rejectionReason ? `: ${linkedProp.rejectionReason}` : ''}`
                               : `Đang chờ duyệt ĐX CTKM (${linkedProp.newDiscountRate}%)`}
                         </p>
                       );

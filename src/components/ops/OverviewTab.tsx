@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   AlertTriangle,
   ArrowRight,
+  BellRing,
   CalendarDays,
+  CheckCheck,
   Clock,
   MessageSquareText,
   PackageX,
@@ -12,19 +14,33 @@ import {
   Tag,
 } from 'lucide-react';
 import { extractShortStaffName } from '../../lib/permissions';
+import { subscribePromoProposals } from '../../lib/promoProposalFirestore';
 import { formatDiscountRateLabel } from '../../lib/promoUtils';
-import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
+import {
+  formatViDate,
+  formatYmd,
+  getWeekBoundsYmd,
+} from '../../lib/scheduleMeta';
 import { useScrollAnchor } from '../../lib/useScrollAnchor';
 import {
   fetchOverviewSummary,
   useScopedRealtime,
   type OverviewSummary,
 } from '../../lib/supabaseOps';
-import type { AppTab, AuthenticatedUser, ModuleAccessFlags } from '../../types';
+import type {
+  AppTab,
+  AuthenticatedUser,
+  AuthorizedEmail,
+  ModuleAccessFlags,
+  PromoProposalItem,
+  UserRole,
+} from '../../types';
 
 interface OverviewTabProps {
   client: SupabaseClient | null;
   user: AuthenticatedUser;
+  role: UserRole;
+  authorizedMembers?: AuthorizedEmail[];
   modules: ModuleAccessFlags;
   onNavigate: (tab: AppTab) => void;
 }
@@ -45,18 +61,26 @@ function getGreeting(): string {
   return 'Chào buổi tối';
 }
 
+function normalizeShortCompare(val: string): string {
+  return val.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
 export function OverviewTab({
   client,
   user,
+  role,
+  authorizedMembers = [],
   modules,
   onNavigate,
 }: OverviewTabProps) {
   const [summary, setSummary] = useState<OverviewSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [promoProposals, setPromoProposals] = useState<PromoProposalItem[]>([]);
+  const [promoLoading, setPromoLoading] = useState(true);
   const hasLoadedOnceRef = useRef(false);
 
-  useScrollAnchor([summary]);
+  useScrollAnchor([summary, promoProposals]);
 
   const loadSummary = useCallback(async (forceRefresh = false) => {
     if (!client) {
@@ -82,6 +106,25 @@ export function OverviewTab({
     void loadSummary(false);
   }, [loadSummary]);
 
+  useEffect(() => {
+    if (!modules.promoProposals) {
+      setPromoProposals([]);
+      setPromoLoading(false);
+      return;
+    }
+    setPromoLoading(true);
+    const unsub = subscribePromoProposals(
+      (items) => {
+        setPromoProposals(items);
+        setPromoLoading(false);
+      },
+      () => {
+        setPromoLoading(false);
+      }
+    );
+    return () => unsub();
+  }, [modules.promoProposals]);
+
   useScopedRealtime(
     client,
     Boolean(client),
@@ -98,6 +141,120 @@ export function OverviewTab({
     return formatYmd(d);
   })();
   const tomorrowWithdrawPromos = summary?.tomorrowWithdrawPromos ?? [];
+
+  const promoAlertStats = useMemo(() => {
+    const todayYmd = summary?.todayDate || todayFallback;
+    const [y, m, d] = todayYmd.split('-').map(Number);
+    const currentDate =
+      y && m && d ? new Date(y, m - 1, d) : new Date();
+    const weekday = currentDate.getDay(); // 0 = Chủ Nhật, 4 = Thứ 5
+    const isPromoReportDay = weekday === 0 || weekday === 4;
+    const weekdayLabel =
+      weekday === 0 ? 'Chủ Nhật' : weekday === 4 ? 'Thứ Năm' : '';
+    const weekBounds = getWeekBoundsYmd(todayYmd);
+
+    const myEmail = user.email.trim().toLowerCase();
+    const myShort = normalizeShortCompare(
+      extractShortStaffName(user.displayName, user.email)
+    );
+
+    const myAll = promoProposals.filter((p) => {
+      if (p.staffUid === user.uid || p.createdBy === user.uid) return true;
+      if (myEmail && p.staffEmail.trim().toLowerCase() === myEmail) return true;
+      if (
+        myShort &&
+        normalizeShortCompare(
+          extractShortStaffName(p.staffShortName, p.staffEmail)
+        ) === myShort
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    const myToday = myAll.filter((p) => p.proposalDate === todayYmd);
+    const myWeek = myAll.filter(
+      (p) => p.proposalDate >= weekBounds.mon && p.proposalDate <= weekBounds.sun
+    );
+    const myWeekPending = myWeek.filter((p) => p.status === 'pending');
+    const myWeekApproved = myWeek.filter((p) => p.status === 'approved');
+    const myWeekRejected = myWeek.filter((p) => p.status === 'rejected');
+    const myLatestRejected =
+      myWeekRejected[0] || myAll.find((p) => p.status === 'rejected') || null;
+
+    const pendingAll = promoProposals.filter((p) => p.status === 'pending');
+    const approvedAll = promoProposals.filter((p) => p.status === 'approved');
+    const approvedWeek = approvedAll.filter(
+      (p) => p.proposalDate >= weekBounds.mon && p.proposalDate <= weekBounds.sun
+    );
+    const weekAll = promoProposals.filter(
+      (p) => p.proposalDate >= weekBounds.mon && p.proposalDate <= weekBounds.sun
+    );
+
+    const activeStaff = authorizedMembers.filter(
+      (m) => m.active !== false
+    );
+    const submittedEmails = new Set(
+      weekAll.map((r) => r.staffEmail.trim().toLowerCase()).filter(Boolean)
+    );
+    const submittedShorts = new Set(
+      weekAll
+        .map((r) =>
+          normalizeShortCompare(
+            extractShortStaffName(r.staffShortName, r.staffEmail)
+          )
+        )
+        .filter(Boolean)
+    );
+    let submittedStaffCount = 0;
+    for (const m of activeStaff) {
+      const mEmail = m.email.trim().toLowerCase();
+      const mShort = normalizeShortCompare(
+        extractShortStaffName(m.displayName, m.email)
+      );
+      if (
+        (mEmail && submittedEmails.has(mEmail)) ||
+        (mShort && submittedShorts.has(mShort))
+      ) {
+        submittedStaffCount += 1;
+      }
+    }
+
+    return {
+      todayYmd,
+      weekBounds,
+      isPromoReportDay,
+      weekdayLabel,
+      myToday,
+      myWeek,
+      myWeekPending,
+      myWeekApproved,
+      myWeekRejected,
+      myLatestRejected,
+      pendingAll,
+      approvedAll,
+      approvedWeek,
+      submittedStaffCount,
+      totalStaffCount: activeStaff.length,
+    };
+  }, [
+    summary?.todayDate,
+    todayFallback,
+    promoProposals,
+    user.uid,
+    user.email,
+    user.displayName,
+    authorizedMembers,
+  ]);
+
+  const isApprover =
+    role === 'shift_lead' ||
+    role === 'supervisor' ||
+    role === 'store_manager';
+  const isStaffUser = role === 'staff';
+  const showStaffThursdaySundayAlert =
+    modules.promoProposals && isStaffUser && promoAlertStats.isPromoReportDay;
+  const showApproverPromoReminder = modules.promoProposals && isApprover;
 
   return (
     <div className="space-y-6">
@@ -129,6 +286,193 @@ export function OverviewTab({
       {!client && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 text-sm text-amber-900">
           Chưa kích hoạt phiên Supabase Auth — bảng tổng hợp trực tuyến sẽ hiển thị ngay sau khi kết nối Supabase.
+        </div>
+      )}
+
+      {/* Staff Thursday & Sunday CTKM Proposal Status Alert */}
+      {showStaffThursdaySundayAlert && (
+        <div
+          className={`rounded-xl border p-4 sm:p-5 space-y-3 ${
+            promoAlertStats.myToday.length === 0
+              ? 'bg-amber-50/70 border-amber-300'
+              : promoAlertStats.myWeekRejected.length > 0
+                ? 'bg-rose-50/50 border-rose-200'
+                : 'bg-emerald-50/60 border-emerald-200'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div
+                className={`p-2 rounded-lg shrink-0 ${
+                  promoAlertStats.myToday.length === 0
+                    ? 'bg-amber-100 text-amber-700'
+                    : promoAlertStats.myWeekRejected.length > 0
+                      ? 'bg-rose-100 text-rose-700'
+                      : 'bg-emerald-100 text-emerald-700'
+                }`}
+              >
+                <BellRing className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Cảnh báo đề xuất CTKM · Hôm nay là {promoAlertStats.weekdayLabel}
+                </h3>
+                <p className="mt-1 text-xs sm:text-sm text-slate-700">
+                  {promoLoading
+                    ? 'Đang kiểm tra trạng thái đề xuất CTKM của bạn...'
+                    : promoAlertStats.myToday.length === 0
+                      ? `Bạn chưa gửi đề xuất CTKM nào trong ngày ${promoAlertStats.weekdayLabel} (${formatViDate(promoAlertStats.todayYmd)}). Vui lòng kiểm tra hàng cận date và gửi đề xuất đúng hạn.`
+                      : `Bạn đã gửi ${promoAlertStats.myToday.length} đề xuất CTKM trong ngày ${promoAlertStats.weekdayLabel} hôm nay.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {modules.expiry && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('expiry')}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Kiểm soát HSD
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigate('promoProposals')}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <span>Mở Đề xuất CTKM</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {!promoLoading && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+              <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+                <span className="text-[11px] text-slate-500">Hôm nay</span>
+                <p className="text-sm font-bold text-slate-900 tabular-nums">
+                  {promoAlertStats.myToday.length} đề xuất
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+                <span className="text-[11px] text-slate-500">Chờ duyệt (tuần)</span>
+                <p className="text-sm font-bold text-amber-700 tabular-nums">
+                  {promoAlertStats.myWeekPending.length}
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+                <span className="text-[11px] text-slate-500">Đã duyệt chính thức</span>
+                <p className="text-sm font-bold text-emerald-700 tabular-nums">
+                  {promoAlertStats.myWeekApproved.length}
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+                <span className="text-[11px] text-slate-500">Bị từ chối (tuần)</span>
+                <p className="text-sm font-bold text-rose-700 tabular-nums">
+                  {promoAlertStats.myWeekRejected.length}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {promoAlertStats.myLatestRejected && (
+            <div className="rounded-lg bg-white border border-rose-200 px-3 py-2 text-xs text-rose-800">
+              <span className="font-semibold">
+                Ghi chú không duyệt gần nhất ({promoAlertStats.myLatestRejected.productCode}):
+              </span>{' '}
+              {promoAlertStats.myLatestRejected.rejectionReason || 'Chưa có ghi chú'}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Approver Reminder: Pending Review & Official CTKM Proposals */}
+      {showApproverPromoReminder && (
+        <div
+          className={`rounded-xl border p-4 sm:p-5 space-y-3 ${
+            promoAlertStats.pendingAll.length > 0 || promoAlertStats.isPromoReportDay
+              ? 'bg-sky-50/60 border-sky-200'
+              : 'bg-white border-slate-200'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-lg bg-sky-100 text-sky-700 shrink-0">
+                <CheckCheck className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Nhắc nhở duyệt &amp; đề xuất CTKM chính thức
+                  {promoAlertStats.isPromoReportDay
+                    ? ` · ${promoAlertStats.weekdayLabel}`
+                    : ''}
+                </h3>
+                <p className="mt-1 text-xs sm:text-sm text-slate-700">
+                  {promoLoading
+                    ? 'Đang tổng hợp dữ liệu đề xuất CTKM...'
+                    : promoAlertStats.pendingAll.length > 0
+                      ? `Hiện có ${promoAlertStats.pendingAll.length} đề xuất CTKM đang chờ Trưởng ca / Giám sát / Quản lý phê duyệt vào bảng chính thức.${
+                          promoAlertStats.isPromoReportDay
+                            ? ` Hôm nay là ${promoAlertStats.weekdayLabel}, vui lòng rà soát và chốt danh sách CTKM chính thức.`
+                            : ''
+                        }`
+                      : promoAlertStats.isPromoReportDay
+                        ? `Hôm nay là ${promoAlertStats.weekdayLabel} — Đã xử lý hết hàng chờ duyệt (${promoAlertStats.approvedWeek.length} mã trong bảng CTKM chính thức tuần này). Kiểm tra lại nhân sự chưa gửi nếu cần.`
+                        : `Không có đề xuất CTKM tồn đọng chờ duyệt. Hiện có ${promoAlertStats.approvedWeek.length} mã trong Bảng đề xuất CTKM chính thức tuần này.`}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('promoProposals')}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Duyệt &amp; chốt CTKM chính thức</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {!promoLoading && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-1">
+              <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+                <span className="text-[11px] text-slate-500">Đang chờ duyệt</span>
+                <p
+                  className={`text-sm font-bold tabular-nums ${
+                    promoAlertStats.pendingAll.length > 0
+                      ? 'text-amber-700'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  {promoAlertStats.pendingAll.length} đề xuất
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+                <span className="text-[11px] text-slate-500">
+                  Bảng CTKM chính thức (tuần / tổng)
+                </span>
+                <p className="text-sm font-bold text-sky-700 tabular-nums">
+                  {promoAlertStats.approvedWeek.length}{' '}
+                  <span className="text-xs font-medium text-slate-400">
+                    / {promoAlertStats.approvedAll.length} mã
+                  </span>
+                </p>
+              </div>
+              <div className="col-span-2 sm:col-span-1 bg-white border border-slate-200 rounded-lg px-3 py-2">
+                <span className="text-[11px] text-slate-500">
+                  User đã gửi ĐX tuần này
+                </span>
+                <p className="text-sm font-bold text-slate-900 tabular-nums">
+                  {promoAlertStats.submittedStaffCount}
+                  <span className="text-xs font-medium text-slate-400">
+                    /{promoAlertStats.totalStaffCount} NV
+                  </span>
+                </p>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

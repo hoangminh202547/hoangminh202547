@@ -890,6 +890,11 @@
           "format": "date-time",
           "description": "Server timestamp when the proposal was approved or rejected."
         },
+        "rejectionReason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Mandatory reason note when status is rejected; empty string otherwise."
+        },
         "memberUids": {
           "type": "array",
           "description": "Authorized member UIDs."
@@ -940,6 +945,7 @@
         "sourceExpiryId",
         "approvedBy",
         "approvedAt",
+        "rejectionReason",
         "memberUids",
         "createdBy",
         "updatedBy",
