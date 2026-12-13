@@ -7,6 +7,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -16,12 +17,17 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { OperationType, auth, db, handleFirestoreError } from './firebase';
-import { getShiftMeta, isValidScheduleShiftCode } from './scheduleMeta';
+import { formatYmd, getShiftMeta, isValidScheduleShiftCode } from './scheduleMeta';
 import type {
   OfficialWorkSchedule,
   ScheduleMatrixConfig,
   ScheduleMatrixSortMode,
   ScheduleShiftCode,
+  ScheduleWheelPool,
+  ScheduleWheelSettings,
+  ScheduleWheelShiftCode,
+  ScheduleWheelSlotConfig,
+  ScheduleWheelSpin,
   ShiftRegistration,
   ShiftRegistrationStatus,
 } from '../types';
@@ -563,3 +569,714 @@ export async function saveScheduleMatrixConfig(params: {
 }
 
 export { DEFAULT_MATRIX_CONFIG };
+
+// ============================================================================
+// Schedule Spin Wheel (Vòng quay xếp lịch làm việc)
+// ============================================================================
+
+export const WHEEL_SHIFT_ORDER: readonly ScheduleWheelShiftCode[] = [
+  'ca_sang',
+  'hanh_chinh',
+  'ca_chieu',
+  'do',
+  'may_man',
+] as const;
+
+export interface WheelSlotDisplayMeta {
+  code: ScheduleWheelShiftCode;
+  label: string;
+  shortLabel: string;
+  subLabel: string;
+  isShift: boolean;
+  cardBgClass: string;
+  cardBorderClass: string;
+  cardTextClass: string;
+  hexAccent: string;
+}
+
+export function getWheelSlotMeta(code: ScheduleWheelShiftCode): WheelSlotDisplayMeta {
+  if (code === 'may_man') {
+    return {
+      code: 'may_man',
+      label: 'May mắn',
+      shortLabel: 'May mắn',
+      subLabel: 'Phần thưởng đặc biệt',
+      isShift: false,
+      cardBgClass: 'bg-emerald-50',
+      cardBorderClass: 'border-emerald-300',
+      cardTextClass: 'text-emerald-900',
+      hexAccent: '#10B981',
+    };
+  }
+  const shiftMeta = getShiftMeta(code);
+  const hexMap: Record<'ca_sang' | 'hanh_chinh' | 'ca_chieu' | 'do', string> = {
+    ca_sang: '#0284C7',
+    hanh_chinh: '#4F46E5',
+    ca_chieu: '#D97706',
+    do: '#475569',
+  };
+  return {
+    code,
+    label: shiftMeta.label,
+    shortLabel: shiftMeta.shortLabel,
+    subLabel: shiftMeta.isOffDay
+      ? 'Nghỉ phép tuần'
+      : `${shiftMeta.startTime} – ${shiftMeta.endTime}`,
+    isShift: true,
+    cardBgClass: shiftMeta.cardBgClass,
+    cardBorderClass: shiftMeta.cardBorderClass,
+    cardTextClass: shiftMeta.cardTextClass,
+    hexAccent: hexMap[code],
+  };
+}
+
+export interface WheelModePreset {
+  id: string;
+  label: string;
+  description: string;
+  slots: Record<ScheduleWheelShiftCode, { enabled: boolean; total: number }>;
+}
+
+export const WHEEL_MODE_PRESETS: readonly WheelModePreset[] = [
+  {
+    id: 'weekday_standard',
+    label: 'Ngày thường (T2–T6)',
+    description: 'Đầy đủ 4 ô: Sáng, Hành chính, Chiều và tối đa 2 DO',
+    slots: {
+      ca_sang: { enabled: true, total: 4 },
+      hanh_chinh: { enabled: true, total: 2 },
+      ca_chieu: { enabled: true, total: 4 },
+      do: { enabled: true, total: 2 },
+      may_man: { enabled: false, total: 0 },
+    },
+  },
+  {
+    id: 'weekend_standard',
+    label: 'Cuối tuần (T7–CN)',
+    description: 'Ưu tiên ca Sáng / Chiều, tối đa 1 DO cuối tuần',
+    slots: {
+      ca_sang: { enabled: true, total: 5 },
+      hanh_chinh: { enabled: true, total: 1 },
+      ca_chieu: { enabled: true, total: 5 },
+      do: { enabled: true, total: 1 },
+      may_man: { enabled: false, total: 0 },
+    },
+  },
+  {
+    id: 'work_shifts_only',
+    label: 'Chỉ quay ca làm',
+    description: 'Chỉ bật 3 ca làm việc (tắt ô Nghỉ DO)',
+    slots: {
+      ca_sang: { enabled: true, total: 4 },
+      hanh_chinh: { enabled: true, total: 2 },
+      ca_chieu: { enabled: true, total: 4 },
+      do: { enabled: false, total: 0 },
+      may_man: { enabled: false, total: 0 },
+    },
+  },
+  {
+    id: 'custom',
+    label: 'Tùy chỉnh số lượng',
+    description: 'Tự chỉnh số lượng từng ô và mở thêm ô phần thưởng May mắn',
+    slots: {
+      ca_sang: { enabled: true, total: 3 },
+      hanh_chinh: { enabled: true, total: 2 },
+      ca_chieu: { enabled: true, total: 3 },
+      do: { enabled: true, total: 1 },
+      may_man: { enabled: true, total: 1 },
+    },
+  },
+];
+
+export const DEFAULT_WHEEL_SETTINGS: ScheduleWheelSettings = {
+  enabled: false,
+  activeDate: '',
+  modeLabel: 'Ngày thường (T2–T6)',
+  memberUids: [],
+  updatedBy: '',
+  updatedByName: '',
+  createdAt: null,
+  updatedAt: null,
+};
+
+export function createDefaultWheelSlots(): Record<
+  ScheduleWheelShiftCode,
+  ScheduleWheelSlotConfig
+> {
+  return {
+    ca_sang: { enabled: true, total: 4, remaining: 4 },
+    hanh_chinh: { enabled: true, total: 2, remaining: 2 },
+    ca_chieu: { enabled: true, total: 4, remaining: 4 },
+    do: { enabled: true, total: 2, remaining: 2 },
+    may_man: { enabled: false, total: 0, remaining: 0 },
+  };
+}
+
+function isWheelShiftCode(val: unknown): val is ScheduleWheelShiftCode {
+  return (
+    val === 'ca_sang' ||
+    val === 'hanh_chinh' ||
+    val === 'ca_chieu' ||
+    val === 'do' ||
+    val === 'may_man'
+  );
+}
+
+function normalizeWheelSlot(
+  raw: unknown,
+  fallbackEnabled: boolean,
+  fallbackTotal: number
+): ScheduleWheelSlotConfig {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : fallbackEnabled;
+  const rawTotal = Number(obj.total);
+  const total =
+    Number.isFinite(rawTotal) && rawTotal >= 0
+      ? Math.min(100, Math.floor(rawTotal))
+      : fallbackTotal;
+  const rawRem = Number(obj.remaining);
+  const remaining =
+    Number.isFinite(rawRem) && rawRem >= 0
+      ? Math.min(total, Math.floor(rawRem))
+      : enabled
+        ? total
+        : 0;
+  return {
+    enabled,
+    total,
+    remaining: enabled ? remaining : 0,
+  };
+}
+
+function mapWheelPool(id: string, data: Record<string, unknown>): ScheduleWheelPool {
+  const rawSlots = (data.slots && typeof data.slots === 'object'
+    ? data.slots
+    : {}) as Record<string, unknown>;
+  const defaults = createDefaultWheelSlots();
+
+  return {
+    date: String(data.date || id),
+    modeLabel: String(data.modeLabel || 'Tùy chỉnh số lượng'),
+    isActiveForSpin: data.isActiveForSpin !== false,
+    slots: {
+      ca_sang: normalizeWheelSlot(
+        rawSlots.ca_sang,
+        defaults.ca_sang.enabled,
+        defaults.ca_sang.total
+      ),
+      hanh_chinh: normalizeWheelSlot(
+        rawSlots.hanh_chinh,
+        defaults.hanh_chinh.enabled,
+        defaults.hanh_chinh.total
+      ),
+      ca_chieu: normalizeWheelSlot(
+        rawSlots.ca_chieu,
+        defaults.ca_chieu.enabled,
+        defaults.ca_chieu.total
+      ),
+      do: normalizeWheelSlot(rawSlots.do, defaults.do.enabled, defaults.do.total),
+      may_man: normalizeWheelSlot(
+        rawSlots.may_man,
+        defaults.may_man.enabled,
+        defaults.may_man.total
+      ),
+    },
+    spunUids: Array.isArray(data.spunUids)
+      ? data.spunUids.filter((x): x is string => typeof x === 'string')
+      : [],
+    memberUids: Array.isArray(data.memberUids)
+      ? data.memberUids.filter((x): x is string => typeof x === 'string')
+      : [],
+    updatedBy: String(data.updatedBy || ''),
+    updatedByName: String(data.updatedByName || ''),
+    createdAt: toIso(data.createdAt),
+    updatedAt: toIso(data.updatedAt),
+  };
+}
+
+function mapWheelSpin(id: string, data: Record<string, unknown>): ScheduleWheelSpin {
+  const shiftType: ScheduleWheelShiftCode = isWheelShiftCode(data.shiftType)
+    ? data.shiftType
+    : 'ca_sang';
+  return {
+    id,
+    date: String(data.date || ''),
+    staffUid: String(data.staffUid || ''),
+    staffName: String(data.staffName || ''),
+    department: String(data.department || ''),
+    shiftType,
+    scheduleId: String(data.scheduleId || ''),
+    createdBy: String(data.createdBy || ''),
+    createdAt: toIso(data.createdAt),
+  };
+}
+
+export function subscribeScheduleWheelSettings(
+  onData: (settings: ScheduleWheelSettings | null) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = 'scheduleConfigs/wheel_settings';
+  return onSnapshot(
+    doc(db, 'scheduleConfigs', 'wheel_settings'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      const data = snap.data() as Record<string, unknown>;
+      onData({
+        enabled: data.enabled === true,
+        activeDate: typeof data.activeDate === 'string' ? data.activeDate : '',
+        modeLabel: String(data.modeLabel || 'Ngày thường (T2–T6)'),
+        memberUids: Array.isArray(data.memberUids)
+          ? data.memberUids.filter((x): x is string => typeof x === 'string')
+          : [],
+        updatedBy: String(data.updatedBy || ''),
+        updatedByName: String(data.updatedByName || ''),
+        createdAt: toIso(data.createdAt),
+        updatedAt: toIso(data.updatedAt),
+      });
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export function subscribeScheduleWheelPools(
+  isAdmin: boolean,
+  onData: (pools: ScheduleWheelPool[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = 'scheduleWheelPools';
+  const ref = isAdmin
+    ? query(collection(db, path), limit(120))
+    : query(collection(db, path), where('isActiveForSpin', '==', true), limit(60));
+
+  return onSnapshot(
+    ref,
+    (snapshot) => {
+      const list = snapshot.docs.map((d) =>
+        mapWheelPool(d.id, d.data() as Record<string, unknown>)
+      );
+      list.sort((a, b) => a.date.localeCompare(b.date));
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export function subscribeScheduleWheelSpins(
+  staffUid: string,
+  isManager: boolean,
+  onData: (spins: ScheduleWheelSpin[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = 'scheduleWheelSpins';
+  const ref = isManager
+    ? query(collection(db, path), limit(400))
+    : query(collection(db, path), where('staffUid', '==', staffUid), limit(200));
+
+  return onSnapshot(
+    ref,
+    (snapshot) => {
+      const list = snapshot.docs.map((d) =>
+        mapWheelSpin(d.id, d.data() as Record<string, unknown>)
+      );
+      list.sort((a, b) => {
+        const ta = a.createdAt || '';
+        const tb = b.createdAt || '';
+        return tb.localeCompare(ta);
+      });
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function saveScheduleWheelSettings(params: {
+  enabled: boolean;
+  activeDate: string;
+  modeLabel: string;
+  memberUids?: string[];
+  updatedByName: string;
+}): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    throw new Error('Phiên Google Auth chưa sẵn sàng.');
+  }
+  const path = 'scheduleConfigs/wheel_settings';
+  const ref = doc(db, 'scheduleConfigs', 'wheel_settings');
+  const members = buildMemberUids(uid, params.memberUids);
+  const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(params.activeDate)
+    ? params.activeDate
+    : formatYmd(new Date());
+  const cleanModeLabel = (params.modeLabel.trim() || 'Ngày thường (T2–T6)').slice(0, 80);
+  const cleanUpdater = (params.updatedByName.trim() || 'Quản trị').slice(0, 120);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        enabled: Boolean(params.enabled),
+        activeDate: cleanDate,
+        modeLabel: cleanModeLabel,
+        memberUids: members,
+        updatedBy: uid,
+        updatedByName: cleanUpdater,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        enabled: Boolean(params.enabled),
+        activeDate: cleanDate,
+        modeLabel: cleanModeLabel,
+        memberUids: members,
+        updatedBy: uid,
+        updatedByName: cleanUpdater,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveScheduleWheelPool(params: {
+  date: string;
+  modeLabel: string;
+  isActiveForSpin: boolean;
+  slots: Record<ScheduleWheelShiftCode, { enabled: boolean; total: number }>;
+  resetRemaining?: boolean;
+  memberUids?: string[];
+  updatedByName: string;
+}): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    throw new Error('Phiên Google Auth chưa sẵn sàng.');
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.date)) {
+    throw new Error('Ngày quay không hợp lệ (định dạng YYYY-MM-DD).');
+  }
+  const path = `scheduleWheelPools/${params.date}`;
+  const ref = doc(db, 'scheduleWheelPools', params.date);
+  const members = buildMemberUids(uid, params.memberUids);
+  const cleanModeLabel = (params.modeLabel.trim() || 'Tùy chỉnh số lượng').slice(0, 80);
+  const cleanUpdater = (params.updatedByName.trim() || 'Quản trị').slice(0, 120);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const existingData = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+      const existingSlots = existingData?.slots as
+        | Record<string, { enabled?: boolean; total?: number; remaining?: number }>
+        | undefined;
+      const existingSpunUids = Array.isArray(existingData?.spunUids)
+        ? existingData.spunUids.filter((x): x is string => typeof x === 'string')
+        : [];
+
+      const nextSlots = {} as Record<ScheduleWheelShiftCode, ScheduleWheelSlotConfig>;
+      for (const code of WHEEL_SHIFT_ORDER) {
+        const input = params.slots[code];
+        const enabled = Boolean(input?.enabled);
+        const total = Math.max(0, Math.min(100, Math.floor(Number(input?.total) || 0)));
+        const prevSlot = existingSlots?.[code];
+        const prevTotal = Math.max(0, Math.floor(Number(prevSlot?.total) || 0));
+        const prevRemaining = Math.max(0, Math.floor(Number(prevSlot?.remaining) || 0));
+        const usedCount = Math.max(0, prevTotal - prevRemaining);
+
+        let remaining = enabled ? total : 0;
+        if (!params.resetRemaining && existingData && enabled) {
+          remaining = Math.max(0, total - usedCount);
+        }
+
+        nextSlots[code] = {
+          enabled,
+          total,
+          remaining,
+        };
+      }
+
+      if (snap.exists()) {
+        tx.update(ref, {
+          modeLabel: cleanModeLabel,
+          isActiveForSpin: Boolean(params.isActiveForSpin),
+          slots: nextSlots,
+          spunUids: params.resetRemaining ? [] : existingSpunUids,
+          memberUids: members,
+          updatedBy: uid,
+          updatedByName: cleanUpdater,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(ref, {
+          date: params.date,
+          modeLabel: cleanModeLabel,
+          isActiveForSpin: Boolean(params.isActiveForSpin),
+          slots: nextSlots,
+          spunUids: [],
+          memberUids: members,
+          updatedBy: uid,
+          updatedByName: cleanUpdater,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteScheduleWheelPool(date: string): Promise<void> {
+  const path = `scheduleWheelPools/${date}`;
+  try {
+    await deleteDoc(doc(db, 'scheduleWheelPools', date));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function spinScheduleWheelTransaction(params: {
+  date: string;
+  staffName: string;
+  department: string;
+  memberUids?: string[];
+}): Promise<{
+  wonShift: ScheduleWheelShiftCode;
+  scheduleId: string;
+  spinId: string;
+}> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    throw new Error('Phiên Google Auth chưa sẵn sàng. Vui lòng kết nối lại Google.');
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.date)) {
+    throw new Error('Ngày quay không hợp lệ.');
+  }
+
+  const spinId = `${params.date}__${uid}`;
+  const officialScheduleId = `wheel_${params.date}_${uid}`;
+  const luckyRewardId = `lucky_${params.date}_${uid}`;
+  const settingsRef = doc(db, 'scheduleConfigs', 'wheel_settings');
+  const poolRef = doc(db, 'scheduleWheelPools', params.date);
+  const spinRef = doc(db, 'scheduleWheelSpins', spinId);
+  const schedRef = doc(db, 'workSchedules', officialScheduleId);
+
+  const safeName = (params.staffName.trim() || 'Nhân viên').slice(0, 120);
+  const safeDept = (params.department.trim() || 'Nhân viên').slice(0, 120);
+  const members = buildMemberUids(uid, params.memberUids);
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      // ALL reads MUST execute before any writes inside Firestore transactions
+      const settingsSnap = await tx.get(settingsRef);
+      const poolSnap = await tx.get(poolRef);
+      const spinSnap = await tx.get(spinRef);
+      const schedSnap = await tx.get(schedRef);
+
+      if (!settingsSnap.exists() || settingsSnap.data()?.enabled !== true) {
+        throw new Error('Vòng quay xếp lịch hiện đang tạm tắt bởi Quản trị viên.');
+      }
+      if (!poolSnap.exists()) {
+        throw new Error(`Ngày ${params.date} chưa được Quản trị cấu hình ô quay.`);
+      }
+
+      const rawPoolData = poolSnap.data() as Record<string, unknown>;
+      const rawSlotsObj = (rawPoolData.slots && typeof rawPoolData.slots === 'object'
+        ? rawPoolData.slots
+        : {}) as Record<string, unknown>;
+      const hasMayManKey = 'may_man' in rawSlotsObj;
+
+      const pool = mapWheelPool(poolSnap.id, rawPoolData);
+
+      if (!pool.isActiveForSpin) {
+        throw new Error(`Ngày ${params.date} hiện đang khóa lượt quay.`);
+      }
+      if (pool.spunUids.includes(uid) || spinSnap.exists()) {
+        throw new Error('Bạn đã hoàn tất lượt quay cho ngày này rồi.');
+      }
+      if (schedSnap.exists()) {
+        throw new Error('Ca làm việc từ vòng quay ngày này đã được ghi nhận.');
+      }
+
+      const candidates: Array<{ code: ScheduleWheelShiftCode; weight: number }> = [];
+      let totalRemaining = 0;
+      for (const code of WHEEL_SHIFT_ORDER) {
+        const slot = pool.slots[code];
+        if (slot.enabled && slot.remaining > 0) {
+          candidates.push({ code, weight: slot.remaining });
+          totalRemaining += slot.remaining;
+        }
+      }
+
+      if (candidates.length === 0 || totalRemaining <= 0) {
+        throw new Error(
+          'Tất cả phần thưởng cho ngày này đã hết lượt. Vui lòng chọn ngày khác hoặc báo Quản trị.'
+        );
+      }
+
+      let cursor = Math.random() * totalRemaining;
+      let wonShift: ScheduleWheelShiftCode = candidates[candidates.length - 1].code;
+      for (const cand of candidates) {
+        cursor -= cand.weight;
+        if (cursor <= 0) {
+          wonShift = cand.code;
+          break;
+        }
+      }
+
+      const nextSlotsPayload: Record<string, ScheduleWheelSlotConfig> = {
+        ca_sang: { ...pool.slots.ca_sang },
+        hanh_chinh: { ...pool.slots.hanh_chinh },
+        ca_chieu: { ...pool.slots.ca_chieu },
+        do: { ...pool.slots.do },
+      };
+      if (hasMayManKey || wonShift === 'may_man') {
+        nextSlotsPayload.may_man = { ...pool.slots.may_man };
+      }
+      nextSlotsPayload[wonShift] = {
+        ...nextSlotsPayload[wonShift],
+        remaining: Math.max(0, nextSlotsPayload[wonShift].remaining - 1),
+      };
+
+      const isLuckyPrize = wonShift === 'may_man';
+      const targetScheduleId = isLuckyPrize ? luckyRewardId : officialScheduleId;
+
+      tx.update(poolRef, {
+        slots: nextSlotsPayload,
+        spunUids: [...pool.spunUids, uid],
+        updatedBy: uid,
+        updatedByName: safeName,
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(spinRef, {
+        date: params.date,
+        staffUid: uid,
+        staffName: safeName,
+        department: safeDept,
+        shiftType: wonShift,
+        scheduleId: targetScheduleId,
+        createdBy: uid,
+        createdAt: serverTimestamp(),
+      });
+
+      if (wonShift !== 'may_man') {
+        const meta = getShiftMeta(wonShift);
+        tx.set(schedRef, {
+          staffUid: uid,
+          staffName: safeName,
+          department: safeDept,
+          date: params.date,
+          shiftType: wonShift,
+          startTime: meta.isOffDay ? '00:00' : meta.startTime,
+          endTime: meta.isOffDay ? '00:00' : meta.endTime,
+          isPublished: true,
+          sourceRegId: null,
+          note: `Xếp lịch vòng quay (${pool.modeLabel})`.slice(0, 300),
+          isTrucDam: false,
+          memberUids: members,
+          createdBy: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      return { wonShift, scheduleId: targetScheduleId, spinId };
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      !error.message.toLowerCase().includes('permission') &&
+      !error.message.toLowerCase().includes('firestore')
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `scheduleWheelPools/${params.date}`);
+  }
+}
+
+export async function resetWheelSpinAdmin(
+  spin: ScheduleWheelSpin,
+  deleteOfficialSchedule = true
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    throw new Error('Phiên Google Auth chưa sẵn sàng.');
+  }
+  const poolRef = doc(db, 'scheduleWheelPools', spin.date);
+  const spinRef = doc(db, 'scheduleWheelSpins', spin.id);
+  const shouldCheckSched =
+    deleteOfficialSchedule &&
+    spin.shiftType !== 'may_man' &&
+    Boolean(spin.scheduleId);
+  const schedRef = shouldCheckSched ? doc(db, 'workSchedules', spin.scheduleId) : null;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const poolSnap = await tx.get(poolRef);
+      const spinSnap = await tx.get(spinRef);
+      const schedSnap = schedRef ? await tx.get(schedRef) : null;
+
+      if (poolSnap.exists()) {
+        const rawPoolData = poolSnap.data() as Record<string, unknown>;
+        const rawSlotsObj = (rawPoolData.slots && typeof rawPoolData.slots === 'object'
+          ? rawPoolData.slots
+          : {}) as Record<string, unknown>;
+        const hasMayManKey = 'may_man' in rawSlotsObj;
+
+        const pool = mapWheelPool(poolSnap.id, rawPoolData);
+        const nextSlotsPayload: Record<string, ScheduleWheelSlotConfig> = {
+          ca_sang: { ...pool.slots.ca_sang },
+          hanh_chinh: { ...pool.slots.hanh_chinh },
+          ca_chieu: { ...pool.slots.ca_chieu },
+          do: { ...pool.slots.do },
+        };
+        if (hasMayManKey) {
+          nextSlotsPayload.may_man = { ...pool.slots.may_man };
+        }
+        const targetSlot = nextSlotsPayload[spin.shiftType];
+        if (targetSlot && targetSlot.enabled) {
+          targetSlot.remaining = Math.min(targetSlot.total, targetSlot.remaining + 1);
+        }
+        tx.update(poolRef, {
+          slots: nextSlotsPayload,
+          spunUids: pool.spunUids.filter((id) => id !== spin.staffUid),
+          updatedBy: uid,
+          updatedByName: 'Quản trị',
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (spinSnap.exists()) {
+        tx.delete(spinRef);
+      }
+
+      if (schedRef && schedSnap?.exists()) {
+        tx.delete(schedRef);
+      }
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `scheduleWheelSpins/${spin.id}`);
+  }
+}
+
+

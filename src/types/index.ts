@@ -168,6 +168,55 @@ export interface ScheduleStaffMember {
   email?: string;
 }
 
+export type ScheduleWheelShiftCode =
+  | 'ca_sang'
+  | 'hanh_chinh'
+  | 'ca_chieu'
+  | 'do'
+  | 'may_man';
+
+export interface ScheduleWheelSlotConfig {
+  enabled: boolean;
+  total: number;
+  remaining: number;
+}
+
+export interface ScheduleWheelSettings {
+  enabled: boolean;
+  activeDate: string; // YYYY-MM-DD
+  modeLabel: string;
+  memberUids: string[];
+  updatedBy: string;
+  updatedByName: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface ScheduleWheelPool {
+  date: string; // YYYY-MM-DD
+  modeLabel: string;
+  isActiveForSpin: boolean;
+  slots: Record<ScheduleWheelShiftCode, ScheduleWheelSlotConfig>;
+  spunUids: string[];
+  memberUids: string[];
+  updatedBy: string;
+  updatedByName: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface ScheduleWheelSpin {
+  id: string;
+  date: string; // YYYY-MM-DD
+  staffUid: string;
+  staffName: string;
+  department: string;
+  shiftType: ScheduleWheelShiftCode;
+  scheduleId: string;
+  createdBy: string;
+  createdAt: string | null;
+}
+
 export interface ModulePermissions {
   scopeAll: boolean;
   barcodeView: boolean;

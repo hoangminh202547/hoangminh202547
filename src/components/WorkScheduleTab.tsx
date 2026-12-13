@@ -8,6 +8,7 @@ import {
   CalendarPlus,
   ChevronDown,
   Download,
+  EyeOff,
   FileSpreadsheet,
   ImageDown,
   LogIn,
@@ -36,6 +37,9 @@ import {
   rejectShiftRegistration,
   saveScheduleMatrixConfig,
   subscribeScheduleMatrixConfig,
+  subscribeScheduleWheelPools,
+  subscribeScheduleWheelSettings,
+  subscribeScheduleWheelSpins,
   subscribeShiftRegistrations,
   subscribeWorkSchedules,
   updateOfficialWorkSchedule,
@@ -63,11 +67,15 @@ import type {
   SchedulePermissionLevel,
   ScheduleShiftCode,
   ScheduleStaffMember,
+  ScheduleWheelPool,
+  ScheduleWheelSettings,
+  ScheduleWheelSpin,
   ShiftRegistration,
 } from '../types';
 import { RegistrationTab } from './schedule/RegistrationTab';
 import { ScheduleEditModal } from './schedule/ScheduleEditModal';
 import { ScheduleExportModal } from './schedule/ScheduleExportModal';
+import { ShiftWheelIcon, ShiftWheelModal } from './schedule/ShiftWheelModal';
 import { WeeklyMatrixTab } from './schedule/WeeklyMatrixTab';
 
 export interface ScheduleTeamMemberInput {
@@ -194,6 +202,11 @@ export function WorkScheduleTab({
   const hasLoadedSchedsRef = useRef(false);
 
   const [matrixConfig, setMatrixConfig] = useState<ScheduleMatrixConfig | null>(null);
+  const [wheelSettings, setWheelSettings] = useState<ScheduleWheelSettings | null>(null);
+  const [wheelPools, setWheelPools] = useState<ScheduleWheelPool[]>([]);
+  const [wheelSpins, setWheelSpins] = useState<ScheduleWheelSpin[]>([]);
+  const [wheelModalOpen, setWheelModalOpen] = useState(false);
+
   const [firestoreAccessIssue, setFirestoreAccessIssue] = useState<string | null>(null);
   const [firestoreAccessEpoch, setFirestoreAccessEpoch] = useState(0);
 
@@ -256,6 +269,7 @@ export function WorkScheduleTab({
 
   const canEdit = scheduleLevel !== 'view';
   const canManage = scheduleLevel === 'manage' || scheduleLevel === 'admin';
+  const isScheduleAdmin = scheduleLevel === 'admin';
   const actorUid = firebaseUser?.uid || '';
 
   // Monitor user's own authorized_emails doc on Firestore so schedule subscriptions
@@ -310,12 +324,15 @@ export function WorkScheduleTab({
     return () => unsub();
   }, [firebaseUser]);
 
-  // Subscribe to shiftRegistrations, workSchedules, scheduleConfigs/weekly_matrix
+  // Subscribe to shiftRegistrations, workSchedules, scheduleConfigs, and spin wheel collections
   useEffect(() => {
     if (!firebaseUser) {
       setRegistrations([]);
       setOfficialSchedules([]);
       setMatrixConfig(null);
+      setWheelSettings(null);
+      setWheelPools([]);
+      setWheelSpins([]);
       setRegsLoading(false);
       setSchedulesLoading(false);
       return;
@@ -372,12 +389,45 @@ export function WorkScheduleTab({
       }
     );
 
+    const unsubWheelSettings = subscribeScheduleWheelSettings(
+      (cfg) => {
+        setWheelSettings(cfg);
+      },
+      () => {
+        // Non-fatal: defaults to hidden
+      }
+    );
+
+    const unsubWheelPools = subscribeScheduleWheelPools(
+      isScheduleAdmin,
+      (pools) => {
+        setWheelPools(pools);
+      },
+      () => {
+        // Non-fatal: empty pools
+      }
+    );
+
+    const unsubWheelSpins = subscribeScheduleWheelSpins(
+      firebaseUser.uid,
+      canManage,
+      (spins) => {
+        setWheelSpins(spins);
+      },
+      () => {
+        // Non-fatal: empty spin list
+      }
+    );
+
     return () => {
       unsubRegs();
       unsubScheds();
       unsubConfig();
+      unsubWheelSettings();
+      unsubWheelPools();
+      unsubWheelSpins();
     };
-  }, [firebaseUser, canManage, canEdit, firestoreAccessEpoch]);
+  }, [firebaseUser, canManage, canEdit, isScheduleAdmin, firestoreAccessEpoch]);
 
   const loadAuthorizedDirectory = useCallback(
     async (forceRefresh = false) => {
@@ -789,6 +839,18 @@ export function WorkScheduleTab({
       hiddenUids: normalizeUidList(matrixConfig.hiddenUids),
     };
   }, [matrixConfig, aliasUidToCanonicalUid, staffByCanonicalUid]);
+
+  const syncedWheelSpins = useMemo<ScheduleWheelSpin[]>(() => {
+    return wheelSpins.map((sp) => {
+      const canonicalUid = aliasUidToCanonicalUid.get(sp.staffUid) || sp.staffUid;
+      const staff = staffByCanonicalUid.get(canonicalUid);
+      return {
+        ...sp,
+        staffName: staff?.name || sp.staffName,
+        department: staff?.department || sp.department,
+      };
+    });
+  }, [wheelSpins, aliasUidToCanonicalUid, staffByCanonicalUid]);
 
   // Fallback matrix rows when exporting from Tab 1 or before Tab 2 refines filters
   const defaultMatrixRows = useMemo<MatrixExportRow[]>(() => {
@@ -1473,12 +1535,38 @@ export function WorkScheduleTab({
 
         {/* Global Action Buttons */}
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {(isScheduleAdmin || wheelSettings?.enabled === true) && (
+            <button
+              type="button"
+              onClick={() => setWheelModalOpen(true)}
+              className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                wheelSettings?.enabled
+                  ? 'border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                  : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+              title={
+                wheelSettings?.enabled
+                  ? 'Mở Vòng quay xếp lịch làm việc'
+                  : 'Vòng quay đang tắt ẩn (chỉ Quản trị nhìn thấy)'
+              }
+            >
+              <ShiftWheelIcon className="h-4 w-4 shrink-0" />
+              <span>Vòng quay xếp lịch</span>
+              {isScheduleAdmin && !wheelSettings?.enabled && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold">
+                  <EyeOff className="h-3 w-3" />
+                  <span>Đang ẩn</span>
+                </span>
+              )}
+            </button>
+          )}
+
           {canExport && (
             <div ref={exportMenuRef} className="relative">
               <button
                 type="button"
                 onClick={() => setExportMenuOpen((v) => !v)}
-                className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
+                className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 aria-expanded={exportMenuOpen}
                 aria-haspopup="menu"
               >
@@ -1564,7 +1652,7 @@ export function WorkScheduleTab({
             <button
               type="button"
               onClick={() => handleOpenCreateModal()}
-              className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 inline-flex items-center gap-1.5"
+              className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Plus className="h-4 w-4" />
               <span>Phân công ca</span>
@@ -1709,6 +1797,43 @@ export function WorkScheduleTab({
           onExportLogged?.(fileName, count);
           onScheduleActivity?.('export', fileName, `Xuất ảnh PNG lịch tuần (${count} nhân sự)`);
         }}
+      />
+
+      {/* Shift Spin Wheel Modal */}
+      <ShiftWheelModal
+        open={wheelModalOpen}
+        onClose={() => setWheelModalOpen(false)}
+        isAdmin={isScheduleAdmin}
+        canManage={canManage}
+        canSpin={canCreateSchedule && !hasEmailMismatch}
+        currentFirebaseUid={firebaseUser.uid}
+        canonicalSelfUid={canonicalSelfUid || firebaseUser.uid}
+        currentStaffName={
+          staffByCanonicalUid.get(canonicalSelfUid || firebaseUser.uid)?.name ||
+          currentUser.displayName ||
+          'Nhân viên'
+        }
+        currentDepartment={
+          staffByCanonicalUid.get(canonicalSelfUid || firebaseUser.uid)?.department ||
+          departmentLabel ||
+          'Nhân viên'
+        }
+        weekDays={weekDays}
+        wheelSettings={wheelSettings}
+        wheelPools={wheelPools}
+        wheelSpins={syncedWheelSpins}
+        officialSchedules={syncedOfficialSchedules}
+        firestoreAccessIssue={
+          hasEmailMismatch
+            ? `Tài khoản Google (${firebaseUser.email}) khác với tài khoản ứng dụng (${currentUser.email}).`
+            : firestoreAccessIssue
+        }
+        onNavigateToWeek={(dateYmd) => {
+          setWeekAnchor(getMondayOfWeek(dateYmd));
+          setSubTab('matrix');
+        }}
+        onNotify={onNotify}
+        onScheduleActivity={onScheduleActivity}
       />
     </div>
   );

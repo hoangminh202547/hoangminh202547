@@ -8,8 +8,9 @@
    - `view`: Can register own shifts (`shiftRegistrations` with `status == 'pending'`, `staffUid == request.auth.uid`, `createdBy == request.auth.uid`), read/list own registrations plus `shiftType == 'do'` registrations for real-time DO quota locking, delete own `pending` registrations, read published `workSchedules` (`isPublished == true`), and read `scheduleConfigs/weekly_matrix`.
    - `edit`: All `view` rights + create/update `workSchedules` and create/update `scheduleConfigs/weekly_matrix`. Cannot approve/reject/delete registrations or delete `workSchedules`.
    - `manage`: All `edit` rights + list/read all `shiftRegistrations`, approve/reject/delete `shiftRegistrations`, and delete `workSchedules`.
-   - `admin`: Full rights including `authorized_emails` management and terminal state overrides.
-5. **Strict Schema, Array Bounds & Temporal Integrity**: All writes validate `hasAll` + `hasOnly` keys, string/array `.size()` bounds (`note <= 300`, `memberUids.size() <= 200`), `isValidId()`, `affectedKeys().hasOnly(...)`, terminal status locking, and `request.time` timestamps.
+   - `admin`: Full rights including `authorized_emails` management, terminal state overrides, and Schedule Spin Wheel toggle/configuration (`scheduleConfigs/wheel_settings`, `scheduleWheelPools`, spin resets).
+5. **Schedule Spin Wheel Atomicity**: Only `isScheduleAdmin()` can enable/disable/hide the wheel (`scheduleConfigs/wheel_settings`) or configure/delete date pools (`scheduleWheelPools/{date}`). Regular `canUseSchedule()` users can spin at most once per active date via an atomic 3-document transaction that decrements one enabled slot's `remaining` by 1, appends `uid` to `spunUids`, writes an immutable `scheduleWheelSpins/{date}__{uid}` record, and publishes the official shift to `workSchedules/wheel_{date}_{uid}`.
+6. **Strict Schema, Array Bounds & Temporal Integrity**: All writes validate `hasAll` + `hasOnly` keys, string/array `.size()` bounds (`note <= 300`, `memberUids.size() <= 200`), `isValidId()`, `affectedKeys().hasOnly(...)`, terminal status locking, and `request.time` timestamps.
 
 ## 2. Dirty Dozen Attack Payloads (Expected: PERMISSION_DENIED)
 1. Unauthenticated read/list on `/barcode_scans`, `/shiftRegistrations`, `/workSchedules`, or `/authorized_emails`
