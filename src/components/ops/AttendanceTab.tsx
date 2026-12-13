@@ -108,6 +108,46 @@ function formatTimeHms(iso: string | Date | null | undefined): string {
   }).format(d);
 }
 
+function parseLocalYmdHm(
+  workDate: string,
+  hm: string,
+  endOfMinute = false
+): number | null {
+  const dateParts = workDate.split('-').map(Number);
+  const timeParts = hm.split(':').map(Number);
+  if (dateParts.length !== 3 || timeParts.length < 2) return null;
+  const [y, m, d] = dateParts;
+  const [hh, mm] = timeParts;
+  if (!y || !m || !d || Number.isNaN(hh) || Number.isNaN(mm)) return null;
+  const dt = new Date(
+    y,
+    m - 1,
+    d,
+    hh,
+    mm,
+    endOfMinute ? 59 : 0,
+    endOfMinute ? 999 : 0
+  );
+  return Number.isNaN(dt.getTime()) ? null : dt.getTime();
+}
+
+function isTimeWithinShiftWindow(
+  pressedAt: Date,
+  workDate: string,
+  startHm: string,
+  endHm: string
+): boolean {
+  if (!startHm || !endHm || startHm === endHm) return false;
+  const startMs = parseLocalYmdHm(workDate, startHm, false);
+  let endMs = parseLocalYmdHm(workDate, endHm, true);
+  if (startMs === null || endMs === null) return false;
+  if (endMs < startMs) {
+    endMs += 24 * 60 * 60 * 1000;
+  }
+  const nowMs = pressedAt.getTime();
+  return nowMs >= startMs && nowMs <= endMs;
+}
+
 export function AttendanceTab({
   client,
   user,
@@ -143,8 +183,11 @@ export function AttendanceTab({
   const debouncedSearch = useDebouncedValue(searchText, 380);
 
   // Check-in form
+  const firstActiveShift = shifts.find((s) => !s.isDayOff);
   const [unscheduledShift, setUnscheduledShift] = useState(
-    shifts.find((s) => !s.isDayOff)?.name || 'Ca phát sinh'
+    firstActiveShift
+      ? `${firstActiveShift.name} (${firstActiveShift.startTime}-${firstActiveShift.endTime})`
+      : 'Ca hỗ trợ / phát sinh'
   );
   const [initialNote, setInitialNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -300,7 +343,22 @@ export function AttendanceTab({
       onNotify('error', 'Vui lòng kích hoạt phiên Supabase Auth để chấm công.');
       return;
     }
-    const clickTimeLabel = formatTimeHms(new Date());
+    const pressedAt = new Date();
+    const clickTimeLabel = formatTimeHms(pressedAt);
+    const withinSchedule = isTimeWithinShiftWindow(
+      pressedAt,
+      sched.workDate,
+      sched.startTime,
+      sched.endTime
+    );
+    const convertedToUnscheduled = !withinSchedule;
+    const trimmedInitial = initialNote.trim();
+    const effectiveNote = convertedToUnscheduled
+      ? trimmedInitial
+        ? `${trimmedInitial} (Xác nhận lúc ${clickTimeLabel} ngoài giờ lịch ${sched.startTime}–${sched.endTime}, chuyển sang ngoài lịch làm việc)`
+        : `Xác nhận lúc ${clickTimeLabel} ngoài giờ lịch ${sched.startTime}–${sched.endTime}, chuyển sang ngoài lịch làm việc`
+      : trimmedInitial;
+
     setSubmitting(true);
     const res = await createAttendanceCheckIn(client, {
       scheduleId: sched.id,
@@ -309,8 +367,9 @@ export function AttendanceTab({
       employeeName: sched.employeeName || user.displayName,
       shiftName: `${sched.title} (${sched.startTime}–${sched.endTime})`,
       workDate: sched.workDate,
-      isUnscheduled: false,
-      initialNote,
+      checkInAt: pressedAt.toISOString(),
+      isUnscheduled: convertedToUnscheduled,
+      initialNote: effectiveNote,
     });
     setSubmitting(false);
     if (res.error) {
@@ -318,9 +377,25 @@ export function AttendanceTab({
       return;
     }
     setInitialNote('');
-    onNotify('success', `Đã xác nhận ca lúc ${clickTimeLabel} (thời gian thực).`);
+    if (convertedToUnscheduled) {
+      onNotify(
+        'info',
+        `Xác nhận lúc ${clickTimeLabel} ngoài giờ lịch (${sched.startTime}–${sched.endTime}) → Đã chuyển sang Ngoài lịch làm việc.`
+      );
+    } else {
+      onNotify(
+        'success',
+        `Đã xác nhận ca lúc ${clickTimeLabel} (trong khung giờ lịch làm việc).`
+      );
+    }
     if (res.data) {
-      onLogActivity('create', res.data.id, `Xác nhận ca ${res.data.shiftName}`);
+      onLogActivity(
+        'create',
+        res.data.id,
+        convertedToUnscheduled
+          ? `Xác nhận ca ngoài giờ lịch (${sched.startTime}–${sched.endTime} → Ngoài lịch): ${res.data.shiftName}`
+          : `Xác nhận ca ${res.data.shiftName}`
+      );
     }
     void loadRows();
   };
@@ -331,7 +406,8 @@ export function AttendanceTab({
       onNotify('error', 'Vui lòng kích hoạt phiên Supabase Auth để chấm công.');
       return;
     }
-    const clickTimeLabel = formatTimeHms(new Date());
+    const pressedAt = new Date();
+    const clickTimeLabel = formatTimeHms(pressedAt);
     setSubmitting(true);
     const res = await createAttendanceCheckIn(client, {
       scheduleId: null,
@@ -340,6 +416,7 @@ export function AttendanceTab({
       employeeName: user.displayName,
       shiftName: unscheduledShift.trim() || 'Ca phát sinh',
       workDate: todayStr,
+      checkInAt: pressedAt.toISOString(),
       isUnscheduled: true,
       initialNote,
     });
@@ -349,7 +426,7 @@ export function AttendanceTab({
       return;
     }
     setInitialNote('');
-    onNotify('success', `Đã xác nhận ca lúc ${clickTimeLabel} (thời gian thực).`);
+    onNotify('success', `Đã xác nhận ca ngoài lịch lúc ${clickTimeLabel} (thời gian thực).`);
     if (res.data) {
       onLogActivity('create', res.data.id, `Xác nhận ca ngoài lịch ${res.data.shiftName}`);
     }
@@ -596,7 +673,7 @@ export function AttendanceTab({
               </span>
             </div>
             <p className="text-xs sm:text-sm text-slate-600 mt-1">
-              Chỉ cần bấm nút xác nhận ca — hệ thống tự động ghi nhận chính xác thời gian thực tại thời điểm nhấn.
+              Nhấn xác nhận trong khung giờ lịch làm việc để ghi nhận theo thời gian nhấn; nếu xác nhận ngoài thời gian trong lịch làm việc sẽ tự động chuyển sang Ngoài lịch làm việc.
             </p>
           </div>
           <div className="flex items-center gap-4 text-xs sm:text-sm text-slate-600 tabular-nums">
@@ -626,21 +703,54 @@ export function AttendanceTab({
                       normalizeEmail(r.ownerEmail) === myEmailClean &&
                       r.shiftName.includes(s.title))
                 );
+              const isWithinNow = isTimeWithinShiftWindow(
+                nowClock,
+                s.workDate,
+                s.startTime,
+                s.endTime
+              );
 
               return (
                 <div
                   key={s.id}
-                  className="border border-slate-200 rounded-lg p-3.5 flex items-center justify-between gap-3"
+                  className={`border rounded-lg p-3.5 flex items-center justify-between gap-3 ${
+                    !existingRecord && !isWithinNow
+                      ? 'border-amber-200 bg-amber-50/40'
+                      : 'border-slate-200'
+                  }`}
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 space-y-1">
                     <p className="text-sm font-bold text-slate-900">{s.title}</p>
                     <p className="text-xs font-mono text-slate-500 tabular-nums">
                       {s.startTime} – {s.endTime} {s.location ? `· ${s.location}` : ''}
                     </p>
-                    {existingRecord && (
-                      <p className="text-xs font-mono text-emerald-700 mt-1 font-semibold tabular-nums">
-                        Đã xác nhận lúc {formatTimeHms(existingRecord.checkInAt)}
-                      </p>
+                    {!existingRecord ? (
+                      <span
+                        className={`inline-block px-2 py-0.5 rounded border text-[11px] font-medium ${
+                          isWithinNow
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                            : 'bg-amber-50 border-amber-300 text-amber-800'
+                        }`}
+                      >
+                        {isWithinNow
+                          ? 'Trong giờ lịch làm việc'
+                          : 'Ngoài giờ lịch · Sẽ chuyển ngoài lịch làm việc'}
+                      </span>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <p className="text-xs font-mono text-emerald-700 font-semibold tabular-nums">
+                          Đã xác nhận lúc {formatTimeHms(existingRecord.checkInAt)}
+                        </p>
+                        {existingRecord.isUnscheduled ? (
+                          <span className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 text-[11px] font-semibold">
+                            Ngoài lịch làm việc
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-semibold">
+                            Theo lịch
+                          </span>
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -649,15 +759,29 @@ export function AttendanceTab({
                       type="button"
                       disabled={submitting || !client}
                       onClick={() => void handleScheduledCheckIn(s)}
-                      className="min-h-[42px] px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs sm:text-sm font-medium hover:bg-emerald-700 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      className={`min-h-[42px] px-4 py-2 rounded-lg text-white text-xs sm:text-sm font-medium disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                        isWithinNow
+                          ? 'bg-emerald-600 hover:bg-emerald-700'
+                          : 'bg-amber-600 hover:bg-amber-700'
+                      }`}
                     >
                       <CheckCircle2 className="h-4 w-4" />
-                      <span>Xác nhận ca</span>
+                      <span>
+                        {isWithinNow ? 'Xác nhận ca' : 'Xác nhận (Ngoài lịch)'}
+                      </span>
                     </button>
                   ) : (
-                    <span className="px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1">
+                    <span
+                      className={`px-3 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
+                        existingRecord.isUnscheduled
+                          ? 'bg-amber-50 border-amber-300 text-amber-800'
+                          : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                      }`}
+                    >
                       <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>Đã xác nhận</span>
+                      <span>
+                        {existingRecord.isUnscheduled ? 'Ngoài lịch' : 'Đã xác nhận'}
+                      </span>
                     </span>
                   )}
                 </div>
@@ -1002,8 +1126,14 @@ export function AttendanceTab({
                       </td>
                       <td className="py-3 px-4">
                         <p className="text-slate-900 font-medium">{r.shiftName}</p>
-                        {r.isUnscheduled && (
-                          <span className="text-[11px] font-medium text-amber-700">Ngoài lịch</span>
+                        {r.isUnscheduled ? (
+                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-[11px] font-semibold text-amber-800">
+                            Ngoài lịch làm việc
+                          </span>
+                        ) : (
+                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-[11px] font-medium text-emerald-700">
+                            Theo lịch
+                          </span>
                         )}
                       </td>
                       <td className="py-3 px-4 font-mono text-xs text-slate-800 tabular-nums whitespace-nowrap">
@@ -1128,7 +1258,18 @@ export function AttendanceTab({
                     </div>
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-slate-500">Ca làm:</span>
-                      <span className="font-semibold text-slate-900 text-right">{r.shiftName}</span>
+                      <div className="text-right">
+                        <span className="font-semibold text-slate-900 block">{r.shiftName}</span>
+                        {r.isUnscheduled ? (
+                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-[11px] font-semibold text-amber-800">
+                            Ngoài lịch làm việc
+                          </span>
+                        ) : (
+                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-[11px] font-medium text-emerald-700">
+                            Theo lịch
+                          </span>
+                        )}
+                      </div>
                     </div>
                     {r.checkOutAt && (
                       <div className="flex items-center justify-between gap-2">

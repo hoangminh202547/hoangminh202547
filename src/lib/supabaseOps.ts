@@ -1211,6 +1211,7 @@ export async function createAttendanceCheckIn(
     employeeName: string;
     shiftName: string;
     workDate: string;
+    checkInAt?: string;
     isUnscheduled: boolean;
     initialNote?: string;
     initialNoteType?: AttendanceNoteEntry['type'];
@@ -1223,7 +1224,7 @@ export async function createAttendanceCheckIn(
   const actorEmail = authCheck.email || normalizeEmail(params.ownerEmail);
   recordClientDbOp();
   const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const nowIso = new Date().toISOString();
+  const nowIso = params.checkInAt || new Date().toISOString();
   const notes: AttendanceNoteEntry[] = params.initialNote?.trim()
     ? [
         {

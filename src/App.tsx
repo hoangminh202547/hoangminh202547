@@ -16,6 +16,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -1793,22 +1794,52 @@ function MainApp() {
 
   // Keep today's published Firestore workSchedules synchronized for AttendanceTab
   useEffect(() => {
-    if (!firebaseUser || !permissions.authorized || !permissions.scheduleView) {
+    if (
+      !firebaseUser ||
+      !permissions.authorized ||
+      (!permissions.scheduleView && !permissions.modules.attendance)
+    ) {
       setMyOfficialTodaySchedules([]);
       return;
     }
+    const normalizePersonFold = (val: string) =>
+      val
+        .trim()
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/\s+/g, ' ');
+
+    const selfEmailKey = currentUser?.email
+      ? emailToKey(normalizeEmail(currentUser.email))
+      : '';
+    const selfNameFold = normalizePersonFold(currentUser?.displayName || '');
     const path = 'workSchedules';
-    const q = query(collection(db, path), where('staffUid', '==', firebaseUser.uid));
+    const q = query(
+      collection(db, path),
+      where('isPublished', '==', true),
+      limit(500)
+    );
     const unsub = onSnapshot(
       q,
       (snapshot) => {
         const todayYmd = formatYmd(new Date());
         const list: OfficialWorkSchedule[] = [];
+        const seenSlots = new Set<string>();
         for (const d of snapshot.docs) {
           const data = d.data();
           const date = String(data.date || '');
           const isPublished = data.isPublished !== false;
           if (date !== todayYmd || !isPublished) continue;
+          const staffUid = String(data.staffUid || '');
+          const staffName = String(data.staffName || '');
+          const matchesSelf =
+            staffUid === firebaseUser.uid ||
+            (selfEmailKey && staffUid === selfEmailKey) ||
+            (selfNameFold && normalizePersonFold(staffName) === selfNameFold);
+          if (!matchesSelf) continue;
+
           const rawShift = String(data.shiftType || 'ca_sang');
           const shiftType = (rawShift in {
             ca_sang: 1,
@@ -1824,10 +1855,14 @@ function MainApp() {
           }
             ? rawShift
             : 'ca_sang') as OfficialWorkSchedule['shiftType'];
+          const slotKey = `${date}__${shiftType}`;
+          if (seenSlots.has(slotKey)) continue;
+          seenSlots.add(slotKey);
+
           list.push({
             id: d.id,
-            staffUid: String(data.staffUid || ''),
-            staffName: String(data.staffName || ''),
+            staffUid,
+            staffName,
             department: String(data.department || ''),
             date,
             shiftType,
@@ -1852,7 +1887,14 @@ function MainApp() {
       }
     );
     return () => unsub();
-  }, [firebaseUser, permissions.authorized, permissions.scheduleView]);
+  }, [
+    firebaseUser,
+    permissions.authorized,
+    permissions.scheduleView,
+    permissions.modules.attendance,
+    currentUser?.email,
+    currentUser?.displayName,
+  ]);
 
   // ============================================================================
   // Activity Log Helper
