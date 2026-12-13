@@ -773,6 +773,179 @@
         "createdBy",
         "createdAt"
       ]
+    },
+    "PromoProposal": {
+      "title": "PromoProposal",
+      "description": "CTKM proposal item with catalog pricing lookup, old/new discount rates, optional parallel promo (B) suffix, and computed totals.",
+      "type": "object",
+      "properties": {
+        "proposalDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Proposal date in YYYY-MM-DD."
+        },
+        "staffUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Responsible authorized staff UID or email key."
+        },
+        "staffEmail": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Responsible staff email."
+        },
+        "staffShortName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Shortened staff name displayed in table and Excel export."
+        },
+        "productCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Warehouse catalog SKU / product code."
+        },
+        "barcode": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Product barcode from catalog or manual entry."
+        },
+        "productName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Base product name (displayed with trailing (B) when isParallelPromo is true)."
+        },
+        "isParallelPromo": {
+          "type": "boolean",
+          "description": "Whether parallel promotion mode is enabled (appends (B) to product name)."
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Unit of measure (DVT)."
+        },
+        "quantity": {
+          "type": "integer",
+          "description": "Proposed promotional quantity."
+        },
+        "expDate": {
+          "type": "string",
+          "maxLength": 10,
+          "description": "Product expiration date in YYYY-MM-DD or empty string."
+        },
+        "oldDiscountRate": {
+          "type": "number",
+          "description": "Previous discount percentage (0-100)."
+        },
+        "newDiscountRate": {
+          "type": "number",
+          "description": "Proposed new discount percentage (0-100)."
+        },
+        "regularPrice": {
+          "type": "number",
+          "description": "Catalog selling price before discount."
+        },
+        "promoPrice": {
+          "type": "number",
+          "description": "Computed promotional unit price: regularPrice - (regularPrice * newDiscountRate / 100)."
+        },
+        "totalRegularPrice": {
+          "type": "number",
+          "description": "Computed total regular price: quantity * regularPrice."
+        },
+        "totalPromoPrice": {
+          "type": "number",
+          "description": "Computed total promo price: quantity * promoPrice."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Reason for proposing the promotion."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "description": "Approval status of the proposal (pending review, approved to official table, or rejected)."
+        },
+        "sourceExpiryId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional linked expiry_tracking record ID when submitted from Kiểm soát HSD."
+        },
+        "approvedBy": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Short name or email of Shift Lead / Supervisor / Manager who reviewed the proposal."
+        },
+        "approvedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the proposal was approved or rejected."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Authorized member UIDs."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Creator Firebase Auth UID."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Last updater email."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "proposalDate",
+        "staffUid",
+        "staffEmail",
+        "staffShortName",
+        "productCode",
+        "barcode",
+        "productName",
+        "isParallelPromo",
+        "unit",
+        "quantity",
+        "expDate",
+        "oldDiscountRate",
+        "newDiscountRate",
+        "regularPrice",
+        "promoPrice",
+        "totalRegularPrice",
+        "totalPromoPrice",
+        "reason",
+        "status",
+        "sourceExpiryId",
+        "approvedBy",
+        "approvedAt",
+        "memberUids",
+        "createdBy",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -811,6 +984,10 @@
     "/scheduleWheelSpins/{spinId}": {
       "schema": { "$ref": "#/entities/ScheduleWheelSpin" },
       "description": "Immutable spin records linked atomically to official work schedules."
+    },
+    "/promoProposals/{proposalId}": {
+      "schema": { "$ref": "#/entities/PromoProposal" },
+      "description": "Promotion proposal records created by authorized staff."
     }
   }
 }

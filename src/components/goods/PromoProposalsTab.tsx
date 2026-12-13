@@ -1,0 +1,2266 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  Calendar,
+  Check,
+  CheckCheck,
+  ChevronDown,
+  Clock,
+  FileSpreadsheet,
+  Pencil,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import { exportPromoProposalsToExcel } from '../../lib/excel';
+import {
+  emailToKey,
+  extractShortStaffName,
+} from '../../lib/permissions';
+import {
+  approvePromoProposalsBatch,
+  createPromoProposal,
+  deletePromoProposal,
+  deletePromoProposalsBatch,
+  reviewPromoProposal,
+  subscribePromoProposals,
+  updatePromoProposal,
+} from '../../lib/promoProposalFirestore';
+import {
+  calcProposalLineTotals,
+  formatProposalProductName,
+  mergeExpiryPromoNote,
+  stripTrailingBadgeB,
+} from '../../lib/promoUtils';
+import { useDebouncedValue } from '../../lib/cache';
+import {
+  formatViDate,
+  formatYmd,
+  getWeekBoundsYmd,
+} from '../../lib/scheduleMeta';
+import {
+  fetchAllCatalogForCache,
+  fetchAuthorizedStaffOptions,
+  lookupCatalogItemDirect,
+  updateExpiryPromoNoteById,
+  type AuthorizedStaffOption,
+} from '../../lib/supabaseOps';
+import { useScrollAnchor } from '../../lib/useScrollAnchor';
+import type {
+  ActivityAction,
+  AuthenticatedUser,
+  AuthorizedEmail,
+  ProductCatalogItem,
+  PromoProposalItem,
+  PromoProposalStatus,
+} from '../../types';
+
+interface PromoProposalsTabProps {
+  client: SupabaseClient | null;
+  user: AuthenticatedUser;
+  authorizedMembers: AuthorizedEmail[];
+  canApprove: boolean;
+  canDeleteAny: boolean;
+  canExportExcel: boolean;
+  defaultPageSize: 20 | 50 | 100;
+  onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
+  onLogActivity: (
+    action: ActivityAction,
+    targetId: string,
+    summary: string
+  ) => void;
+}
+
+type TimeScope = 'all' | 'day' | 'week' | 'month';
+
+function formatMoney(value: number): string {
+  return `${Math.round(Number(value) || 0).toLocaleString('vi-VN')} đ`;
+}
+
+function normalizeLookupKey(val: string): string {
+  return val.trim().toLowerCase();
+}
+
+function normalizeAccentedLower(val: string): string {
+  return val.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function normalizeSearchFold(val: string): string {
+  return val
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ');
+}
+
+function splitWords(val: string): string[] {
+  return val.split(' ').filter(Boolean);
+}
+
+interface StaffOptionEntry {
+  uid: string;
+  email: string;
+  shortName: string;
+  shortAccented: string;
+  shortFold: string;
+  wordsFold: string[];
+  wordsAccented: string[];
+}
+
+function matchesStaffOption(opt: StaffOptionEntry, query: string): boolean {
+  const qFold = normalizeSearchFold(query);
+  if (!qFold) return true;
+  const qAccented = normalizeAccentedLower(query);
+  const hasDiacritics = qAccented !== qFold;
+  const qTokens = splitWords(qFold);
+  if (!qTokens.every((qt) => opt.wordsFold.some((w) => w.startsWith(qt)))) {
+    return false;
+  }
+  if (hasDiacritics) {
+    const accTokens = splitWords(qAccented);
+    return accTokens.every((at) =>
+      opt.wordsAccented.some((w) => w.startsWith(at))
+    );
+  }
+  return true;
+}
+
+function formatMonthLabel(ymd: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd;
+  const [y, m] = ymd.split('-');
+  return `${m}/${y}`;
+}
+
+export function PromoProposalsTab({
+  client,
+  user,
+  authorizedMembers = [],
+  canApprove,
+  canDeleteAny,
+  canExportExcel,
+  defaultPageSize,
+  onNotify,
+  onLogActivity,
+}: PromoProposalsTabProps) {
+  const defaultShortName = useMemo(
+    () => extractShortStaffName(user.displayName, user.email) || 'NV',
+    [user.displayName, user.email]
+  );
+
+  const [rows, setRows] = useState<PromoProposalItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [statusTab, setStatusTab] = useState<PromoProposalStatus>('pending');
+  const hasAutoSelectedTabRef = useRef(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<20 | 50 | 100>(defaultPageSize);
+
+  const [timeScope, setTimeScope] = useState<TimeScope>('all');
+  const [anchorDate, setAnchorDate] = useState<string>(() =>
+    formatYmd(new Date())
+  );
+  const [staffFilter, setStaffFilter] = useState('');
+  const [staffComboOpen, setStaffComboOpen] = useState(false);
+  const staffComboRef = useRef<HTMLDivElement | null>(null);
+
+  const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
+
+  const [catalogCache, setCatalogCache] = useState<ProductCatalogItem[]>([]);
+  const [supaStaffOptions, setSupaStaffOptions] = useState<
+    AuthorizedStaffOption[]
+  >([]);
+  const [skuSuggestionsOpen, setSkuSuggestionsOpen] = useState(false);
+  const skuBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingItem, setEditingItem] = useState<PromoProposalItem | null>(
+    null
+  );
+  const [saving, setSaving] = useState(false);
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
+  const [approvingBatch, setApprovingBatch] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+  const [deletingBatch, setDeletingBatch] = useState(false);
+  const [lookupStatus, setLookupStatus] = useState<
+    'idle' | 'found' | 'not_found'
+  >('idle');
+
+  const captureScrollAnchor = useScrollAnchor(
+    [rows, editingItem?.id ?? null],
+    editingItem?.id ?? null
+  );
+
+  const [form, setForm] = useState({
+    proposalDate: formatYmd(new Date()),
+    staffEmail: user.email,
+    staffShortName: defaultShortName,
+    staffUid: user.uid,
+    productCode: '',
+    barcode: '',
+    productName: '',
+    isParallelPromo: false,
+    unit: 'Hộp',
+    quantity: 1,
+    expDate: '',
+    oldDiscountRate: 0,
+    newDiscountRate: 10,
+    regularPrice: 0,
+    reason: '',
+    approveImmediately: canApprove,
+  });
+
+  const latestCodeInputRef = useRef('');
+  const codeLookupTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (codeLookupTimerRef.current) {
+        window.clearTimeout(codeLookupTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Outside click handlers
+  useEffect(() => {
+    const onOutside = (e: MouseEvent) => {
+      if (
+        staffComboRef.current &&
+        !staffComboRef.current.contains(e.target as Node)
+      ) {
+        setStaffComboOpen(false);
+      }
+      if (skuBoxRef.current && !skuBoxRef.current.contains(e.target as Node)) {
+        setSkuSuggestionsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, []);
+
+  // Subscribe to Firestore promoProposals
+  useEffect(() => {
+    setLoading(true);
+    const unsubscribe = subscribePromoProposals(
+      (items) => {
+        setRows(items);
+        setLoading(false);
+        if (!hasAutoSelectedTabRef.current) {
+          hasAutoSelectedTabRef.current = true;
+          const hasPending = items.some((i) => i.status === 'pending');
+          const hasApproved = items.some((i) => i.status === 'approved');
+          if (hasPending) setStatusTab('pending');
+          else if (hasApproved) setStatusTab('approved');
+          else setStatusTab('pending');
+        }
+      },
+      (err) => {
+        setLoading(false);
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Không thể tải danh sách đề xuất CTKM.';
+        onNotify('error', msg);
+      }
+    );
+    return () => unsubscribe();
+  }, [onNotify]);
+
+  // Load warehouse catalog + authorized staff options
+  const loadAuxData = useCallback(async () => {
+    const [cats, staff] = await Promise.all([
+      client ? fetchAllCatalogForCache(client) : Promise.resolve([]),
+      client
+        ? fetchAuthorizedStaffOptions(client, authorizedMembers)
+        : Promise.resolve([]),
+    ]);
+    setCatalogCache(cats);
+    setSupaStaffOptions(staff);
+  }, [client, authorizedMembers]);
+
+  useEffect(() => {
+    void loadAuxData();
+  }, [loadAuxData]);
+
+  const catalogMaps = useMemo(() => {
+    const byCode = new Map<string, ProductCatalogItem>();
+    const byBarcode = new Map<string, ProductCatalogItem>();
+    for (const item of catalogCache) {
+      const ck = normalizeLookupKey(item.productCode);
+      const bk = normalizeLookupKey(item.barcode);
+      if (ck) byCode.set(ck, item);
+      if (bk) byBarcode.set(bk, item);
+    }
+    return { byCode, byBarcode };
+  }, [catalogCache]);
+
+  // Deduplicated authorized staff options displaying short names only
+  const authorizedStaffList = useMemo<StaffOptionEntry[]>(() => {
+    const byShort = new Map<string, StaffOptionEntry>();
+
+    const register = (email: string, displayName: string, uidCandidate?: string) => {
+      const cleanEmail = email.trim().toLowerCase();
+      const shortName = extractShortStaffName(displayName, cleanEmail) || 'NV';
+      const shortAccented = normalizeAccentedLower(shortName);
+      const shortFold = normalizeSearchFold(shortName);
+      if (!shortAccented || !shortFold) return;
+
+      const resolvedUid =
+        uidCandidate && /^[a-zA-Z0-9_-]+$/.test(uidCandidate)
+          ? uidCandidate
+          : cleanEmail
+            ? emailToKey(cleanEmail)
+            : user.uid;
+
+      if (!byShort.has(shortAccented)) {
+        byShort.set(shortAccented, {
+          uid: resolvedUid,
+          email: cleanEmail,
+          shortName,
+          shortAccented,
+          shortFold,
+          wordsFold: splitWords(shortFold),
+          wordsAccented: splitWords(shortAccented),
+        });
+      }
+    };
+
+    for (const m of authorizedMembers) {
+      if (m.active === false) continue;
+      register(m.email, m.displayName);
+    }
+    for (const s of supaStaffOptions) {
+      register(s.email, s.displayName || s.shortName);
+    }
+    register(user.email, user.displayName, user.uid);
+
+    return Array.from(byShort.values()).sort((a, b) =>
+      a.shortName.localeCompare(b.shortName, 'vi')
+    );
+  }, [authorizedMembers, supaStaffOptions, user.email, user.displayName, user.uid]);
+
+  const filteredStaffOptions = useMemo(() => {
+    if (!staffFilter.trim()) return authorizedStaffList;
+    return authorizedStaffList.filter((opt) =>
+      matchesStaffOption(opt, staffFilter)
+    );
+  }, [authorizedStaffList, staffFilter]);
+
+  const staffMatchMeta = useMemo(() => {
+    const byAccented = new Map<string, StaffOptionEntry>();
+    const byFold = new Map<string, StaffOptionEntry[]>();
+    for (const opt of authorizedStaffList) {
+      byAccented.set(opt.shortAccented, opt);
+      const arr = byFold.get(opt.shortFold) || [];
+      arr.push(opt);
+      byFold.set(opt.shortFold, arr);
+    }
+    return { byAccented, byFold };
+  }, [authorizedStaffList]);
+
+  const matchesStaffFilter = useCallback(
+    (rowShortName: string, query: string): boolean => {
+      const qAcc = normalizeAccentedLower(query);
+      const qFold = normalizeSearchFold(query);
+      if (!qFold) return true;
+      const hasDiacritics = qAcc !== qFold;
+
+      const rowShort = extractShortStaffName(rowShortName);
+      const rowAcc = normalizeAccentedLower(rowShort);
+      const rowFold = normalizeSearchFold(rowShort);
+      if (!rowFold) return false;
+
+      const exact =
+        (hasDiacritics ? staffMatchMeta.byAccented.get(qAcc) : undefined) ||
+        (!hasDiacritics && (staffMatchMeta.byFold.get(qFold)?.length ?? 0) === 1
+          ? staffMatchMeta.byFold.get(qFold)![0]
+          : undefined);
+
+      if (exact) {
+        if (hasDiacritics) {
+          if (rowAcc === exact.shortAccented) return true;
+          const sameFold = staffMatchMeta.byFold.get(exact.shortFold) || [];
+          return (
+            sameFold.length <= 1 &&
+            rowAcc === rowFold &&
+            rowFold === exact.shortFold
+          );
+        }
+        return rowFold === exact.shortFold;
+      }
+
+      const qTokensFold = splitWords(qFold);
+      const rowWordsFold = splitWords(rowFold);
+      if (!qTokensFold.every((qt) => rowWordsFold.some((w) => w.startsWith(qt)))) {
+        return false;
+      }
+      if (hasDiacritics) {
+        const qTokensAcc = splitWords(qAcc);
+        const rowWordsAcc = splitWords(rowAcc);
+        return qTokensAcc.every((at) =>
+          rowWordsAcc.some((w) => w.startsWith(at))
+        );
+      }
+      return true;
+    },
+    [staffMatchMeta]
+  );
+
+  // Active time range calculation
+  const weekBounds = useMemo(() => getWeekBoundsYmd(anchorDate), [anchorDate]);
+
+  const activeTimeLabel = useMemo(() => {
+    if (timeScope === 'day') return `Ngày ${formatViDate(anchorDate)}`;
+    if (timeScope === 'week') {
+      return `Tuần ${formatViDate(weekBounds.mon).slice(0, 5)} – ${formatViDate(weekBounds.sun)}`;
+    }
+    if (timeScope === 'month') return `Tháng ${formatMonthLabel(anchorDate)}`;
+    return 'Tất cả thời gian';
+  }, [timeScope, anchorDate, weekBounds]);
+
+  const baseFilteredRows = useMemo(() => {
+    const q = normalizeSearchFold(debouncedSearch);
+    const monthPrefix = anchorDate.slice(0, 7);
+    const weekStart = weekBounds.mon;
+    const weekEnd = weekBounds.sun;
+
+    return rows.filter((item) => {
+      if (timeScope === 'day' && item.proposalDate !== anchorDate) {
+        return false;
+      }
+      if (
+        timeScope === 'week' &&
+        (item.proposalDate < weekStart || item.proposalDate > weekEnd)
+      ) {
+        return false;
+      }
+      if (
+        timeScope === 'month' &&
+        item.proposalDate.slice(0, 7) !== monthPrefix
+      ) {
+        return false;
+      }
+      if (
+        staffFilter.trim() &&
+        !matchesStaffFilter(item.staffShortName, staffFilter)
+      ) {
+        return false;
+      }
+      if (q) {
+        const displayName = formatProposalProductName(
+          item.productName,
+          item.isParallelPromo
+        );
+        const haystack = normalizeSearchFold(
+          `${item.productCode} ${item.barcode} ${displayName} ${item.reason} ${item.staffShortName}`
+        );
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    rows,
+    timeScope,
+    anchorDate,
+    weekBounds,
+    staffFilter,
+    matchesStaffFilter,
+    debouncedSearch,
+  ]);
+
+  const statusCounts = useMemo(() => {
+    let pending = 0;
+    let approved = 0;
+    let rejected = 0;
+    for (const r of baseFilteredRows) {
+      if (r.status === 'approved') approved += 1;
+      else if (r.status === 'rejected') rejected += 1;
+      else pending += 1;
+    }
+    return { pending, approved, rejected };
+  }, [baseFilteredRows]);
+
+  const officialFilteredRows = useMemo(
+    () => baseFilteredRows.filter((r) => r.status === 'approved'),
+    [baseFilteredRows]
+  );
+
+  const filteredRows = useMemo(
+    () => baseFilteredRows.filter((r) => r.status === statusTab),
+    [baseFilteredRows, statusTab]
+  );
+
+  useEffect(() => {
+    setPage(1);
+    setSelectedIds(new Set());
+  }, [timeScope, anchorDate, staffFilter, debouncedSearch, pageSize, statusTab]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedRows = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return filteredRows.slice(start, start + pageSize);
+  }, [filteredRows, safePage, pageSize]);
+
+  const summaryStats = useMemo(() => {
+    let totalQty = 0;
+    let totalRegular = 0;
+    let totalPromo = 0;
+    for (const item of filteredRows) {
+      totalQty += item.quantity;
+      totalRegular += item.totalRegularPrice;
+      totalPromo += item.totalPromoPrice;
+    }
+    return {
+      count: filteredRows.length,
+      totalQty,
+      totalRegular,
+      totalPromo,
+    };
+  }, [filteredRows]);
+
+  const canModifyItem = useCallback(
+    (item: PromoProposalItem) =>
+      canDeleteAny ||
+      canApprove ||
+      (item.status === 'pending' &&
+        (item.createdBy === user.uid || item.staffUid === user.uid)),
+    [canDeleteAny, canApprove, user.uid]
+  );
+
+  const visibleSelectableRows = useMemo(
+    () => pagedRows.filter((r) => canModifyItem(r)),
+    [pagedRows, canModifyItem]
+  );
+
+  const selectedPendingIds = useMemo(
+    () =>
+      Array.from(selectedIds).filter((id) => {
+        const target = rows.find((r) => r.id === id);
+        return target?.status === 'pending';
+      }),
+    [selectedIds, rows]
+  );
+
+  const allVisibleSelected =
+    visibleSelectableRows.length > 0 &&
+    visibleSelectableRows.every((r) => selectedIds.has(r.id));
+
+  const toggleSelectAll = () => {
+    if (allVisibleSelected) {
+      const next = new Set(selectedIds);
+      visibleSelectableRows.forEach((r) => next.delete(r.id));
+      setSelectedIds(next);
+    } else {
+      const next = new Set(selectedIds);
+      visibleSelectableRows.forEach((r) => next.add(r.id));
+      setSelectedIds(next);
+    }
+  };
+
+  const toggleSelectOne = (id: string) => {
+    const next = new Set(selectedIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setSelectedIds(next);
+  };
+
+  const resetForm = useCallback(() => {
+    if (codeLookupTimerRef.current) {
+      window.clearTimeout(codeLookupTimerRef.current);
+      codeLookupTimerRef.current = null;
+    }
+    latestCodeInputRef.current = '';
+    setEditingItem(null);
+    setLookupStatus('idle');
+    setSkuSuggestionsOpen(false);
+    setForm({
+      proposalDate: formatYmd(new Date()),
+      staffEmail: user.email,
+      staffShortName: defaultShortName,
+      staffUid: user.uid,
+      productCode: '',
+      barcode: '',
+      productName: '',
+      isParallelPromo: false,
+      unit: 'Hộp',
+      quantity: 1,
+      expDate: '',
+      oldDiscountRate: 0,
+      newDiscountRate: 10,
+      regularPrice: 0,
+      reason: '',
+      approveImmediately: canApprove,
+    });
+  }, [user.email, user.uid, defaultShortName, canApprove]);
+
+  const isModalOpen = formOpen || editingItem !== null;
+
+  const closeModal = useCallback(() => {
+    if (saving) return;
+    setFormOpen(false);
+    resetForm();
+  }, [saving, resetForm]);
+
+  useEffect(() => {
+    if (!isModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) closeModal();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isModalOpen, saving, closeModal]);
+
+  const openCreateModal = () => {
+    resetForm();
+    setFormOpen(true);
+  };
+
+  const openEditModal = (item: PromoProposalItem) => {
+    setFormOpen(false);
+    setEditingItem(item);
+    setLookupStatus('idle');
+    setSkuSuggestionsOpen(false);
+    setForm({
+      proposalDate: item.proposalDate || formatYmd(new Date()),
+      staffEmail: item.staffEmail || user.email,
+      staffShortName:
+        extractShortStaffName(item.staffShortName, item.staffEmail) ||
+        defaultShortName,
+      staffUid: item.staffUid || user.uid,
+      productCode: item.productCode,
+      barcode: item.barcode,
+      productName: stripTrailingBadgeB(item.productName),
+      isParallelPromo: Boolean(item.isParallelPromo),
+      unit: item.unit || 'Hộp',
+      quantity: item.quantity || 1,
+      expDate: item.expDate || '',
+      oldDiscountRate: item.oldDiscountRate ?? 0,
+      newDiscountRate: item.newDiscountRate ?? 0,
+      regularPrice: item.regularPrice ?? 0,
+      reason: item.reason || '',
+      approveImmediately: item.status === 'approved',
+    });
+  };
+
+  const applyCatalogItemToForm = useCallback((cat: ProductCatalogItem) => {
+    setLookupStatus('found');
+    setSkuSuggestionsOpen(false);
+    setForm((prev) => ({
+      ...prev,
+      productCode: cat.productCode,
+      barcode: cat.barcode || prev.barcode,
+      productName: stripTrailingBadgeB(cat.name) || prev.productName,
+      unit: cat.unit || prev.unit || 'Hộp',
+      regularPrice: cat.price > 0 ? cat.price : prev.regularPrice,
+    }));
+  }, []);
+
+  const handleProductCodeChange = (rawCode: string) => {
+    setForm((prev) => ({ ...prev, productCode: rawCode }));
+    latestCodeInputRef.current = rawCode;
+    if (codeLookupTimerRef.current) {
+      window.clearTimeout(codeLookupTimerRef.current);
+      codeLookupTimerRef.current = null;
+    }
+
+    const key = normalizeLookupKey(rawCode);
+    if (!key) {
+      setLookupStatus('idle');
+      setSkuSuggestionsOpen(false);
+      return;
+    }
+
+    setSkuSuggestionsOpen(true);
+    const cached = catalogMaps.byCode.get(key) || catalogMaps.byBarcode.get(key);
+    if (cached) {
+      applyCatalogItemToForm(cached);
+      return;
+    }
+
+    setLookupStatus('idle');
+    if (!client) return;
+
+    codeLookupTimerRef.current = window.setTimeout(() => {
+      void (async () => {
+        const directCat = await lookupCatalogItemDirect(client, rawCode.trim());
+        if (latestCodeInputRef.current !== rawCode) return;
+        if (!directCat) {
+          setLookupStatus('not_found');
+          return;
+        }
+        setCatalogCache((prev) =>
+          prev.some((c) => c.id === directCat.id) ? prev : [...prev, directCat]
+        );
+        applyCatalogItemToForm(directCat);
+      })();
+    }, 220);
+  };
+
+  const matchingCatalogSuggestions = useMemo(() => {
+    const q = normalizeSearchFold(form.productCode);
+    if (!q || catalogCache.length === 0) return [];
+    const results: ProductCatalogItem[] = [];
+    for (const item of catalogCache) {
+      const codeFold = normalizeSearchFold(item.productCode);
+      const barFold = normalizeSearchFold(item.barcode);
+      const nameFold = normalizeSearchFold(item.name);
+      if (
+        codeFold.includes(q) ||
+        barFold.includes(q) ||
+        nameFold.includes(q)
+      ) {
+        results.push(item);
+        if (results.length >= 8) break;
+      }
+    }
+    return results;
+  }, [form.productCode, catalogCache]);
+
+  const liveFormTotals = useMemo(
+    () =>
+      calcProposalLineTotals(
+        form.quantity,
+        form.regularPrice,
+        form.newDiscountRate
+      ),
+    [form.quantity, form.regularPrice, form.newDiscountRate]
+  );
+
+  const livePreviewProductName = useMemo(
+    () => formatProposalProductName(form.productName, form.isParallelPromo),
+    [form.productName, form.isParallelPromo]
+  );
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (saving) return;
+
+    const cleanCode = form.productCode.trim();
+    const cleanName = stripTrailingBadgeB(form.productName);
+    const cleanReason = form.reason.trim();
+
+    if (!cleanCode || !cleanName) {
+      onNotify('error', 'Vui lòng nhập Mã hàng và Tên hàng.');
+      return;
+    }
+    if (!cleanReason) {
+      onNotify('error', 'Vui lòng nhập Lý do chạy CTKM.');
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(form.proposalDate)) {
+      onNotify('error', 'Ngày đề xuất không hợp lệ.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const payload = {
+        proposalDate: form.proposalDate,
+        staffUid: form.staffUid || user.uid,
+        staffEmail: form.staffEmail || user.email,
+        staffShortName: form.staffShortName || defaultShortName,
+        productCode: cleanCode,
+        barcode: form.barcode.trim(),
+        productName: cleanName,
+        isParallelPromo: Boolean(form.isParallelPromo),
+        unit: form.unit.trim() || 'Hộp',
+        quantity: Math.max(1, Math.round(Number(form.quantity) || 1)),
+        expDate: form.expDate.trim(),
+        oldDiscountRate: Math.max(
+          0,
+          Math.min(100, Number(form.oldDiscountRate) || 0)
+        ),
+        newDiscountRate: Math.max(
+          0,
+          Math.min(100, Number(form.newDiscountRate) || 0)
+        ),
+        regularPrice: Math.max(0, Math.round(Number(form.regularPrice) || 0)),
+        reason: cleanReason,
+        sourceExpiryId: editingItem?.sourceExpiryId ?? null,
+        updatedBy: user.email,
+      };
+
+      if (editingItem) {
+        const nextStatus: PromoProposalStatus | undefined = canApprove
+          ? form.approveImmediately
+            ? 'approved'
+            : editingItem.status === 'approved'
+              ? 'pending'
+              : undefined
+          : undefined;
+        await updatePromoProposal(editingItem.id, {
+          ...payload,
+          ...(nextStatus
+            ? {
+                status: nextStatus,
+                approvedBy:
+                  nextStatus === 'approved'
+                    ? editingItem.approvedBy || defaultShortName
+                    : '',
+              }
+            : {}),
+        });
+        if (editingItem.sourceExpiryId && client) {
+          const syncedStatus = nextStatus || editingItem.status;
+          await updateExpiryPromoNoteById(
+            client,
+            editingItem.sourceExpiryId,
+            (curNote) =>
+              mergeExpiryPromoNote(curNote, payload.newDiscountRate, syncedStatus),
+            user.email
+          );
+        }
+        captureScrollAnchor(editingItem.id);
+        onNotify(
+          'success',
+          nextStatus === 'approved' && editingItem.status !== 'approved'
+            ? `Đã lưu & duyệt mã ${cleanCode} vào bảng đề xuất CTKM chính thức.`
+            : `Đã cập nhật đề xuất CTKM mã ${cleanCode}.`
+        );
+        onLogActivity(
+          nextStatus === 'approved' && editingItem.status !== 'approved'
+            ? 'approve'
+            : 'update',
+          editingItem.id,
+          `Sửa đề xuất CTKM ${cleanCode} (${formatProposalProductName(cleanName, payload.isParallelPromo)})`
+        );
+      } else {
+        const createAsApproved = canApprove && form.approveImmediately;
+        const targetStatus: PromoProposalStatus = createAsApproved
+          ? 'approved'
+          : 'pending';
+        const newId = await createPromoProposal({
+          ...payload,
+          status: targetStatus,
+          approvedBy: createAsApproved ? defaultShortName : '',
+        });
+        hasAutoSelectedTabRef.current = true;
+        setStatusTab(targetStatus);
+        onNotify(
+          'success',
+          createAsApproved
+            ? `Đã thêm & duyệt mã ${cleanCode} vào bảng đề xuất CTKM chính thức.`
+            : `Đã gửi đề xuất CTKM mã ${cleanCode} vào mục Chờ duyệt.`
+        );
+        onLogActivity(
+          createAsApproved ? 'approve' : 'create',
+          newId,
+          `Thêm đề xuất CTKM ${cleanCode} (${formatProposalProductName(cleanName, payload.isParallelPromo)})`
+        );
+      }
+      setFormOpen(false);
+      resetForm();
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Không thể lưu đề xuất CTKM.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReviewOne = async (
+    item: PromoProposalItem,
+    decision: 'approved' | 'rejected'
+  ) => {
+    if (!canApprove || reviewingId) return;
+    setReviewingId(item.id);
+    try {
+      await reviewPromoProposal(
+        item.id,
+        decision,
+        defaultShortName,
+        user.email
+      );
+      if (item.sourceExpiryId && client) {
+        const noteRes = await updateExpiryPromoNoteById(
+          client,
+          item.sourceExpiryId,
+          (curNote) =>
+            mergeExpiryPromoNote(curNote, item.newDiscountRate, decision),
+          user.email
+        );
+        if (noteRes.error) {
+          onNotify(
+            'info',
+            `Đã ${decision === 'approved' ? 'duyệt' : 'từ chối'} nhưng chưa cập nhật ghi chú HSD: ${noteRes.error}`
+          );
+        }
+      }
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
+      onNotify(
+        'success',
+        decision === 'approved'
+          ? `Đã duyệt mã ${item.productCode} vào Bảng đề xuất CTKM chính thức.`
+          : `Đã từ chối đề xuất CTKM mã ${item.productCode}.`
+      );
+      onLogActivity(
+        decision === 'approved' ? 'approve' : 'update',
+        item.id,
+        `${decision === 'approved' ? 'Duyệt' : 'Từ chối'} đề xuất CTKM ${item.productCode} (KM ${item.newDiscountRate}%)`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Không thể xử lý duyệt đề xuất.'
+      );
+    } finally {
+      setReviewingId(null);
+    }
+  };
+
+  const handleApproveSelected = async () => {
+    if (!canApprove || approvingBatch || selectedPendingIds.length === 0) return;
+    setApprovingBatch(true);
+    try {
+      const targets = selectedPendingIds
+        .map((id) => rows.find((r) => r.id === id))
+        .filter((r): r is PromoProposalItem => Boolean(r));
+      await approvePromoProposalsBatch(
+        selectedPendingIds,
+        defaultShortName,
+        user.email
+      );
+      if (client) {
+        const linked = targets.filter((t) => Boolean(t.sourceExpiryId));
+        if (linked.length > 0) {
+          await Promise.all(
+            linked.map((t) =>
+              updateExpiryPromoNoteById(
+                client,
+                t.sourceExpiryId!,
+                (curNote) =>
+                  mergeExpiryPromoNote(curNote, t.newDiscountRate, 'approved'),
+                user.email
+              )
+            )
+          );
+        }
+      }
+      setSelectedIds(new Set());
+      onNotify(
+        'success',
+        `Đã duyệt ${targets.length} đề xuất vào Bảng đề xuất CTKM chính thức.`
+      );
+      onLogActivity(
+        'approve',
+        'batch',
+        `Duyệt ${targets.length} đề xuất CTKM vào bảng chính thức`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Không thể duyệt hàng loạt.'
+      );
+    } finally {
+      setApprovingBatch(false);
+    }
+  };
+
+  const handleDeleteOne = async (item: PromoProposalItem) => {
+    if (!canModifyItem(item)) return;
+    try {
+      await deletePromoProposal(item.id);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
+      onNotify('success', `Đã xóa đề xuất mã ${item.productCode}.`);
+      onLogActivity(
+        'delete',
+        item.id,
+        `Xóa đề xuất CTKM ${item.productCode} (${item.staffShortName})`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Không thể xóa đề xuất.'
+      );
+    }
+  };
+
+  const handleDeleteSelected = async () => {
+    const idsToDelete = Array.from(selectedIds).filter((id) => {
+      const target = rows.find((r) => r.id === id);
+      return target ? canModifyItem(target) : false;
+    });
+    if (idsToDelete.length === 0) return;
+
+    setDeletingBatch(true);
+    try {
+      await deletePromoProposalsBatch(idsToDelete);
+      setSelectedIds(new Set());
+      setConfirmBatchDelete(false);
+      onNotify('success', `Đã xóa ${idsToDelete.length} đề xuất CTKM.`);
+      onLogActivity(
+        'delete',
+        'batch',
+        `Xóa ${idsToDelete.length} đề xuất CTKM`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Không thể xóa hàng loạt.'
+      );
+    } finally {
+      setDeletingBatch(false);
+    }
+  };
+
+  const handleExportExcel = async () => {
+    if (exporting) return;
+    if (officialFilteredRows.length === 0) {
+      onNotify(
+        'info',
+        'Chưa có dữ liệu đã duyệt trong Bảng đề xuất CTKM chính thức phù hợp bộ lọc để xuất Excel.'
+      );
+      return;
+    }
+    setExporting(true);
+    try {
+      const labelParts = [activeTimeLabel];
+      if (staffFilter.trim()) {
+        labelParts.push(`NV: ${staffFilter.trim()}`);
+      }
+      const fileName = await exportPromoProposalsToExcel(
+        officialFilteredRows,
+        labelParts.join(' · ')
+      );
+      onNotify('success', `Đã xuất file Excel chính thức: ${fileName}`);
+      onLogActivity(
+        'export',
+        'promo_proposals_excel',
+        `Xuất Excel Đề xuất CTKM chính thức (${officialFilteredRows.length} dòng)`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Không thể xuất file Excel.'
+      );
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Queue Switcher: Chờ duyệt vs Bảng đề xuất CTKM chính thức vs Từ chối */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3.5">
+        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 pb-3 border-b border-slate-100">
+          <div
+            className="inline-flex flex-wrap items-center rounded-lg border border-slate-200 bg-slate-50 p-1 gap-1"
+            role="tablist"
+            aria-label="Phân loại trạng thái đề xuất CTKM"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={statusTab === 'pending'}
+              onClick={() => {
+                hasAutoSelectedTabRef.current = true;
+                setStatusTab('pending');
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                statusTab === 'pending'
+                  ? 'bg-amber-600 text-white shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900 hover:bg-white'
+              }`}
+            >
+              <Clock className="h-3.5 w-3.5" />
+              <span>Chờ duyệt</span>
+              <span className="font-mono tabular-nums">
+                ({statusCounts.pending})
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={statusTab === 'approved'}
+              onClick={() => {
+                hasAutoSelectedTabRef.current = true;
+                setStatusTab('approved');
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                statusTab === 'approved'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900 hover:bg-white'
+              }`}
+            >
+              <CheckCheck className="h-3.5 w-3.5" />
+              <span>Bảng đề xuất CTKM chính thức</span>
+              <span className="font-mono tabular-nums">
+                ({statusCounts.approved})
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={statusTab === 'rejected'}
+              onClick={() => {
+                hasAutoSelectedTabRef.current = true;
+                setStatusTab('rejected');
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                statusTab === 'rejected'
+                  ? 'bg-rose-600 text-white shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900 hover:bg-white'
+              }`}
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>Từ chối</span>
+              <span className="font-mono tabular-nums">
+                ({statusCounts.rejected})
+              </span>
+            </button>
+          </div>
+
+          <p className="text-xs text-slate-500">
+            {canApprove
+              ? 'Quyền duyệt: Trưởng ca / Giám sát / Quản lý có thể duyệt đề xuất vào bảng chính thức.'
+              : 'Đề xuất mới gửi sẽ nằm ở Chờ duyệt đến khi Trưởng ca / Giám sát / Quản lý phê duyệt.'}
+          </p>
+        </div>
+
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          {/* Time Filter: Ngày / Tuần / Tháng / Tất cả */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-1"
+              role="group"
+              aria-label="Lọc theo thời gian"
+            >
+              {(
+                [
+                  { id: 'all', label: 'Tất cả' },
+                  { id: 'day', label: 'Ngày' },
+                  { id: 'week', label: 'Tuần' },
+                  { id: 'month', label: 'Tháng' },
+                ] as const
+              ).map((opt) => {
+                const active = timeScope === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setTimeScope(opt.id)}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-sky-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {timeScope !== 'all' && (
+              <div className="flex items-center gap-1.5">
+                <div className="relative">
+                  <Calendar className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="date"
+                    value={anchorDate}
+                    onChange={(e) => {
+                      if (e.target.value) setAnchorDate(e.target.value);
+                    }}
+                    aria-label="Chọn mốc thời gian lọc"
+                    className="min-h-[38px] pl-8 pr-2.5 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-600 tabular-nums"
+                  />
+                </div>
+                <span className="text-xs font-medium text-slate-600 bg-slate-100 px-2.5 py-1.5 rounded-lg tabular-nums">
+                  {activeTimeLabel}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Compact Icon Action Buttons */}
+          <div className="flex items-center gap-2 self-end lg:self-auto">
+            {canApprove && statusTab === 'pending' && selectedPendingIds.length > 0 && (
+              <button
+                type="button"
+                disabled={approvingBatch}
+                onClick={() => void handleApproveSelected()}
+                title={`Duyệt ${selectedPendingIds.length} đề xuất đã chọn`}
+                className="inline-flex items-center gap-1.5 h-10 px-3 rounded-lg border border-emerald-300 bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <CheckCheck className="h-4 w-4" />
+                <span>
+                  {approvingBatch
+                    ? 'Đang duyệt...'
+                    : `Duyệt (${selectedPendingIds.length})`}
+                </span>
+              </button>
+            )}
+
+            {selectedIds.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setConfirmBatchDelete(true)}
+                title={`Xóa ${selectedIds.size} đề xuất đã chọn`}
+                aria-label={`Xóa ${selectedIds.size} đề xuất đã chọn`}
+                className="inline-flex items-center gap-1.5 h-10 px-3 rounded-lg border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span className="tabular-nums">{selectedIds.size}</span>
+              </button>
+            )}
+
+            {canExportExcel && (
+              <button
+                type="button"
+                onClick={() => void handleExportExcel()}
+                disabled={exporting || officialFilteredRows.length === 0}
+                title={`Xuất Excel bảng đề xuất CTKM chính thức (${officialFilteredRows.length} dòng đã duyệt)`}
+                aria-label="Xuất Excel bảng đề xuất CTKM chính thức"
+                className="inline-flex items-center justify-center w-10 h-10 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <FileSpreadsheet
+                  className={`h-4.5 w-4.5 ${exporting ? 'animate-pulse' : ''}`}
+                />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={openCreateModal}
+              title="Thêm đề xuất CTKM mới"
+              aria-label="Thêm đề xuất CTKM mới"
+              className="inline-flex items-center justify-center w-10 h-10 rounded-lg bg-sky-600 text-white hover:bg-sky-700 shadow-xs transition-colors cursor-pointer"
+            >
+              <Plus className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Search + Authorized Staff Filter */}
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-1">
+          <div className="md:col-span-7 relative">
+            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Tìm Mã hàng, Mã vạch, Tên hàng, Lý do chạy CTKM..."
+              className="w-full min-h-[40px] pl-9 pr-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+            />
+          </div>
+
+          <div className="md:col-span-5 relative" ref={staffComboRef}>
+            <UserCheck className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={staffFilter}
+              onFocus={() => setStaffComboOpen(true)}
+              onChange={(e) => {
+                setStaffFilter(e.target.value);
+                setStaffComboOpen(true);
+              }}
+              placeholder="Lọc theo NV được cấp quyền (tên rút gọn)..."
+              className="w-full min-h-[40px] pl-9 pr-14 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+            />
+            {staffFilter && (
+              <button
+                type="button"
+                onClick={() => setStaffFilter('')}
+                aria-label="Xóa lọc nhân sự"
+                className="absolute right-8 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setStaffComboOpen((o) => !o)}
+              aria-label="Mở danh sách nhân sự"
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              <ChevronDown className="h-4 w-4" />
+            </button>
+
+            {staffComboOpen && (
+              <div className="absolute z-30 mt-1 w-full max-h-56 overflow-y-auto bg-white border border-slate-200 rounded-lg shadow-lg py-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStaffFilter('');
+                    setStaffComboOpen(false);
+                  }}
+                  className={`w-full text-left px-3 py-2 text-sm flex items-center justify-between hover:bg-slate-50 cursor-pointer ${
+                    !staffFilter ? 'font-semibold text-sky-700 bg-sky-50/70' : 'text-slate-700'
+                  }`}
+                >
+                  <span>Tất cả nhân sự</span>
+                  {!staffFilter && <Check className="h-4 w-4 text-sky-600" />}
+                </button>
+                {filteredStaffOptions.length === 0 ? (
+                  <p className="px-3 py-2 text-xs text-slate-500">
+                    Không tìm thấy nhân sự phù hợp.
+                  </p>
+                ) : (
+                  filteredStaffOptions.map((opt) => {
+                    const selected =
+                      normalizeAccentedLower(staffFilter) === opt.shortAccented;
+                    return (
+                      <button
+                        key={opt.shortAccented}
+                        type="button"
+                        onClick={() => {
+                          setStaffFilter(opt.shortName);
+                          setStaffComboOpen(false);
+                        }}
+                        className={`w-full text-left px-3 py-2 text-sm flex items-center justify-between hover:bg-slate-50 cursor-pointer ${
+                          selected
+                            ? 'font-semibold text-sky-700 bg-sky-50/70'
+                            : 'text-slate-800'
+                        }`}
+                      >
+                        <span>{opt.shortName}</span>
+                        {selected && <Check className="h-4 w-4 text-sky-600" />}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Compact Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3">
+          <p className="text-xs font-medium text-slate-500">Số dòng đề xuất</p>
+          <p className="mt-0.5 text-lg font-bold text-slate-900 tabular-nums">
+            {summaryStats.count}
+          </p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3">
+          <p className="text-xs font-medium text-slate-500">Tổng số lượng</p>
+          <p className="mt-0.5 text-lg font-bold text-slate-900 tabular-nums">
+            {summaryStats.totalQty.toLocaleString('vi-VN')}
+          </p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3">
+          <p className="text-xs font-medium text-slate-500">Tổng giá bán</p>
+          <p className="mt-0.5 text-lg font-bold text-slate-900 tabular-nums">
+            {formatMoney(summaryStats.totalRegular)}
+          </p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3">
+          <p className="text-xs font-medium text-slate-500">Tổng giá KM</p>
+          <p className="mt-0.5 text-lg font-bold text-sky-700 tabular-nums">
+            {formatMoney(summaryStats.totalPromo)}
+          </p>
+        </div>
+      </div>
+
+      {/* Data Table (Desktop) & Card List (Mobile) */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        {loading ? (
+          <div className="p-8 text-center text-sm text-slate-500">
+            Đang tải danh sách đề xuất CTKM...
+          </div>
+        ) : filteredRows.length === 0 ? (
+          <div className="p-10 text-center space-y-3">
+            <p className="text-sm font-medium text-slate-700">
+              {statusTab === 'pending'
+                ? 'Không có đề xuất CTKM nào đang chờ duyệt trong bộ lọc hiện tại.'
+                : statusTab === 'rejected'
+                  ? 'Không có đề xuất CTKM nào bị từ chối trong bộ lọc hiện tại.'
+                  : 'Chưa có đề xuất CTKM chính thức nào trong bộ lọc hiện tại.'}
+            </p>
+            {statusTab !== 'rejected' && (
+              <button
+                type="button"
+                onClick={openCreateModal}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 cursor-pointer"
+              >
+                <Plus className="h-4 w-4" />
+                Thêm đề xuất CTKM
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* Desktop Table */}
+            <div className="hidden lg:block overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                    <th className="py-3 px-2.5 w-9 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={toggleSelectAll}
+                        aria-label="Chọn tất cả dòng hiển thị"
+                        className="rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+                      />
+                    </th>
+                    <th className="py-3 px-2.5 whitespace-nowrap">NV</th>
+                    <th className="py-3 px-2.5 whitespace-nowrap">Mã hàng</th>
+                    <th className="py-3 px-2.5 whitespace-nowrap">Mã vạch</th>
+                    <th className="py-3 px-2.5 min-w-[200px]">Tên hàng</th>
+                    <th className="py-3 px-2.5 whitespace-nowrap">ĐVT</th>
+                    <th className="py-3 px-2.5 text-right whitespace-nowrap">
+                      Số lượng
+                    </th>
+                    <th className="py-3 px-2.5 whitespace-nowrap">
+                      Hạn sử dụng
+                    </th>
+                    <th className="py-3 px-2.5 text-right whitespace-nowrap">
+                      Tỷ lệ cũ
+                    </th>
+                    <th className="py-3 px-2.5 text-right whitespace-nowrap">
+                      Tỷ lệ mới
+                    </th>
+                    <th className="py-3 px-2.5 text-right whitespace-nowrap">
+                      Giá bán
+                    </th>
+                    <th className="py-3 px-2.5 text-right whitespace-nowrap">
+                      Giá KM
+                    </th>
+                    <th className="py-3 px-2.5 text-right whitespace-nowrap">
+                      Tổng giá bán
+                    </th>
+                    <th className="py-3 px-2.5 text-right whitespace-nowrap">
+                      Tổng giá KM
+                    </th>
+                    <th className="py-3 px-2.5 min-w-[180px]">
+                      Lý do chạy CTKM
+                    </th>
+                    <th className="py-3 px-2.5 text-right whitespace-nowrap">
+                      Thao tác
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-sm text-slate-800">
+                  {pagedRows.map((item) => {
+                    const editable = canModifyItem(item);
+                    const displayName = formatProposalProductName(
+                      item.productName,
+                      item.isParallelPromo
+                    );
+                    const shortStaff = extractShortStaffName(
+                      item.staffShortName,
+                      item.staffEmail
+                    );
+
+                    return (
+                      <tr
+                        key={item.id}
+                        data-scroll-anchor-id={item.id}
+                        className="hover:bg-slate-50/80 transition-colors"
+                      >
+                        <td className="py-2.5 px-2.5 text-center">
+                          {editable && (
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.has(item.id)}
+                              onChange={() => toggleSelectOne(item.id)}
+                              aria-label={`Chọn mã ${item.productCode}`}
+                              className="rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+                            />
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2.5 font-semibold text-slate-900 whitespace-nowrap">
+                          {shortStaff}
+                        </td>
+                        <td className="py-2.5 px-2.5 font-mono text-xs font-semibold text-sky-700 whitespace-nowrap">
+                          {item.productCode}
+                        </td>
+                        <td className="py-2.5 px-2.5 font-mono text-xs text-slate-600 whitespace-nowrap">
+                          {item.barcode || '—'}
+                        </td>
+                        <td className="py-2.5 px-2.5 font-medium text-slate-900">
+                          {displayName}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-slate-600 whitespace-nowrap">
+                          {item.unit}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right font-mono tabular-nums font-semibold">
+                          {item.quantity.toLocaleString('vi-VN')}
+                        </td>
+                        <td className="py-2.5 px-2.5 font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
+                          {item.expDate ? formatViDate(item.expDate) : '—'}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                          {item.oldDiscountRate}%
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right font-mono tabular-nums font-semibold text-emerald-700 whitespace-nowrap">
+                          {item.newDiscountRate}%
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                          {formatMoney(item.regularPrice)}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right font-mono tabular-nums font-semibold text-sky-700 whitespace-nowrap">
+                          {formatMoney(item.promoPrice)}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                          {formatMoney(item.totalRegularPrice)}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right font-mono tabular-nums font-bold text-sky-800 whitespace-nowrap">
+                          {formatMoney(item.totalPromoPrice)}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-xs text-slate-700 max-w-[240px]">
+                          <p className="line-clamp-2" title={item.reason}>
+                            {item.reason}
+                          </p>
+                          {(item.sourceExpiryId || item.approvedBy) && (
+                            <p className="mt-0.5 text-[11px] text-slate-500">
+                              {[
+                                item.sourceExpiryId ? 'Từ Kiểm soát HSD' : '',
+                                item.status === 'approved' && item.approvedBy
+                                  ? `Duyệt: ${item.approvedBy}`
+                                  : item.status === 'rejected' && item.approvedBy
+                                    ? `Từ chối: ${item.approvedBy}`
+                                    : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                          {canApprove || editable ? (
+                            <div className="inline-flex items-center gap-1">
+                              {canApprove && item.status === 'pending' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={reviewingId === item.id}
+                                    onClick={() => void handleReviewOne(item, 'approved')}
+                                    title="Duyệt vào bảng CTKM chính thức"
+                                    aria-label={`Duyệt mã ${item.productCode}`}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 text-xs font-semibold cursor-pointer"
+                                  >
+                                    <Check className="h-3.5 w-3.5" />
+                                    <span>Duyệt</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={reviewingId === item.id}
+                                    onClick={() => void handleReviewOne(item, 'rejected')}
+                                    title="Từ chối đề xuất"
+                                    aria-label={`Từ chối mã ${item.productCode}`}
+                                    className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <X className="h-4 w-4" />
+                                  </button>
+                                </>
+                              )}
+                              {editable && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditModal(item)}
+                                    title="Chỉnh sửa đề xuất"
+                                    aria-label={`Chỉnh sửa mã ${item.productCode}`}
+                                    className="p-1.5 rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50 cursor-pointer"
+                                  >
+                                    <Pencil className="h-4 w-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteOne(item)}
+                                    title="Xóa đề xuất"
+                                    aria-label={`Xóa mã ${item.productCode}`}
+                                    className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-xs text-slate-400">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Cards */}
+            <div className="lg:hidden divide-y divide-slate-200">
+              {pagedRows.map((item) => {
+                const editable = canModifyItem(item);
+                const displayName = formatProposalProductName(
+                  item.productName,
+                  item.isParallelPromo
+                );
+                const shortStaff = extractShortStaffName(
+                  item.staffShortName,
+                  item.staffEmail
+                );
+                return (
+                  <div
+                    key={item.id}
+                    data-scroll-anchor-id={item.id}
+                    className="p-4 space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-bold text-slate-900 bg-slate-100 px-2 py-0.5 rounded">
+                            NV: {shortStaff}
+                          </span>
+                          <span className="font-mono text-xs font-semibold text-sky-700">
+                            {item.productCode}
+                          </span>
+                          {item.barcode && (
+                            <span className="font-mono text-[11px] text-slate-500">
+                              {item.barcode}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 text-sm font-semibold text-slate-900">
+                          {displayName}
+                        </p>
+                      </div>
+                      {(canApprove || editable) && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {canApprove && item.status === 'pending' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={reviewingId === item.id}
+                                onClick={() => void handleReviewOne(item, 'approved')}
+                                aria-label={`Duyệt ${item.productCode}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                                <span>Duyệt</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={reviewingId === item.id}
+                                onClick={() => void handleReviewOne(item, 'rejected')}
+                                aria-label={`Từ chối ${item.productCode}`}
+                                className="p-2 rounded-lg text-rose-600 hover:bg-rose-50"
+                              >
+                                <X className="h-4 w-4" />
+                              </button>
+                            </>
+                          )}
+                          {editable && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(item)}
+                                aria-label={`Sửa ${item.productCode}`}
+                                className="p-2 rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                              >
+                                <Pencil className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteOne(item)}
+                                aria-label={`Xóa ${item.productCode}`}
+                                className="p-2 rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                      <div>
+                        <span className="text-slate-500">ĐVT / SL: </span>
+                        <span className="font-semibold tabular-nums">
+                          {item.unit} · {item.quantity}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">HSD: </span>
+                        <span className="font-mono tabular-nums">
+                          {item.expDate ? formatViDate(item.expDate) : '—'}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Tỷ lệ: </span>
+                        <span className="font-mono tabular-nums">
+                          {item.oldDiscountRate}% →{' '}
+                          <strong className="text-emerald-700">
+                            {item.newDiscountRate}%
+                          </strong>
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Giá bán: </span>
+                        <span className="font-mono tabular-nums">
+                          {formatMoney(item.regularPrice)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Giá KM: </span>
+                        <span className="font-mono tabular-nums font-semibold text-sky-700">
+                          {formatMoney(item.promoPrice)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Tổng KM: </span>
+                        <span className="font-mono tabular-nums font-bold text-sky-800">
+                          {formatMoney(item.totalPromoPrice)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <p className="text-xs text-slate-600">
+                      <span className="font-semibold text-slate-700">
+                        Lý do:{' '}
+                      </span>
+                      {item.reason}
+                    </p>
+                    {(item.sourceExpiryId || item.approvedBy) && (
+                      <p className="text-[11px] text-slate-500">
+                        {[
+                          item.sourceExpiryId ? 'Từ Kiểm soát HSD' : '',
+                          item.status === 'approved' && item.approvedBy
+                            ? `Duyệt: ${item.approvedBy}`
+                            : item.status === 'rejected' && item.approvedBy
+                              ? `Từ chối: ${item.approvedBy}`
+                              : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Pagination */}
+            <div className="px-4 py-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+              <div className="flex items-center gap-2">
+                <span>Hiển thị</span>
+                <select
+                  value={pageSize}
+                  onChange={(e) =>
+                    setPageSize(Number(e.target.value) as 20 | 50 | 100)
+                  }
+                  className="border border-slate-300 rounded-md px-2 py-1 bg-white text-slate-700"
+                >
+                  <option value={20}>20</option>
+                  <option value={50}>50</option>
+                  <option value={100}>100</option>
+                </select>
+                <span>
+                  / tổng {filteredRows.length} đề xuất (Trang {safePage}/
+                  {totalPages})
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                >
+                  Trước
+                </button>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                >
+                  Sau
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Add / Edit Modal Dialog */}
+      {isModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-[1px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="promo-proposal-modal-title"
+          onClick={closeModal}
+        >
+          <div
+            className="w-full max-w-3xl bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden flex flex-col max-h-[92vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+              <div>
+                <h2
+                  id="promo-proposal-modal-title"
+                  className="text-base font-bold text-slate-900"
+                >
+                  {editingItem
+                    ? 'Chỉnh sửa đề xuất CTKM'
+                    : 'Thêm đề xuất CTKM mới'}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Nhập Mã hàng để tự động truy xuất Mã vạch, Tên hàng, ĐVT và
+                  Giá bán từ kho dữ liệu.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeModal}
+                aria-label="Đóng cửa sổ"
+                className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="h-4.5 w-4.5" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleSave(e)}
+              className="p-5 overflow-y-auto space-y-4"
+            >
+              {/* Row 1: NV + Ngày đề xuất */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    NV phụ trách (tên rút gọn) *
+                  </label>
+                  <select
+                    value={form.staffShortName}
+                    onChange={(e) => {
+                      const picked = authorizedStaffList.find(
+                        (s) => s.shortName === e.target.value
+                      );
+                      setForm((prev) => ({
+                        ...prev,
+                        staffShortName: picked?.shortName || e.target.value,
+                        staffEmail: picked?.email || prev.staffEmail,
+                        staffUid: picked?.uid || prev.staffUid,
+                      }));
+                    }}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  >
+                    {authorizedStaffList.map((opt) => (
+                      <option key={opt.shortAccented} value={opt.shortName}>
+                        {opt.shortName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Ngày đề xuất *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={form.proposalDate}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        proposalDate: e.target.value,
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600 tabular-nums"
+                  />
+                </div>
+              </div>
+
+              {/* Row 2: Mã hàng (with Catalog Lookup) + Mã vạch + ĐVT */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+                <div className="sm:col-span-5 relative" ref={skuBoxRef}>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Mã hàng *{' '}
+                    {lookupStatus === 'found' && (
+                      <span className="text-[11px] font-medium text-emerald-600">
+                        · Đã khớp kho
+                      </span>
+                    )}
+                    {lookupStatus === 'not_found' && (
+                      <span className="text-[11px] font-medium text-amber-600">
+                        · Chưa có trong kho (nhập tay)
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={form.productCode}
+                    onFocus={() => {
+                      if (form.productCode.trim()) setSkuSuggestionsOpen(true);
+                    }}
+                    onChange={(e) => handleProductCodeChange(e.target.value)}
+                    placeholder="Nhập mã hàng hoặc quét barcode..."
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                  {skuSuggestionsOpen && matchingCatalogSuggestions.length > 0 && (
+                    <div className="absolute z-30 mt-1 w-full max-h-52 overflow-y-auto bg-white border border-slate-200 rounded-lg shadow-lg py-1">
+                      {matchingCatalogSuggestions.map((cat) => (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => applyCatalogItemToForm(cat)}
+                          className="w-full text-left px-3 py-2 text-xs hover:bg-sky-50 border-b last:border-b-0 border-slate-100 cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-bold text-sky-700">
+                              {cat.productCode}
+                            </span>
+                            <span className="font-mono text-slate-600 tabular-nums">
+                              {formatMoney(cat.price)}
+                            </span>
+                          </div>
+                          <p className="text-slate-700 truncate mt-0.5">
+                            {cat.name}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="sm:col-span-4">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Mã vạch
+                  </label>
+                  <input
+                    type="text"
+                    value={form.barcode}
+                    onChange={(e) =>
+                      setForm((prev) => ({ ...prev, barcode: e.target.value }))
+                    }
+                    placeholder="Tự điền từ kho hoặc nhập"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    ĐVT *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={form.unit}
+                    onChange={(e) =>
+                      setForm((prev) => ({ ...prev, unit: e.target.value }))
+                    }
+                    placeholder="Hộp, Chai..."
+                    className="w-full min-h-[42px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+              </div>
+
+              {/* Row 3: Tên hàng + Checkbox CTKM song song */}
+              <div className="space-y-2">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tên hàng *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={form.productName}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        productName: e.target.value,
+                      }))
+                    }
+                    placeholder="Tên sản phẩm theo danh mục hàng"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <label className="inline-flex items-center gap-2.5 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100/80 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={form.isParallelPromo}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        isParallelPromo: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+                  />
+                  <Sparkles className="h-4 w-4 text-sky-600 shrink-0" />
+                  <span className="text-xs font-semibold text-slate-800">
+                    Chế độ CTKM song song (thêm ký tự{' '}
+                    <span className="font-mono text-sky-700">(B)</span> vào cuối
+                    tên hàng)
+                  </span>
+                </label>
+
+                {livePreviewProductName && (
+                  <p className="text-xs text-slate-600">
+                    Tên hiển thị trên bảng &amp; Excel:{' '}
+                    <span className="font-semibold text-slate-900">
+                      {livePreviewProductName}
+                    </span>
+                  </p>
+                )}
+              </div>
+
+              {/* Row 4: Số lượng, HSD, Tỷ lệ cũ, Tỷ lệ mới, Giá bán */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Số lượng *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={999999}
+                    required
+                    value={form.quantity}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        quantity: Math.max(1, Number(e.target.value) || 1),
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Hạn sử dụng
+                  </label>
+                  <input
+                    type="date"
+                    value={form.expDate}
+                    onChange={(e) =>
+                      setForm((prev) => ({ ...prev, expDate: e.target.value }))
+                    }
+                    className="w-full min-h-[42px] px-2.5 py-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tỷ lệ cũ (%)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.5"
+                    value={form.oldDiscountRate}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        oldDiscountRate: Math.max(
+                          0,
+                          Math.min(100, Number(e.target.value) || 0)
+                        ),
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tỷ lệ mới (%) *
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.5"
+                    required
+                    value={form.newDiscountRate}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        newDiscountRate: Math.max(
+                          0,
+                          Math.min(100, Number(e.target.value) || 0)
+                        ),
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <div className="col-span-2 sm:col-span-1">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Giá bán (VNĐ) *
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    required
+                    value={form.regularPrice}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        regularPrice: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+              </div>
+
+              {/* Auto-calculated live readout */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-sky-50/70 border border-sky-200 rounded-xl p-3">
+                <div>
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Giá KM = Giá bán - (Giá bán × Tỷ lệ mới)
+                  </p>
+                  <p className="mt-0.5 text-sm font-bold text-sky-700 font-mono tabular-nums">
+                    {formatMoney(liveFormTotals.promoPrice)}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Tổng giá bán = Số lượng × Giá bán
+                  </p>
+                  <p className="mt-0.5 text-sm font-bold text-slate-900 font-mono tabular-nums">
+                    {formatMoney(liveFormTotals.totalRegularPrice)}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Tổng giá KM = Số lượng × Giá KM
+                  </p>
+                  <p className="mt-0.5 text-sm font-bold text-sky-800 font-mono tabular-nums">
+                    {formatMoney(liveFormTotals.totalPromoPrice)}
+                  </p>
+                </div>
+              </div>
+
+              {/* Lý do chạy CTKM */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Lý do chạy CTKM *
+                </label>
+                <textarea
+                  required
+                  rows={2}
+                  maxLength={500}
+                  value={form.reason}
+                  onChange={(e) =>
+                    setForm((prev) => ({ ...prev, reason: e.target.value }))
+                  }
+                  placeholder="Ví dụ: Hàng cận date cần đẩy bán nhanh, kích cầu tồn kho cao..."
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                />
+              </div>
+
+              {canApprove && (
+                <label className="inline-flex items-center gap-2.5 px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-50 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={form.approveImmediately}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        approveImmediately: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-emerald-300 text-emerald-600 focus:ring-emerald-600"
+                  />
+                  <span className="text-xs font-semibold text-emerald-900">
+                    Duyệt &amp; đưa vào Bảng đề xuất CTKM chính thức ngay khi lưu
+                  </span>
+                </label>
+              )}
+
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={closeModal}
+                  disabled={saving}
+                  className="px-4 py-2 text-sm font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2 text-sm font-semibold text-white bg-sky-600 rounded-lg hover:bg-sky-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {saving
+                    ? 'Đang lưu...'
+                    : editingItem
+                      ? 'Lưu thay đổi'
+                      : canApprove && form.approveImmediately
+                        ? 'Lưu & duyệt chính thức'
+                        : 'Gửi đề xuất chờ duyệt'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Batch Delete Confirmation Modal */}
+      {confirmBatchDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => !deletingBatch && setConfirmBatchDelete(false)}
+        >
+          <div
+            className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-5 shadow-xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-bold text-slate-900">
+              Xóa các đề xuất đã chọn?
+            </h3>
+            <p className="text-sm text-slate-600">
+              Bạn chuẩn bị xóa{' '}
+              <strong className="text-slate-900">{selectedIds.size}</strong>{' '}
+              đề xuất CTKM. Hành động này không thể hoàn tác.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingBatch}
+                onClick={() => setConfirmBatchDelete(false)}
+                className="px-4 py-2 text-sm font-semibold text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={deletingBatch}
+                onClick={() => void handleDeleteSelected()}
+                className="px-4 py-2 text-sm font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+              >
+                {deletingBatch ? 'Đang xóa...' : 'Xác nhận xóa'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

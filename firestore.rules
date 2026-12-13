@@ -558,6 +558,84 @@ service cloud.firestore {
            get(/databases/$(database)/documents/scheduleWheelPools/$(date)).data.slots[shiftType].remaining - 1;
     }
 
+    // Validation blueprint: PromoProposal (promoProposals/{proposalId})
+    function isValidPromoProposal(data) {
+      return data.keys().hasAll([
+          'proposalDate', 'staffUid', 'staffEmail', 'staffShortName',
+          'productCode', 'barcode', 'productName', 'isParallelPromo',
+          'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
+          'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
+          'reason', 'status', 'sourceExpiryId', 'approvedBy', 'approvedAt',
+          'memberUids', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'proposalDate', 'staffUid', 'staffEmail', 'staffShortName',
+          'productCode', 'barcode', 'productName', 'isParallelPromo',
+          'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
+          'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
+          'reason', 'status', 'sourceExpiryId', 'approvedBy', 'approvedAt',
+          'memberUids', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidYmdId(data.proposalDate)
+        && isValidId(data.staffUid)
+        && data.staffEmail is string
+        && data.staffEmail.size() <= 254
+        && data.staffShortName is string
+        && data.staffShortName.size() >= 1
+        && data.staffShortName.size() <= 80
+        && data.productCode is string
+        && data.productCode.size() >= 1
+        && data.productCode.size() <= 80
+        && data.barcode is string
+        && data.barcode.size() <= 80
+        && data.productName is string
+        && data.productName.size() >= 1
+        && data.productName.size() <= 240
+        && data.isParallelPromo is bool
+        && data.unit is string
+        && data.unit.size() >= 1
+        && data.unit.size() <= 40
+        && data.quantity is int
+        && data.quantity >= 1
+        && data.quantity <= 999999
+        && data.expDate is string
+        && (data.expDate == '' || isValidYmdId(data.expDate))
+        && data.oldDiscountRate is number
+        && data.oldDiscountRate >= 0
+        && data.oldDiscountRate <= 100
+        && data.newDiscountRate is number
+        && data.newDiscountRate >= 0
+        && data.newDiscountRate <= 100
+        && data.regularPrice is number
+        && data.regularPrice >= 0
+        && data.regularPrice <= 1000000000
+        && data.promoPrice is number
+        && data.promoPrice >= 0
+        && data.promoPrice <= 1000000000
+        && data.totalRegularPrice is number
+        && data.totalRegularPrice >= 0
+        && data.totalRegularPrice <= 1000000000000
+        && data.totalPromoPrice is number
+        && data.totalPromoPrice >= 0
+        && data.totalPromoPrice <= 1000000000000
+        && data.reason is string
+        && data.reason.size() >= 1
+        && data.reason.size() <= 500
+        && data.status is string
+        && data.status in ['pending', 'approved', 'rejected']
+        && (data.sourceExpiryId == null || (data.sourceExpiryId is string && data.sourceExpiryId.size() >= 1 && data.sourceExpiryId.size() <= 128))
+        && data.approvedBy is string
+        && data.approvedBy.size() <= 120
+        && (data.approvedAt == null || data.approvedAt is timestamp)
+        && isValidMemberUids(data.memberUids)
+        && isValidId(data.createdBy)
+        && data.updatedBy is string
+        && data.updatedBy.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
     // Users collection (PII isolated per owner)
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -829,6 +907,71 @@ service cloud.firestore {
         );
       allow update: if false;
       allow delete: if isScheduleAdmin() && isValidId(spinId);
+    }
+
+    // Promotion Proposals collection (Đề xuất CTKM)
+    match /promoProposals/{proposalId} {
+      allow get: if isValidId(proposalId) && isAuthorizedUser();
+      allow list: if isAuthorizedUser();
+      allow create: if isAuthorizedUser() && !isViewer() && isValidId(proposalId)
+        && isValidPromoProposal(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && (
+          (incoming().status == 'pending'
+            && incoming().approvedBy == ''
+            && incoming().approvedAt == null) ||
+          (isManagerOrAdmin()
+            && incoming().status == 'approved'
+            && incoming().approvedBy.size() >= 1
+            && incoming().approvedAt == request.time)
+        );
+      allow update: if isAuthorizedUser() && !isViewer() && isValidId(proposalId)
+        && isValidPromoProposal(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && (!('sourceExpiryId' in existing()) || incoming().sourceExpiryId == existing().sourceExpiryId)
+        && (
+          // Tier 1: Shift Lead / Supervisor / Manager can approve, reject, or edit any proposal
+          (isManagerOrAdmin()
+            && (
+              (incoming().status in ['approved', 'rejected']
+                && incoming().approvedBy.size() >= 1
+                && incoming().approvedAt == request.time
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'approvedBy', 'approvedAt', 'updatedBy', 'updatedAt'
+                ])) ||
+              (incoming().diff(existing()).affectedKeys().hasOnly([
+                'proposalDate', 'staffUid', 'staffEmail', 'staffShortName',
+                'productCode', 'barcode', 'productName', 'isParallelPromo',
+                'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
+                'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
+                'reason', 'status', 'sourceExpiryId', 'approvedBy', 'approvedAt',
+                'memberUids', 'updatedBy', 'updatedAt'
+              ]))
+            )) ||
+          // Tier 2: Regular staff can only edit their own pending proposal without self-approving
+          ((existing().createdBy == request.auth.uid || existing().staffUid == request.auth.uid)
+            && existing().status == 'pending'
+            && incoming().status == 'pending'
+            && incoming().approvedBy == ''
+            && incoming().approvedAt == null
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'proposalDate', 'staffUid', 'staffEmail', 'staffShortName',
+              'productCode', 'barcode', 'productName', 'isParallelPromo',
+              'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
+              'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
+              'reason', 'memberUids', 'updatedBy', 'updatedAt'
+            ]))
+        );
+      allow delete: if isAuthorizedUser() && !isViewer() && isValidId(proposalId)
+        && (
+          isManagerOrAdmin()
+          || (
+            (!('status' in existing()) || existing().status == 'pending')
+            && (existing().createdBy == request.auth.uid || existing().staffUid == request.auth.uid)
+          )
+        );
     }
   }
 }

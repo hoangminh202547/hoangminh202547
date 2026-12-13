@@ -10,18 +10,21 @@
    - `manage`: All `edit` rights + list/read all `shiftRegistrations`, approve/reject/delete `shiftRegistrations`, and delete `workSchedules`.
    - `admin`: Full rights including `authorized_emails` management, terminal state overrides, and Schedule Spin Wheel toggle/configuration (`scheduleConfigs/wheel_settings`, `scheduleWheelPools`, spin resets).
 5. **Schedule Spin Wheel Atomicity**: Only `isScheduleAdmin()` can enable/disable/hide the wheel (`scheduleConfigs/wheel_settings`) or configure/delete date pools (`scheduleWheelPools/{date}`). Regular `canUseSchedule()` users can spin at most once per active date via an atomic 3-document transaction that decrements one enabled slot's `remaining` by 1, appends `uid` to `spunUids`, writes an immutable `scheduleWheelSpins/{date}__{uid}` record, and publishes the official shift to `workSchedules/wheel_{date}_{uid}`.
-6. **Strict Schema, Array Bounds & Temporal Integrity**: All writes validate `hasAll` + `hasOnly` keys, string/array `.size()` bounds (`note <= 300`, `memberUids.size() <= 200`), `isValidId()`, `affectedKeys().hasOnly(...)`, terminal status locking, and `request.time` timestamps.
+6. **Promotion Proposals (`promoProposals`)**: Active authorized non-viewer users (`isAuthorizedUser() && !isViewer()`) can list/read store proposals and submit proposals (`status == 'pending'`, `createdBy == request.auth.uid`, `createdAt == request.time`, optional `sourceExpiryId`). Regular `staff` can only edit/delete their own `pending` proposals and cannot set `status` to `approved` or `rejected`. Only `isManagerOrAdmin()` (`shift_lead`, `supervisor`, `store_manager`) can approve/reject proposals (`status -> 'approved' | 'rejected'`, setting `approvedBy` and `approvedAt == request.time`) or edit/delete any proposal.
+7. **Strict Schema, Array Bounds & Temporal Integrity**: All writes validate `hasAll` + `hasOnly` keys, string/array `.size()` bounds (`note <= 300`, `memberUids.size() <= 200`), `isValidId()`, `affectedKeys().hasOnly(...)`, terminal status locking, and `request.time` timestamps.
 
 ## 2. Dirty Dozen Attack Payloads (Expected: PERMISSION_DENIED)
-1. Unauthenticated read/list on `/barcode_scans`, `/shiftRegistrations`, `/workSchedules`, or `/authorized_emails`
-2. Verified non-authorized Gmail (`stranger@gmail.com`) listing `/shiftRegistrations` or `/workSchedules`
+1. Unauthenticated read/list on `/barcode_scans`, `/shiftRegistrations`, `/workSchedules`, `/promoProposals`, or `/authorized_emails`
+2. Verified non-authorized Gmail (`stranger@gmail.com`) listing `/shiftRegistrations`, `/workSchedules`, or `/promoProposals`
 3. Non-admin `staff` creating `/authorized_emails` with `role: 'admin'`
-4. Deactivated user (`active: false`) creating a `/shiftRegistrations` document
+4. Deactivated user (`active: false`) creating a `/shiftRegistrations` or `/promoProposals` document
 5. `view` role attempting to create or update `/workSchedules` or `/scheduleConfigs/weekly_matrix`
 6. `view` or `edit` role attempting to approve (`/shiftRegistrations` status -> `approved`) or delete another user's `/shiftRegistrations`
 7. `view` user trying to delete an already `approved` or `rejected` own `/shiftRegistrations`
-8. Spoofed `staffUid` or `createdBy` when creating `/shiftRegistrations`
-9. Oversized `note` (> 300 chars) or shadow field (`isAdmin: true`) on `/shiftRegistrations` or `/workSchedules`
+8. Spoofed `staffUid` or `createdBy` when creating `/shiftRegistrations` or `/promoProposals`
+9. Oversized `note` (> 300 chars) or shadow field (`isAdmin: true`) on `/shiftRegistrations`, `/workSchedules`, or `/promoProposals`
 10. Unverified email user (`email_verified: false`) writing to any collection
 11. `edit` user attempting to delete a `/workSchedules` document (`manage`+ required)
-12. Path ID mismatch or forged client `createdAt` timestamp on `/workSchedules` or `/shiftRegistrations`
+12. Path ID mismatch or forged client `createdAt` timestamp on `/workSchedules`, `/shiftRegistrations`, or `/promoProposals`
+13. Regular `staff` attempting to self-approve (`/promoProposals` status -> `'approved'`), edit an already approved `/promoProposals` doc, or update/delete another staff member's `/promoProposals` document
+

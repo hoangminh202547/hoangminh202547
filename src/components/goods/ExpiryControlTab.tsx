@@ -12,6 +12,8 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Sparkles,
+  Tag,
   Trash2,
   Upload,
   X,
@@ -31,11 +33,22 @@ import {
 } from '../../lib/excel';
 import type { ExportOrientation } from '../../lib/media';
 import type { StructuredExportSpec } from '../../lib/exportEngine';
-import { formatViDate } from '../../lib/scheduleMeta';
+import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
 import {
+  emailToKey,
   extractNoticeMonthsFromPolicy,
   extractShortStaffName,
 } from '../../lib/permissions';
+import {
+  createPromoProposal,
+  subscribePromoProposals,
+} from '../../lib/promoProposalFirestore';
+import {
+  calcProposalLineTotals,
+  formatProposalProductName,
+  mergeExpiryPromoNote,
+  stripTrailingBadgeB,
+} from '../../lib/promoUtils';
 import {
   batchUpsertExpiryItems,
   deleteAllExpiryRecords,
@@ -46,8 +59,10 @@ import {
   fetchAuthorizedStaffOptions,
   fetchExpiryPage,
   fetchExpiryPtOptions,
+  lookupActivePromotionRateByCode,
   lookupCatalogItemDirect,
   lookupPolicyBySupplierDirect,
+  updateExpiryPromoNoteById,
   upsertExpiryItem,
   useScopedRealtime,
   type AuthorizedStaffOption,
@@ -57,6 +72,7 @@ import type {
   AuthorizedEmail,
   ExpiryTrackingItem,
   ProductCatalogItem,
+  PromoProposalItem,
   SupplierPolicyItem,
 } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
@@ -369,6 +385,24 @@ export function ExpiryControlTab({
     mode: ExportPreviewMode;
     spec: StructuredExportSpec | null;
   }>({ open: false, mode: 'image', spec: null });
+
+  // Linked Promo Proposal modal & live status tracking
+  const [promoProposals, setPromoProposals] = useState<PromoProposalItem[]>([]);
+  const [promoModalItem, setPromoModalItem] = useState<ExpiryTrackingItem | null>(null);
+  const [promoSaving, setPromoSaving] = useState(false);
+  const [promoLookupLoading, setPromoLookupLoading] = useState(false);
+  const promoModalTokenRef = useRef(0);
+  const [promoForm, setPromoForm] = useState({
+    staffUid: user.uid,
+    staffEmail: user.email,
+    staffShortName: defaultShortPt,
+    quantity: 1,
+    oldDiscountRate: 0,
+    newDiscountRate: 20,
+    isParallelPromo: false,
+    regularPrice: 0,
+    reason: '',
+  });
 
   const clearZoomTimers = useCallback(() => {
     if (zoomIdleTimerRef.current) {
@@ -807,6 +841,258 @@ export function ExpiryControlTab({
       void loadRows();
     }
   );
+
+  // Subscribe to Firestore promo proposals to show live approval status on linked expiry rows
+  useEffect(() => {
+    const unsub = subscribePromoProposals(
+      (items) => {
+        setPromoProposals(items);
+      },
+      (err) => {
+        console.error('subscribePromoProposals error in ExpiryControlTab:', err);
+      }
+    );
+    return () => unsub();
+  }, []);
+
+  const latestProposalByExpiryId = useMemo(() => {
+    const map = new Map<string, PromoProposalItem>();
+    for (const p of promoProposals) {
+      if (p.sourceExpiryId && !map.has(p.sourceExpiryId)) {
+        map.set(p.sourceExpiryId, p);
+      }
+    }
+    return map;
+  }, [promoProposals]);
+
+  const promoPreviewTotals = useMemo(
+    () =>
+      calcProposalLineTotals(
+        promoForm.quantity,
+        promoForm.regularPrice,
+        promoForm.newDiscountRate
+      ),
+    [promoForm.quantity, promoForm.regularPrice, promoForm.newDiscountRate]
+  );
+
+  const promoPreviewDisplayName = useMemo(
+    () =>
+      formatProposalProductName(
+        stripTrailingBadgeB(promoModalItem?.productName || ''),
+        promoForm.isParallelPromo
+      ),
+    [promoModalItem?.productName, promoForm.isParallelPromo]
+  );
+
+  const closePromoModal = useCallback(() => {
+    if (promoSaving) return;
+    promoModalTokenRef.current += 1;
+    setPromoModalItem(null);
+    setPromoLookupLoading(false);
+  }, [promoSaving]);
+
+  useEffect(() => {
+    if (!promoModalItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !promoSaving) {
+        closePromoModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [promoModalItem, promoSaving, closePromoModal]);
+
+  const openPromoProposalModal = (rawItem: ExpiryTrackingItem) => {
+    const item = resolveLiveExpiryRow(rawItem);
+    const codeKey = normalizeLookupKey(item.productCode);
+    const barKey = normalizeLookupKey(item.barcode);
+    const matchedCat =
+      (codeKey ? catalogMaps.byCode.get(codeKey) : undefined) ||
+      (barKey ? catalogMaps.byBarcode.get(barKey) : undefined);
+
+    const rowShortPt = extractShortStaffName(item.ptCode) || defaultShortPt;
+    const matchedStaff =
+      staffOptions.find(
+        (s) => normalizeLookupKey(s.shortName) === normalizeLookupKey(rowShortPt)
+      ) ||
+      staffOptions.find(
+        (s) => normalizeLookupKey(s.email) === normalizeLookupKey(user.email)
+      );
+    const resolvedEmail = matchedStaff?.email || user.email;
+    const resolvedUid =
+      normalizeLookupKey(resolvedEmail) === normalizeLookupKey(user.email)
+        ? user.uid
+        : resolvedEmail
+          ? emailToKey(resolvedEmail)
+          : user.uid;
+
+    const existingProposal = latestProposalByExpiryId.get(item.id);
+    const initialQty = Math.max(1, Math.round(Number(item.quantity) || 1));
+    const initialPrice =
+      matchedCat && matchedCat.price > 0
+        ? matchedCat.price
+        : existingProposal?.regularPrice || 0;
+
+    setPromoModalItem({
+      ...item,
+      barcode: matchedCat?.barcode || item.barcode,
+      productName: matchedCat?.name || item.productName,
+      unit: matchedCat?.unit || item.unit || 'Cái',
+    });
+    setPromoForm({
+      staffUid: resolvedUid,
+      staffEmail: resolvedEmail,
+      staffShortName: rowShortPt,
+      quantity: initialQty,
+      oldDiscountRate: existingProposal?.oldDiscountRate ?? 0,
+      newDiscountRate: existingProposal?.newDiscountRate ?? 20,
+      isParallelPromo: existingProposal?.isParallelPromo ?? false,
+      regularPrice: initialPrice,
+      reason: item.expDate
+        ? `Hàng cận date (HSD ${formatViDate(item.expDate)})`
+        : 'Hàng cận date cần đẩy bán nhanh',
+    });
+
+    if (!client) return;
+    const token = promoModalTokenRef.current + 1;
+    promoModalTokenRef.current = token;
+    setPromoLookupLoading(true);
+    void (async () => {
+      try {
+        const [directCat, activePromoRate] = await Promise.all([
+          initialPrice > 0
+            ? Promise.resolve(null)
+            : lookupCatalogItemDirect(client, item.productCode || item.barcode),
+          lookupActivePromotionRateByCode(client, item.productCode),
+        ]);
+        if (promoModalTokenRef.current !== token) return;
+
+        if (directCat) {
+          setCatalogCache((prev) =>
+            prev.some((c) => c.id === directCat.id) ? prev : [...prev, directCat]
+          );
+          setPromoModalItem((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  barcode: directCat.barcode || prev.barcode,
+                  productName: directCat.name || prev.productName,
+                  unit: directCat.unit || prev.unit,
+                }
+              : prev
+          );
+        }
+
+        setPromoForm((prev) => ({
+          ...prev,
+          regularPrice:
+            prev.regularPrice > 0
+              ? prev.regularPrice
+              : directCat?.price && directCat.price > 0
+                ? directCat.price
+                : prev.regularPrice,
+          oldDiscountRate:
+            activePromoRate !== null ? activePromoRate : prev.oldDiscountRate,
+        }));
+      } finally {
+        if (promoModalTokenRef.current === token) {
+          setPromoLookupLoading(false);
+        }
+      }
+    })();
+  };
+
+  const handleSubmitPromoProposal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!promoModalItem || promoSaving) return;
+
+    const cleanCode = promoModalItem.productCode.trim();
+    const cleanName = stripTrailingBadgeB(promoModalItem.productName) || cleanCode;
+    const cleanReason = promoForm.reason.trim();
+    if (!cleanCode) {
+      onNotify('error', 'Thiếu Mã hàng để tạo đề xuất CTKM.');
+      return;
+    }
+    if (!cleanReason) {
+      onNotify('error', 'Vui lòng nhập Lý do chạy CTKM.');
+      return;
+    }
+
+    const cleanQty = Math.max(1, Math.round(Number(promoForm.quantity) || 1));
+    const oldRate = Math.max(0, Math.min(100, Number(promoForm.oldDiscountRate) || 0));
+    const newRate = Math.max(0, Math.min(100, Number(promoForm.newDiscountRate) || 0));
+    const cleanPrice = Math.max(0, Math.round(Number(promoForm.regularPrice) || 0));
+
+    setPromoSaving(true);
+    try {
+      const proposalId = await createPromoProposal({
+        proposalDate: formatYmd(new Date()),
+        staffUid: promoForm.staffUid || user.uid,
+        staffEmail: promoForm.staffEmail || user.email,
+        staffShortName: promoForm.staffShortName || defaultShortPt || 'NV',
+        productCode: cleanCode,
+        barcode: promoModalItem.barcode.trim(),
+        productName: cleanName,
+        isParallelPromo: Boolean(promoForm.isParallelPromo),
+        unit: promoModalItem.unit.trim() || 'Cái',
+        quantity: cleanQty,
+        expDate: promoModalItem.expDate || '',
+        oldDiscountRate: oldRate,
+        newDiscountRate: newRate,
+        regularPrice: cleanPrice,
+        reason: cleanReason,
+        status: 'pending',
+        sourceExpiryId: promoModalItem.id,
+        approvedBy: '',
+        updatedBy: user.email,
+      });
+
+      if (client) {
+        const noteRes = await updateExpiryPromoNoteById(
+          client,
+          promoModalItem.id,
+          (curNote) => mergeExpiryPromoNote(curNote, newRate, 'pending'),
+          user.email
+        );
+        if (!noteRes.error) {
+          const updatedNote = noteRes.nextNote;
+          if (typeof updatedNote === 'string') {
+            setRows((prev) =>
+              prev.map((r) =>
+                r.id === promoModalItem.id ? { ...r, note: updatedNote } : r
+              )
+            );
+          }
+        } else {
+          onNotify(
+            'info',
+            `Đã gửi đề xuất CTKM nhưng chưa cập nhật được ghi chú HSD: ${noteRes.error}`
+          );
+        }
+      }
+
+      captureScrollAnchor(promoModalItem.id);
+      onNotify(
+        'success',
+        `Đã gửi đề xuất CTKM mã ${cleanCode} (Tỷ lệ KM ${newRate}%) vào mục Chờ duyệt.`
+      );
+      onLogActivity(
+        'create',
+        proposalId,
+        `Đề xuất CTKM từ HSD mã ${cleanCode} (SL ${cleanQty}, KM ${newRate}%)`
+      );
+      promoModalTokenRef.current += 1;
+      setPromoModalItem(null);
+      setPromoLookupLoading(false);
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Không thể gửi đề xuất CTKM.'
+      );
+    } finally {
+      setPromoSaving(false);
+    }
+  };
 
   const resetForm = useCallback(() => {
     if (codeLookupTimerRef.current) window.clearTimeout(codeLookupTimerRef.current);
@@ -2002,38 +2288,85 @@ export function ExpiryControlTab({
                           {item.returnPolicy || '—'}
                         </td>
                         <td className="py-3 px-3 text-xs align-top space-y-0.5">
-                          <p className={alert.cls}>{alert.label}</p>
-                          {alert.subLabel && (
-                            <p className="text-[11px] text-slate-600 leading-snug">{alert.subLabel}</p>
-                          )}
-                          {matchedPol?.category && (
-                            <p className="text-[11px] text-slate-600 leading-snug">
-                              Ngành hàng NCC: {matchedPol.category}
-                            </p>
-                          )}
-                          {item.note && (
-                            <p className="text-slate-700 italic leading-snug">
-                              Ghi chú: {item.note}
-                            </p>
-                          )}
+                          {(() => {
+                            const linkedProp = latestProposalByExpiryId.get(item.id);
+                            return (
+                              <>
+                                <p className={alert.cls}>{alert.label}</p>
+                                {alert.subLabel && (
+                                  <p className="text-[11px] text-slate-600 leading-snug">{alert.subLabel}</p>
+                                )}
+                                {matchedPol?.category && (
+                                  <p className="text-[11px] text-slate-600 leading-snug">
+                                    Ngành hàng NCC: {matchedPol.category}
+                                  </p>
+                                )}
+                                {item.note && (
+                                  <p className="text-slate-700 italic leading-snug">
+                                    Ghi chú: {item.note}
+                                  </p>
+                                )}
+                                {linkedProp && (
+                                  <p
+                                    className={`text-[11px] font-semibold leading-snug ${
+                                      linkedProp.status === 'approved'
+                                        ? 'text-emerald-700'
+                                        : linkedProp.status === 'rejected'
+                                          ? 'text-rose-700'
+                                          : 'text-amber-700'
+                                    }`}
+                                  >
+                                    {linkedProp.status === 'approved'
+                                      ? `CTKM đã duyệt: KM ${linkedProp.newDiscountRate}% (${linkedProp.approvedBy || 'QL'})`
+                                      : linkedProp.status === 'rejected'
+                                        ? `ĐX CTKM bị từ chối (${linkedProp.newDiscountRate}%)`
+                                        : `Đang chờ duyệt ĐX CTKM (${linkedProp.newDiscountRate}%)`}
+                                  </p>
+                                )}
+                              </>
+                            );
+                          })()}
                         </td>
                         <td className="py-3 px-2.5 text-xs font-semibold text-slate-800 whitespace-nowrap align-top">
                           {extractShortStaffName(item.ptCode) || '—'}
                         </td>
                         <td className="py-3 px-3 text-center whitespace-nowrap align-top">
-                          <button
-                            type="button"
-                            onClick={() => startEditItem(item)}
-                            title="Điều chỉnh thông tin & số lượng"
-                            aria-label="Điều chỉnh"
-                            className={`h-8 w-8 rounded-lg border inline-flex items-center justify-center ${
-                              isEditingRow
-                                ? 'border-blue-600 bg-blue-600 text-white'
-                                : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
-                            }`}
-                          >
-                            <Pencil className="h-4 w-4" />
-                          </button>
+                          {(() => {
+                            const linkedProp = latestProposalByExpiryId.get(item.id);
+                            return (
+                              <div className="inline-flex items-center justify-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openPromoProposalModal(item)}
+                                  title="Đề xuất CTKM cho mã hàng này"
+                                  aria-label={`Đề xuất CTKM mã ${item.productCode}`}
+                                  className={`h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                                    linkedProp?.status === 'approved'
+                                      ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                                      : linkedProp?.status === 'pending'
+                                        ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                        : 'border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100'
+                                  }`}
+                                >
+                                  <Tag className="h-3.5 w-3.5" />
+                                  <span>ĐX CTKM</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => startEditItem(item)}
+                                  title="Điều chỉnh thông tin & số lượng"
+                                  aria-label="Điều chỉnh"
+                                  className={`h-8 w-8 rounded-lg border inline-flex items-center justify-center cursor-pointer ${
+                                    isEditingRow
+                                      ? 'border-blue-600 bg-blue-600 text-white'
+                                      : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                                  }`}
+                                >
+                                  <Pencil className="h-4 w-4" />
+                                </button>
+                              </div>
+                            );
+                          })()}
                         </td>
                       </tr>
                     );
@@ -2126,6 +2459,25 @@ export function ExpiryControlTab({
                       </span>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openPromoProposalModal(item);
+                        }}
+                        title="Đề xuất CTKM"
+                        aria-label={`Đề xuất CTKM mã ${item.productCode}`}
+                        className={`h-8 px-2 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 ${
+                          latestProposalByExpiryId.get(item.id)?.status === 'approved'
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                            : latestProposalByExpiryId.get(item.id)?.status === 'pending'
+                              ? 'border-amber-300 bg-amber-50 text-amber-800'
+                              : 'border-sky-200 bg-sky-50 text-sky-700'
+                        }`}
+                      >
+                        <Tag className="h-3.5 w-3.5" />
+                        <span>CTKM</span>
+                      </button>
                       <span
                         className="h-8 w-8 rounded-lg border border-slate-200 bg-slate-50 text-slate-500 inline-flex items-center justify-center"
                         aria-hidden="true"
@@ -2192,6 +2544,27 @@ export function ExpiryControlTab({
                     {item.note && (
                       <p className="text-slate-700 italic">Ghi chú: {item.note}</p>
                     )}
+                    {(() => {
+                      const linkedProp = latestProposalByExpiryId.get(item.id);
+                      if (!linkedProp) return null;
+                      return (
+                        <p
+                          className={`font-semibold ${
+                            linkedProp.status === 'approved'
+                              ? 'text-emerald-700'
+                              : linkedProp.status === 'rejected'
+                                ? 'text-rose-700'
+                                : 'text-amber-700'
+                          }`}
+                        >
+                          {linkedProp.status === 'approved'
+                            ? `CTKM đã duyệt: KM ${linkedProp.newDiscountRate}%`
+                            : linkedProp.status === 'rejected'
+                              ? `ĐX CTKM bị từ chối (${linkedProp.newDiscountRate}%)`
+                              : `Đang chờ duyệt ĐX CTKM (${linkedProp.newDiscountRate}%)`}
+                        </p>
+                      );
+                    })()}
                   </div>
 
                   {/* Expanded Full Details (shown only when card is tapped) */}
@@ -2630,6 +3003,277 @@ export function ExpiryControlTab({
                   : editingId
                     ? 'Cập nhật thông tin'
                     : 'Lưu hàng cận date'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Đề xuất CTKM trực tiếp từ dòng hàng Kiểm soát HSD */}
+      {promoModalItem && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+          onClick={closePromoModal}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="expiry-promo-modal-title"
+        >
+          <form
+            onSubmit={(e) => void handleSubmitPromoProposal(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white border border-slate-200 rounded-2xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-xl"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 bg-slate-50/70 flex items-start justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Tag className="h-4 w-4 text-sky-600 shrink-0" />
+                  <h3
+                    id="expiry-promo-modal-title"
+                    className="text-base font-bold text-slate-900 truncate"
+                  >
+                    Đề xuất CTKM từ hàng cận date
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Thông tin sản phẩm được lấy trực tiếp từ dòng đang chọn; sau khi gửi sẽ tự động ghi chú vào Kiểm soát HSD và chuyển sang chờ duyệt ở Đề xuất CTKM.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={promoSaving}
+                onClick={closePromoModal}
+                aria-label="Đóng cửa sổ"
+                className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="h-4.5 w-4.5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              {/* Pre-filled SKU summary */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-bold text-sky-700 bg-white border border-sky-200 px-2 py-0.5 rounded">
+                      {promoModalItem.productCode}
+                    </span>
+                    {promoModalItem.barcode && (
+                      <span className="font-mono text-slate-600">
+                        MV: {promoModalItem.barcode}
+                      </span>
+                    )}
+                    <span className="text-slate-600">
+                      ĐVT: <strong>{promoModalItem.unit || 'Cái'}</strong>
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 text-slate-600">
+                    <span>
+                      HSD:{' '}
+                      <strong className="font-mono tabular-nums text-red-700">
+                        {promoModalItem.expDate ? formatViDate(promoModalItem.expDate) : '—'}
+                      </strong>
+                    </span>
+                    <span>
+                      NV PT: <strong className="text-slate-900">{promoForm.staffShortName}</strong>
+                    </span>
+                  </div>
+                </div>
+                <p className="text-sm font-bold text-slate-900">
+                  {promoPreviewDisplayName || promoModalItem.productCode}
+                </p>
+                {promoLookupLoading && (
+                  <p className="text-[11px] text-sky-700">
+                    Đang đối chiếu giá bán &amp; tỷ lệ KM hiện hành từ kho dữ liệu...
+                  </p>
+                )}
+              </div>
+
+              {latestProposalByExpiryId.get(promoModalItem.id)?.status === 'pending' && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-800">
+                  Mã này hiện đã có đề xuất CTKM đang chờ duyệt (KM{' '}
+                  <strong>{latestProposalByExpiryId.get(promoModalItem.id)?.newDiscountRate}%</strong>
+                  ). Bạn vẫn có thể gửi đề xuất mới nếu muốn bổ sung/điều chỉnh.
+                </div>
+              )}
+
+              {/* Parallel promo checkbox */}
+              <label className="inline-flex items-center gap-2.5 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100/80 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={promoForm.isParallelPromo}
+                  onChange={(e) =>
+                    setPromoForm((prev) => ({
+                      ...prev,
+                      isParallelPromo: e.target.checked,
+                    }))
+                  }
+                  className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+                />
+                <Sparkles className="h-4 w-4 text-sky-600 shrink-0" />
+                <span className="text-xs font-semibold text-slate-800">
+                  Chế độ CTKM song song (thêm ký tự{' '}
+                  <span className="font-mono text-sky-700">(B)</span> vào cuối tên hàng)
+                </span>
+              </label>
+
+              {/* Editable Fields: Số lượng, Tỷ lệ cũ, Tỷ lệ mới, Giá bán */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Số lượng *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={999999}
+                    required
+                    value={promoForm.quantity}
+                    onChange={(e) =>
+                      setPromoForm((prev) => ({
+                        ...prev,
+                        quantity: Math.max(1, Math.round(Number(e.target.value) || 1)),
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tỷ lệ cũ (%)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.5"
+                    value={promoForm.oldDiscountRate}
+                    onChange={(e) =>
+                      setPromoForm((prev) => ({
+                        ...prev,
+                        oldDiscountRate: Math.max(
+                          0,
+                          Math.min(100, Number(e.target.value) || 0)
+                        ),
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tỷ lệ mới (%) *
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.5"
+                    required
+                    value={promoForm.newDiscountRate}
+                    onChange={(e) =>
+                      setPromoForm((prev) => ({
+                        ...prev,
+                        newDiscountRate: Math.max(
+                          0,
+                          Math.min(100, Number(e.target.value) || 0)
+                        ),
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Giá bán (VNĐ)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={promoForm.regularPrice}
+                    onChange={(e) =>
+                      setPromoForm((prev) => ({
+                        ...prev,
+                        regularPrice: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+              </div>
+
+              {/* Live Calculated Price Preview */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-sky-50/70 border border-sky-200 rounded-xl p-3">
+                <div>
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Giá KM (sau {promoForm.newDiscountRate}%)
+                  </p>
+                  <p className="mt-0.5 text-sm font-bold text-sky-700 font-mono tabular-nums">
+                    {Math.round(promoPreviewTotals.promoPrice).toLocaleString('vi-VN')} đ
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Tổng giá bán
+                  </p>
+                  <p className="mt-0.5 text-sm font-bold text-slate-900 font-mono tabular-nums">
+                    {Math.round(promoPreviewTotals.totalRegularPrice).toLocaleString('vi-VN')} đ
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Tổng giá KM
+                  </p>
+                  <p className="mt-0.5 text-sm font-bold text-sky-800 font-mono tabular-nums">
+                    {Math.round(promoPreviewTotals.totalPromoPrice).toLocaleString('vi-VN')} đ
+                  </p>
+                </div>
+              </div>
+
+              {/* Lý do chạy CTKM */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Lý do chạy CTKM *
+                </label>
+                <textarea
+                  required
+                  rows={2}
+                  maxLength={500}
+                  value={promoForm.reason}
+                  onChange={(e) =>
+                    setPromoForm((prev) => ({ ...prev, reason: e.target.value }))
+                  }
+                  placeholder="Ví dụ: Hàng cận date cần đẩy bán nhanh..."
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                />
+              </div>
+
+              <p className="text-[11px] text-slate-500">
+                Ghi chú tự động trên dòng HSD sau khi gửi:{' '}
+                <span className="font-medium text-slate-700">
+                  Đã đề xuất CTKM (Tỷ lệ KM {promoForm.newDiscountRate}% - Chờ duyệt)
+                </span>
+              </p>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={promoSaving}
+                onClick={closePromoModal}
+                className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={promoSaving}
+                className="min-h-[40px] px-5 py-2 rounded-lg bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+              >
+                {promoSaving ? 'Đang gửi...' : 'Gửi đề xuất CTKM'}
               </button>
             </div>
           </form>

@@ -35,6 +35,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ClipboardList,
   Clock,
   Database,
   HardDrive,
@@ -195,6 +196,11 @@ const PromotionsTab = lazy(() =>
     default: m.PromotionsTab,
   }))
 );
+const PromoProposalsTab = lazy(() =>
+  import('./components/goods/PromoProposalsTab').then((m) => ({
+    default: m.PromoProposalsTab,
+  }))
+);
 const SupabasePanel = lazy(() =>
   import('./components/SupabasePanel').then((m) => ({ default: m.SupabasePanel }))
 );
@@ -325,6 +331,7 @@ function buildEffectivePermissions(
           expiry: false,
           returns: false,
           promotions: false,
+          promoProposals: false,
           supabase: false,
           monitoring: false,
           storage: false,
@@ -350,6 +357,7 @@ function buildEffectivePermissions(
     expiry: active && resolvedModules.expiry,
     returns: active && resolvedModules.returns,
     promotions: active && resolvedModules.promotions,
+    promoProposals: active && resolvedModules.promoProposals,
     supabase: active && resolvedModules.supabase,
     monitoring: active && resolvedModules.monitoring,
     storage: active && resolvedModules.storage,
@@ -395,6 +403,7 @@ const TAB_ICONS: Record<AppTab, typeof LayoutDashboard> = {
   expiry: CalendarClock,
   returns: RotateCcw,
   promotions: Tag,
+  promoProposals: ClipboardList,
   supabase: Database,
   monitoring: Activity,
   storage: HardDrive,
@@ -443,6 +452,10 @@ const TAB_META: Record<AppTab, { title: string; subtitle: string }> = {
   promotions: {
     title: 'Chương trình khuyến mãi',
     subtitle: 'Theo dõi hàng cận date giảm giá, tính tự động giá KM và xuất tem/báo cáo',
+  },
+  promoProposals: {
+    title: 'Đề xuất CTKM',
+    subtitle: 'Lập bảng đề xuất khuyến mãi từ danh mục hàng, CTKM song song (B) và xuất Excel chính thức',
   },
   supabase: {
     title: 'Quản lý Supabase',
@@ -646,6 +659,7 @@ function MainApp() {
       expiry: false,
       returns: false,
       promotions: false,
+      promoProposals: false,
       supabase: false,
       monitoring: false,
       storage: false,
@@ -1010,6 +1024,7 @@ function MainApp() {
           expiry: false,
           returns: false,
           promotions: false,
+          promoProposals: false,
           supabase: false,
           monitoring: false,
           storage: false,
@@ -3609,6 +3624,29 @@ function MainApp() {
                 onNotify={notify}
                 onLogActivity={(action, targetId, summary) => {
                   void recordActivity('promotions', action, targetId, summary);
+                }}
+              />
+            )}
+
+            {activeTab === 'promoProposals' && canSeeTab('promoProposals') && (
+              <PromoProposalsTab
+                client={activeSupabaseClient}
+                user={currentUser}
+                authorizedMembers={authorizedMembers}
+                canApprove={
+                  permissions.role === 'store_manager' ||
+                  permissions.role === 'supervisor' ||
+                  permissions.role === 'shift_lead'
+                }
+                canDeleteAny={
+                  permissions.role === 'store_manager' ||
+                  permissions.role === 'supervisor'
+                }
+                canExportExcel={permissions.allowExport}
+                defaultPageSize={uiPrefs.defaultPageSize}
+                onNotify={notify}
+                onLogActivity={(action, targetId, summary) => {
+                  void recordActivity('promoProposals', action, targetId, summary);
                 }}
               />
             )}

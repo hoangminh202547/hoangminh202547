@@ -9,6 +9,7 @@ export type AppTab =
   | 'expiry'
   | 'returns'
   | 'promotions'
+  | 'promoProposals'
   | 'supabase'
   | 'monitoring'
   | 'storage'
@@ -85,6 +86,7 @@ export interface ModuleAccessFlags {
   expiry: boolean;
   returns: boolean;
   promotions: boolean;
+  promoProposals: boolean;
   supabase: boolean;
   monitoring: boolean;
   storage: boolean;
@@ -458,6 +460,39 @@ export interface PromotionItem {
   updatedAt: string | null;
 }
 
+export type PromoProposalStatus = 'pending' | 'approved' | 'rejected';
+
+export interface PromoProposalItem {
+  id: string;
+  proposalDate: string; // YYYY-MM-DD
+  staffUid: string;
+  staffEmail: string;
+  staffShortName: string;
+  productCode: string;
+  barcode: string;
+  productName: string;
+  isParallelPromo: boolean;
+  unit: string;
+  quantity: number;
+  expDate: string; // YYYY-MM-DD
+  oldDiscountRate: number;
+  newDiscountRate: number;
+  regularPrice: number;
+  promoPrice: number;
+  totalRegularPrice: number;
+  totalPromoPrice: number;
+  reason: string;
+  status: PromoProposalStatus;
+  sourceExpiryId: string | null;
+  approvedBy: string;
+  approvedAt: string | null;
+  memberUids: string[];
+  createdBy: string;
+  updatedBy: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
 export interface StorageFileEntry {
   id: string;
   bucket: string;
@@ -481,6 +516,7 @@ export type ActivityModule =
   | 'expiry'
   | 'returns'
   | 'promotions'
+  | 'promoProposals'
   | 'storage'
   | 'access'
   | 'system'

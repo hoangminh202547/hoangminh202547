@@ -3119,6 +3119,77 @@ export async function upsertExpiryItem(
   return {};
 }
 
+export async function updateExpiryPromoNoteById(
+  client: SupabaseClient,
+  expiryId: string,
+  nextNoteBuilder: (currentNote: string) => string,
+  actorEmail: string
+): Promise<{ nextNote?: string; error?: string }> {
+  const cleanId = expiryId.trim();
+  if (!cleanId) return {};
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) return { error: authCheck.error };
+
+  recordClientDbOp();
+  const { data: existing, error: readErr } = await client
+    .from('expiry_tracking')
+    .select('id,note')
+    .eq('id', cleanId)
+    .maybeSingle();
+
+  if (readErr) {
+    return {
+      error: formatSupabaseReadError(readErr.message, 'cập nhật ghi chú HSD'),
+    };
+  }
+  if (!existing) {
+    return {};
+  }
+
+  const nextNote = nextNoteBuilder(String(existing.note || ''));
+  recordClientDbOp();
+  const { error: writeErr } = await client
+    .from('expiry_tracking')
+    .update({
+      note: nextNote,
+      updated_by: authCheck.email || normalizeEmail(actorEmail),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', cleanId);
+
+  if (writeErr) {
+    return {
+      error: formatSupabaseWriteError(
+        writeErr.message,
+        'expiry_tracking',
+        'Không thể cập nhật ghi chú đề xuất CTKM cho dòng HSD.'
+      ),
+    };
+  }
+  appCache.invalidatePrefix('overview:');
+  return { nextNote };
+}
+
+export async function lookupActivePromotionRateByCode(
+  client: SupabaseClient,
+  productCode: string
+): Promise<number | null> {
+  const cleanCode = productCode.trim();
+  if (!cleanCode) return null;
+  recordClientDbOp();
+  const { data, error } = await client
+    .from('promotions')
+    .select('discount_rate,status')
+    .ilike('product_code', cleanCode)
+    .order('updated_at', { ascending: false })
+    .limit(5);
+
+  if (error || !data || data.length === 0) return null;
+  const active = data.find((r) => String(r.status || 'active') === 'active') || data[0];
+  const rate = Number(active.discount_rate);
+  return Number.isFinite(rate) ? Math.max(0, Math.min(100, rate)) : null;
+}
+
 export async function batchUpsertExpiryItems(
   client: SupabaseClient,
   items: Array<Omit<ExpiryTrackingItem, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }>

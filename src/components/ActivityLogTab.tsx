@@ -24,6 +24,7 @@ const MODULE_LABELS: Record<ActivityModule, string> = {
   expiry: 'Kiểm soát HSD',
   returns: 'Đổi trả hàng',
   promotions: 'Khuyến mãi',
+  promoProposals: 'Đề xuất CTKM',
   storage: 'Quản lý Storage',
   access: 'Phân quyền',
   export: 'Xuất dữ liệu',
@@ -99,9 +100,14 @@ export function ActivityLogTab({ logs, loading }: ActivityLogTabProps) {
           <p className="mt-1 text-2xl font-bold text-emerald-600 tabular-nums">
             {
               recentLogs.filter((l) =>
-                ['barcode', 'warehouse', 'expiry', 'returns', 'promotions'].includes(
-                  l.module
-                )
+                [
+                  'barcode',
+                  'warehouse',
+                  'expiry',
+                  'returns',
+                  'promotions',
+                  'promoProposals',
+                ].includes(l.module)
               ).length
             }
           </p>

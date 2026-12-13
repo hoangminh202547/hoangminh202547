@@ -50,3 +50,80 @@ export function parsePromotionDiscountRate(rawCell: unknown): number {
   if (!Number.isFinite(num)) return 0;
   return Math.max(0, Math.min(100, num));
 }
+
+export function calcProposalPromoPrice(
+  regularPrice: number,
+  newDiscountRate: number
+): number {
+  const basePrice = Math.max(0, Number(regularPrice) || 0);
+  const rate = Math.max(0, Math.min(100, Number(newDiscountRate) || 0));
+  return Math.round(basePrice - basePrice * (rate / 100));
+}
+
+export function calcProposalLineTotals(
+  quantity: number,
+  regularPrice: number,
+  newDiscountRate: number
+): {
+  promoPrice: number;
+  totalRegularPrice: number;
+  totalPromoPrice: number;
+} {
+  const qty = Math.max(0, Math.round(Number(quantity) || 0));
+  const base = Math.max(0, Math.round(Number(regularPrice) || 0));
+  const promoPrice = calcProposalPromoPrice(base, newDiscountRate);
+  return {
+    promoPrice,
+    totalRegularPrice: qty * base,
+    totalPromoPrice: qty * promoPrice,
+  };
+}
+
+export function stripTrailingBadgeB(rawName: string): string {
+  return String(rawName || '')
+    .trim()
+    .replace(/\s*\(B\)\s*$/i, '')
+    .trim();
+}
+
+export function formatProposalProductName(
+  productName: string,
+  isParallelPromo: boolean
+): string {
+  const clean = stripTrailingBadgeB(productName);
+  if (!clean) return '';
+  return isParallelPromo ? `${clean} (B)` : clean;
+}
+
+export function buildExpiryPromoNoteTag(
+  newDiscountRate: number,
+  status: 'pending' | 'approved' | 'rejected'
+): string {
+  const rate = Math.max(0, Math.min(100, Number(newDiscountRate) || 0));
+  if (status === 'approved') {
+    return `Đã đề xuất CTKM (Tỷ lệ KM ${rate}% - Đã duyệt)`;
+  }
+  if (status === 'rejected') {
+    return `Đề xuất CTKM (Tỷ lệ KM ${rate}% - Từ chối)`;
+  }
+  return `Đã đề xuất CTKM (Tỷ lệ KM ${rate}% - Chờ duyệt)`;
+}
+
+export function mergeExpiryPromoNote(
+  existingNote: string | null | undefined,
+  newDiscountRate: number,
+  status: 'pending' | 'approved' | 'rejected'
+): string {
+  const tag = buildExpiryPromoNoteTag(newDiscountRate, status);
+  const raw = String(existingNote || '').trim();
+  const stripped = raw
+    .replace(
+      /(?:\s*·\s*)?(?:Đã đề xuất CTKM|Đề xuất CTKM)\s*\([^)]*\)/gi,
+      ''
+    )
+    .replace(/^\s*·\s*|\s*·\s*$/g, '')
+    .trim();
+  return stripped ? `${stripped} · ${tag}` : tag;
+}
+
+

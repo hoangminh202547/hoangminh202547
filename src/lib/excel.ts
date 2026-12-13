@@ -8,7 +8,10 @@ import {
   extractNoticeMonthsFromPolicy,
   extractShortStaffName,
 } from './permissions';
-import { isBuyOneGetOneRate } from './promoUtils';
+import {
+  formatProposalProductName,
+  isBuyOneGetOneRate,
+} from './promoUtils';
 import { formatViDate, formatYmd } from './scheduleMeta';
 import { createSignedMediaUrl } from './supabaseOps';
 import type {
@@ -17,6 +20,7 @@ import type {
   BarcodeScan,
   CustomerFeedback,
   ExpiryTrackingItem,
+  PromoProposalItem,
   PromotionItem,
   ReturnRecordItem,
   ScheduleStatus,
@@ -931,3 +935,221 @@ export async function exportPromotionsToExcel(
   );
   return fileName;
 }
+
+// ============================================================================
+// Promo Proposals (Đề xuất CTKM): Official ExcelJS Export
+// ============================================================================
+export async function exportPromoProposalsToExcel(
+  items: PromoProposalItem[],
+  periodLabel = 'Tất cả'
+): Promise<string> {
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'Vận Hành TPCN';
+  workbook.created = new Date();
+
+  const sheet = workbook.addWorksheet('Đề xuất CTKM', {
+    views: [{ state: 'frozen', ySplit: 4 }],
+    pageSetup: {
+      paperSize: 9, // A4
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0,
+    },
+  });
+
+  sheet.columns = [
+    { key: 'stt', width: 6 },
+    { key: 'nv', width: 13 },
+    { key: 'productCode', width: 15 },
+    { key: 'barcode', width: 17 },
+    { key: 'productName', width: 34 },
+    { key: 'unit', width: 9 },
+    { key: 'quantity', width: 11 },
+    { key: 'expDate', width: 14 },
+    { key: 'oldRate', width: 11 },
+    { key: 'newRate', width: 11 },
+    { key: 'regularPrice', width: 14 },
+    { key: 'promoPrice', width: 14 },
+    { key: 'totalRegularPrice', width: 16 },
+    { key: 'totalPromoPrice', width: 16 },
+    { key: 'reason', width: 32 },
+  ];
+
+  // Title banner
+  sheet.mergeCells('A1:O1');
+  const titleCell = sheet.getCell('A1');
+  titleCell.value = 'BẢNG ĐỀ XUẤT CHƯƠNG TRÌNH KHUYẾN MÃI (CTKM)';
+  titleCell.font = { name: 'Roboto', size: 14, bold: true, color: { argb: 'FF0F172A' } };
+  titleCell.alignment = { vertical: 'middle', horizontal: 'center' };
+  sheet.getRow(1).height = 28;
+
+  // Subtitle metadata
+  sheet.mergeCells('A2:O2');
+  const subCell = sheet.getCell('A2');
+  subCell.value = `Thời gian lọc: ${periodLabel}   |   Ngày xuất: ${formatViDate(formatYmd(new Date()))}   |   Số dòng: ${items.length}`;
+  subCell.font = { name: 'Roboto', size: 10, italic: true, color: { argb: 'FF475569' } };
+  subCell.alignment = { vertical: 'middle', horizontal: 'center' };
+  sheet.getRow(2).height = 20;
+
+  sheet.getRow(3).height = 8;
+
+  const headers = [
+    'STT',
+    'NV',
+    'Mã hàng',
+    'Mã vạch',
+    'Tên hàng',
+    'ĐVT',
+    'Số lượng',
+    'Hạn sử dụng',
+    'Tỷ lệ cũ',
+    'Tỷ lệ mới',
+    'Giá bán',
+    'Giá KM',
+    'Tổng giá bán',
+    'Tổng giá KM',
+    'Lý do chạy CTKM',
+  ];
+
+  const headerRow = sheet.getRow(4);
+  headerRow.values = headers;
+  headerRow.height = 30;
+  headerRow.eachCell((cell) => {
+    cell.font = { name: 'Roboto', size: 10.5, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = {
+      type: 'pattern',
+      pattern: 'solid',
+      fgColor: { argb: 'FF0369A1' },
+    };
+    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+    cell.border = {
+      top: { style: 'thin', color: { argb: 'FF0284C7' } },
+      left: { style: 'thin', color: { argb: 'FF0284C7' } },
+      bottom: { style: 'thin', color: { argb: 'FF0284C7' } },
+      right: { style: 'thin', color: { argb: 'FF0284C7' } },
+    };
+  });
+
+  let sumQty = 0;
+  let sumTotalRegular = 0;
+  let sumTotalPromo = 0;
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const displayName = formatProposalProductName(
+      item.productName,
+      item.isParallelPromo
+    );
+    const shortStaff = extractShortStaffName(item.staffShortName, item.staffEmail);
+
+    sumQty += item.quantity;
+    sumTotalRegular += item.totalRegularPrice;
+    sumTotalPromo += item.totalPromoPrice;
+
+    const row = sheet.addRow({
+      stt: i + 1,
+      nv: shortStaff,
+      productCode: item.productCode,
+      barcode: item.barcode || '',
+      productName: displayName,
+      unit: item.unit,
+      quantity: item.quantity,
+      expDate: item.expDate ? formatViDate(item.expDate) : '',
+      oldRate: (Number(item.oldDiscountRate) || 0) / 100,
+      newRate: (Number(item.newDiscountRate) || 0) / 100,
+      regularPrice: item.regularPrice,
+      promoPrice: item.promoPrice,
+      totalRegularPrice: item.totalRegularPrice,
+      totalPromoPrice: item.totalPromoPrice,
+      reason: item.reason,
+    });
+
+    const nameLines = Math.max(1, Math.ceil(displayName.length / 30));
+    const reasonLines = Math.max(1, Math.ceil((item.reason || '').length / 28));
+    row.height = Math.max(24, Math.max(nameLines, reasonLines) * 16 + 8);
+
+    row.eachCell((cell, colNumber) => {
+      cell.font = { name: 'Roboto', size: 10.5, color: { argb: 'FF0F172A' } };
+      let horizontal: 'center' | 'left' | 'right' = 'left';
+      if ([1, 2, 3, 4, 6, 8].includes(colNumber)) horizontal = 'center';
+      if ([7, 9, 10, 11, 12, 13, 14].includes(colNumber)) horizontal = 'right';
+
+      cell.alignment = { vertical: 'middle', horizontal, wrapText: true };
+      if (colNumber === 7 || colNumber >= 11 && colNumber <= 14) {
+        cell.numFmt = '#,##0';
+      } else if (colNumber === 9 || colNumber === 10) {
+        cell.numFmt = '0.##%';
+      }
+
+      cell.border = {
+        top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      };
+
+      if (i % 2 === 1) {
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FFF8FAFC' },
+        };
+      }
+    });
+  }
+
+  // Summary Total Footer Row
+  const totalRow = sheet.addRow({
+    stt: '',
+    nv: '',
+    productCode: '',
+    barcode: '',
+    productName: 'TỔNG CỘNG',
+    unit: '',
+    quantity: sumQty,
+    expDate: '',
+    oldRate: '',
+    newRate: '',
+    regularPrice: '',
+    promoPrice: '',
+    totalRegularPrice: sumTotalRegular,
+    totalPromoPrice: sumTotalPromo,
+    reason: '',
+  });
+  totalRow.height = 26;
+  totalRow.eachCell((cell, colNumber) => {
+    cell.font = { name: 'Roboto', size: 10.5, bold: true, color: { argb: 'FF0F172A' } };
+    cell.fill = {
+      type: 'pattern',
+      pattern: 'solid',
+      fgColor: { argb: 'FFE0F2FE' },
+    };
+    cell.alignment = {
+      vertical: 'middle',
+      horizontal: [7, 13, 14].includes(colNumber)
+        ? 'right'
+        : colNumber === 5
+          ? 'left'
+          : 'center',
+    };
+    if ([7, 13, 14].includes(colNumber)) {
+      cell.numFmt = '#,##0';
+    }
+    cell.border = {
+      top: { style: 'medium', color: { argb: 'FF0369A1' } },
+      left: { style: 'thin', color: { argb: 'FF94A3B8' } },
+      bottom: { style: 'medium', color: { argb: 'FF0369A1' } },
+      right: { style: 'thin', color: { argb: 'FF94A3B8' } },
+    };
+  });
+
+  const fileName = `de-xuat-ctkm-chinh-thuc-${formatYmd(new Date())}.xlsx`;
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  triggerBlobDownload(blob, fileName);
+  return fileName;
+}
+
