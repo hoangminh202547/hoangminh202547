@@ -710,7 +710,7 @@
     },
     "ScheduleWheelSpin": {
       "title": "ScheduleWheelSpin",
-      "description": "Immutable spin outcome linking a staff spin on a date to an official workSchedules entry or lucky prize.",
+      "description": "Immutable spin outcome recording a staff spin result and staff info on a date.",
       "type": "object",
       "properties": {
         "date": {
@@ -748,7 +748,7 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Created official workSchedules document ID (or deterministic lucky reward ID for may_man)."
+          "description": "Deterministic spin outcome reference ID (wheel_{date}_{uid} or lucky_{date}_{uid})."
         },
         "createdBy": {
           "type": "string",
@@ -997,7 +997,7 @@
     },
     "/scheduleWheelSpins/{spinId}": {
       "schema": { "$ref": "#/entities/ScheduleWheelSpin" },
-      "description": "Immutable spin records linked atomically to official work schedules."
+      "description": "Immutable spin records saving spin results and staff info per date without syncing to workSchedules."
     },
     "/promoProposals/{proposalId}": {
       "schema": { "$ref": "#/entities/PromoProposal" },

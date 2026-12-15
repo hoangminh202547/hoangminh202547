@@ -1881,7 +1881,6 @@ export function WorkScheduleTab({
         wheelSettings={wheelSettings}
         wheelPools={wheelPools}
         wheelSpins={syncedWheelSpins}
-        officialSchedules={syncedOfficialSchedules}
         firestoreAccessIssue={
           hasEmailMismatch
             ? `Tài khoản Google (${firebaseUser.email}) khác với tài khoản ứng dụng (${currentUser.email}).`
@@ -1892,10 +1891,6 @@ export function WorkScheduleTab({
         onSyncFirestoreAccess={onSyncFirestoreAccess}
         syncingFirestoreAccess={syncingFirestoreAccess}
         onReconnectGoogle={hasEmailMismatch ? handleConnectGoogleAuth : undefined}
-        onNavigateToWeek={(dateYmd) => {
-          setWeekAnchor(getMondayOfWeek(dateYmd));
-          setSubTab('matrix');
-        }}
         onNotify={onNotify}
         onScheduleActivity={onScheduleActivity}
       />

@@ -783,13 +783,6 @@ service cloud.firestore {
       allow get: if isValidId(scheduleId) && isAuthorizedUser() && (
         isScheduleEditor()
         || (
-          resource == null
-          && scheduleId.size() > 17
-          && scheduleId[0:6] == 'wheel_'
-          && isValidYmdId(scheduleId[6:16])
-          && scheduleId[16:scheduleId.size()] == '_' + request.auth.uid
-        )
-        || (
           resource != null && (
             existing().isPublished == true
             || existing().staffUid == request.auth.uid
@@ -803,25 +796,13 @@ service cloud.firestore {
         || request.auth.uid in existing().memberUids
         || isScheduleEditor()
       );
-      allow create: if isValidId(scheduleId)
+      allow create: if isScheduleEditor() && isValidId(scheduleId)
         && isValidOfficialWorkSchedule(incoming())
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
         && (
-          (isScheduleEditor()
-            && (
-              incoming().sourceRegId == null
-              || existsAfter(/databases/$(database)/documents/shiftRegistrations/$(incoming().sourceRegId))
-            )) ||
-          (canUseSchedule()
-            && scheduleId == 'wheel_' + incoming().date + '_' + request.auth.uid
-            && incoming().staffUid == request.auth.uid
-            && incoming().isPublished == true
-            && incoming().isTrucDam == false
-            && incoming().sourceRegId == null
-            && existsAfter(/databases/$(database)/documents/scheduleWheelSpins/$(incoming().date + '__' + request.auth.uid))
-            && getAfter(/databases/$(database)/documents/scheduleWheelSpins/$(incoming().date + '__' + request.auth.uid)).data.shiftType == incoming().shiftType
-            && getAfter(/databases/$(database)/documents/scheduleWheelSpins/$(incoming().date + '__' + request.auth.uid)).data.date == incoming().date)
+          incoming().sourceRegId == null
+          || existsAfter(/databases/$(database)/documents/shiftRegistrations/$(incoming().sourceRegId))
         );
       allow update: if isScheduleEditor() && isValidId(scheduleId)
         && isValidOfficialWorkSchedule(incoming())
@@ -923,14 +904,7 @@ service cloud.firestore {
         && incoming().staffUid == request.auth.uid
         && incoming().createdBy == request.auth.uid
         && isWheelSpinEnabled()
-        && isWheelSpinPoolSlotClaimed(incoming().date, incoming().shiftType)
-        && (
-          incoming().shiftType == 'may_man' ||
-          (
-            existsAfter(/databases/$(database)/documents/workSchedules/$(incoming().scheduleId))
-            && getAfter(/databases/$(database)/documents/workSchedules/$(incoming().scheduleId)).data.shiftType == incoming().shiftType
-          )
-        );
+        && isWheelSpinPoolSlotClaimed(incoming().date, incoming().shiftType);
       allow update: if false;
       allow delete: if isScheduleAdmin() && isValidId(spinId);
     }

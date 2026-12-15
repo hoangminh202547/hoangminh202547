@@ -36,7 +36,6 @@ import {
   type WeekDayInfo,
 } from '../../lib/scheduleMeta';
 import type {
-  OfficialWorkSchedule,
   ScheduleWheelPool,
   ScheduleWheelSettings,
   ScheduleWheelShiftCode,
@@ -57,14 +56,12 @@ interface ShiftWheelModalProps {
   wheelSettings: ScheduleWheelSettings | null;
   wheelPools: ScheduleWheelPool[];
   wheelSpins: ScheduleWheelSpin[];
-  officialSchedules: OfficialWorkSchedule[];
   firestoreAccessIssue: string | null;
   onRecheckFirestoreAccess?: () => Promise<void>;
   recheckingFirestoreAccess?: boolean;
   onSyncFirestoreAccess?: () => Promise<void> | void;
   syncingFirestoreAccess?: boolean;
   onReconnectGoogle?: () => Promise<void>;
-  onNavigateToWeek?: (dateYmd: string) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
   onScheduleActivity?: (
     action: 'create' | 'update' | 'delete' | 'approve' | 'export',
@@ -207,14 +204,12 @@ export function ShiftWheelModal({
   wheelSettings,
   wheelPools,
   wheelSpins,
-  officialSchedules,
   firestoreAccessIssue,
   onRecheckFirestoreAccess,
   recheckingFirestoreAccess = false,
   onSyncFirestoreAccess,
   syncingFirestoreAccess = false,
   onReconnectGoogle,
-  onNavigateToWeek,
   onNotify,
   onScheduleActivity,
 }: ShiftWheelModalProps) {
@@ -439,51 +434,41 @@ export function ShiftWheelModal({
     );
   }, [dateSpins, currentFirebaseUid, canonicalSelfUid]);
 
-  const myExistingOfficialOnDate = useMemo(() => {
-    return (
-      officialSchedules.find(
-        (s) =>
-          s.date === selectedDate &&
-          (s.staffUid === currentFirebaseUid ||
-            (canonicalSelfUid && s.staffUid === canonicalSelfUid))
-      ) || null
-    );
-  }, [officialSchedules, selectedDate, currentFirebaseUid, canonicalSelfUid]);
-
   const liveSlices = useMemo(() => {
     if (!selectedPool) return [];
-    return buildWheelSlices(selectedPool.slots, false);
+    const remainingSlices = buildWheelSlices(selectedPool.slots, false);
+    if (remainingSlices.length > 0) return remainingSlices;
+    return buildWheelSlices(selectedPool.slots, true);
   }, [selectedPool]);
 
   const displaySlices = frozenSlices ?? liveSlices;
 
   const totalRemainingForDate = useMemo(() => {
     if (!selectedPool) return 0;
-    return WHEEL_SHIFT_ORDER.reduce((sum, code) => {
-      const s = selectedPool.slots[code];
-      return sum + (s.enabled ? s.remaining : 0);
-    }, 0);
+    return WHEEL_SHIFT_ORDER.reduce(
+      (sum, code) =>
+        sum + (selectedPool.slots[code].enabled ? selectedPool.slots[code].remaining : 0),
+      0
+    );
   }, [selectedPool]);
 
   const totalConfiguredForDate = useMemo(() => {
     if (!selectedPool) return 0;
-    return WHEEL_SHIFT_ORDER.reduce((sum, code) => {
-      const s = selectedPool.slots[code];
-      return sum + (s.enabled ? s.total : 0);
-    }, 0);
+    return WHEEL_SHIFT_ORDER.reduce(
+      (sum, code) =>
+        sum + (selectedPool.slots[code].enabled ? selectedPool.slots[code].total : 0),
+      0
+    );
   }, [selectedPool]);
+
+  const isCustomMode = configPresetId === 'custom';
 
   const configTotalCount = useMemo(() => {
     return WHEEL_SHIFT_ORDER.reduce((sum, code) => {
-      const s = configSlots[code];
-      return sum + (s.enabled ? Math.max(0, s.total) : 0);
+      if (code === 'may_man' && !isCustomMode) return sum;
+      return sum + (configSlots[code].enabled ? configSlots[code].total : 0);
     }, 0);
-  }, [configSlots]);
-
-  const isCustomMode =
-    configPresetId === 'custom' ||
-    configSlots.may_man.enabled ||
-    configModeLabel.trim().toLowerCase().includes('tùy chỉnh');
+  }, [configSlots, isCustomMode]);
 
   const canPerformSpin = Boolean(
     canSpin &&
@@ -491,7 +476,6 @@ export function ShiftWheelModal({
       selectedPool &&
       selectedPool.isActiveForSpin &&
       !mySpinForDate &&
-      !myExistingOfficialOnDate &&
       !selectedPool.spunUids.includes(currentFirebaseUid) &&
       totalRemainingForDate > 0 &&
       !firestoreAccessIssue &&
@@ -701,14 +685,14 @@ export function ShiftWheelModal({
         const meta = getWheelSlotMeta(result.wonShift);
         onScheduleActivity?.(
           'create',
-          result.scheduleId,
+          result.spinId,
           `Quay vòng quay ngày ${formatViDate(selectedDate)} trúng ${meta.label}`
         );
         onNotify(
           'success',
           result.wonShift === 'may_man'
             ? `Chúc mừng! Bạn quay trúng phần thưởng "${meta.label}" ngày ${formatViDate(selectedDate)}!`
-            : `Quay trúng "${meta.label}" ngày ${formatViDate(selectedDate)} — đã ghi nhận vào Lịch tuần chính thức.`
+            : `Quay trúng "${meta.label}" ngày ${formatViDate(selectedDate)} — đã lưu kết quả và thông tin nhân sự quay.`
         );
       };
 
@@ -763,7 +747,7 @@ export function ShiftWheelModal({
                 Vòng quay xếp lịch làm việc
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
-                Chọn ngày quay theo chế độ đã cài sẵn — kết quả được ghi thẳng vào Lịch tuần chính thức.
+                Chọn ngày quay theo chế độ đã cài sẵn — chỉ lưu kết quả và thông tin nhân sự quay, không tự động đưa sang lịch làm việc.
               </p>
             </div>
           </div>
@@ -1210,30 +1194,8 @@ export function ShiftWheelModal({
                         </div>
                         <p className="text-xs text-emerald-800">
                           {displayedResult === 'may_man'
-                            ? 'Bạn đã quay trúng ô May mắn! Kết quả đã được lưu vào lịch sử quay thưởng.'
-                            : 'Ca làm việc đã được cập nhật tự động vào bảng Tổng hợp & Lịch tuần chính thức.'}
-                        </p>
-                        {displayedResult !== 'may_man' && onNavigateToWeek && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onNavigateToWeek(selectedDate);
-                              onClose();
-                            }}
-                            className="min-h-[34px] px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 whitespace-nowrap"
-                          >
-                            Xem trên Lịch tuần chính thức
-                          </button>
-                        )}
-                      </div>
-                    ) : myExistingOfficialOnDate && !spinning ? (
-                      <div className="w-full bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-900 space-y-1 text-center">
-                        <p className="font-bold">
-                          Bạn đã có lịch ngày {formatViDate(selectedDate)}:{' '}
-                          {getShiftMeta(myExistingOfficialOnDate.shiftType).label}
-                        </p>
-                        <p className="text-amber-800">
-                          Không cần quay thêm cho ngày đã được xếp lịch chính thức.
+                            ? 'Bạn đã quay trúng ô May mắn! Kết quả và thông tin nhân sự đã được lưu vào danh sách kết quả quay.'
+                            : 'Kết quả quay và thông tin nhân sự đã được lưu lại trong danh sách Kết quả quay.'}
                         </p>
                       </div>
                     ) : (
@@ -1452,6 +1414,11 @@ export function ShiftWheelModal({
                                 <div className="min-w-0">
                                   <p className="font-semibold text-slate-900 truncate">
                                     {sp.staffName}
+                                    {sp.department && (
+                                      <span className="ml-1.5 font-normal text-slate-500">
+                                        · {sp.department}
+                                      </span>
+                                    )}
                                   </p>
                                   <p className="text-[11px] text-slate-500 inline-flex items-center gap-1 mt-0.5">
                                     <Clock className="h-3 w-3" />
@@ -1490,7 +1457,7 @@ export function ShiftWheelModal({
                                         type="button"
                                         onClick={() => setConfirmResetSpinId(sp.id)}
                                         className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50"
-                                        title="Đặt lại lượt quay & xóa ca vòng quay"
+                                        title="Đặt lại lượt quay này"
                                       >
                                         <RotateCcw className="h-3.5 w-3.5" />
                                       </button>
@@ -1712,7 +1679,7 @@ export function ShiftWheelModal({
                               </div>
                               <p className="text-[11px] text-slate-500 tabular-nums">
                                 {isLuckyCard
-                                  ? 'Ô phần thưởng đặc biệt (lưu lịch sử quay, không ghi ca vào lịch tuần)'
+                                  ? 'Ô phần thưởng đặc biệt (lưu kết quả quay thưởng)'
                                   : meta.subLabel}
                               </p>
                             </div>

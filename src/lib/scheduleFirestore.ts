@@ -1097,10 +1097,8 @@ export async function spinScheduleWheelTransaction(params: {
   date: string;
   staffName: string;
   department: string;
-  memberUids?: string[];
 }): Promise<{
   wonShift: ScheduleWheelShiftCode;
-  scheduleId: string;
   spinId: string;
 }> {
   const uid = auth.currentUser?.uid;
@@ -1117,11 +1115,9 @@ export async function spinScheduleWheelTransaction(params: {
   const settingsRef = doc(db, 'scheduleConfigs', 'wheel_settings');
   const poolRef = doc(db, 'scheduleWheelPools', params.date);
   const spinRef = doc(db, 'scheduleWheelSpins', spinId);
-  const schedRef = doc(db, 'workSchedules', officialScheduleId);
 
   const safeName = (params.staffName.trim() || 'Nhân viên').slice(0, 120);
   const safeDept = (params.department.trim() || 'Nhân viên').slice(0, 120);
-  const members = buildMemberUids(uid, params.memberUids);
 
   try {
     return await runTransaction(db, async (tx) => {
@@ -1129,7 +1125,6 @@ export async function spinScheduleWheelTransaction(params: {
       const settingsSnap = await tx.get(settingsRef);
       const poolSnap = await tx.get(poolRef);
       const spinSnap = await tx.get(spinRef);
-      const schedSnap = await tx.get(schedRef);
 
       if (!settingsSnap.exists() || settingsSnap.data()?.enabled !== true) {
         throw new Error('Vòng quay xếp lịch hiện đang tạm tắt bởi Quản trị viên.');
@@ -1151,9 +1146,6 @@ export async function spinScheduleWheelTransaction(params: {
       }
       if (pool.spunUids.includes(uid) || spinSnap.exists()) {
         throw new Error('Bạn đã hoàn tất lượt quay cho ngày này rồi.');
-      }
-      if (schedSnap.exists()) {
-        throw new Error('Ca làm việc từ vòng quay ngày này đã được ghi nhận.');
       }
 
       const candidates: Array<{ code: ScheduleWheelShiftCode; weight: number }> = [];
@@ -1218,28 +1210,7 @@ export async function spinScheduleWheelTransaction(params: {
         createdAt: serverTimestamp(),
       });
 
-      if (wonShift !== 'may_man') {
-        const meta = getShiftMeta(wonShift);
-        tx.set(schedRef, {
-          staffUid: uid,
-          staffName: safeName,
-          department: safeDept,
-          date: params.date,
-          shiftType: wonShift,
-          startTime: meta.isOffDay ? '00:00' : meta.startTime,
-          endTime: meta.isOffDay ? '00:00' : meta.endTime,
-          isPublished: true,
-          sourceRegId: null,
-          note: `Xếp lịch vòng quay (${pool.modeLabel})`.slice(0, 300),
-          isTrucDam: false,
-          memberUids: members,
-          createdBy: uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      return { wonShift, scheduleId: targetScheduleId, spinId };
+      return { wonShift, spinId };
     });
   } catch (error) {
     if (
