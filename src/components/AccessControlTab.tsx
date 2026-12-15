@@ -379,7 +379,7 @@ export function AccessControlTab({
                   : 'Đồng bộ quyền sang Firestore chưa hoàn tất'}
               </p>
               <p className="text-xs text-amber-800 leading-relaxed">
-                Nhân viên mới được cấp quyền sẽ <strong>chưa thể quay Vòng quay xếp lịch</strong> hoặc đăng ký Lịch làm việc cho đến khi Quản lý kết nối đúng Gmail và bấm <strong>Kết nối Google &amp; Đồng bộ</strong>.
+                Nhân viên mới được cấp quyền sẽ <strong>chưa thể đăng ký hoặc xem Lịch làm việc</strong> trên Firestore cho đến khi Quản lý kết nối đúng Gmail và bấm <strong>Kết nối Google &amp; Đồng bộ</strong>.
               </p>
             </div>
           </div>
@@ -839,7 +839,7 @@ export function AccessControlTab({
                 <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
                   <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
                   <span>
-                    Bạn chưa kết nối Google Auth: tài khoản mới lưu xong sẽ vào được app nhưng <strong>chưa quay được Vòng quay xếp lịch</strong> cho đến khi bạn bấm <strong>Kết nối Google &amp; Đồng bộ</strong>.
+                    Bạn chưa kết nối Google Auth: tài khoản mới lưu xong sẽ vào được app nhưng <strong>chưa sử dụng được Lịch làm việc trên Firestore</strong> cho đến khi bạn bấm <strong>Kết nối Google &amp; Đồng bộ</strong>.
                   </span>
                 </div>
               )}

@@ -12,7 +12,9 @@ export interface DirtyDozenCase {
     | 'work_schedules'
     | 'shiftRegistrations'
     | 'workSchedules'
-    | 'scheduleConfigs';
+    | 'scheduleConfigs'
+    | 'luckyWheelTopics'
+    | 'luckyWheelResults';
   operation: 'get' | 'list' | 'create' | 'update' | 'delete';
   auth: { uid: string; emailVerified: boolean; email: string } | null;
   docId?: string;
@@ -225,6 +227,22 @@ export const dirtyDozenPayloads: DirtyDozenCase[] = [
     docId: 'bad$id_'.repeat(30),
     auth: { uid: 'user_a', emailVerified: true, email: 'a@gmail.com' },
     payload: { staffUid: 'user_a' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-13-staff-delete-luckyWheelResult',
+    collection: 'luckyWheelResults',
+    operation: 'delete',
+    docId: 'res_01',
+    auth: { uid: 'staff_uid', emailVerified: true, email: 'staff@gmail.com' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-14-shift-lead-delete-luckyWheelResult',
+    collection: 'luckyWheelResults',
+    operation: 'delete',
+    docId: 'res_01',
+    auth: { uid: 'lead_uid', emailVerified: true, email: 'lead@gmail.com' },
     expected: 'PERMISSION_DENIED',
   },
 ];

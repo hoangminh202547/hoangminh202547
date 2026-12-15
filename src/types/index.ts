@@ -2,6 +2,7 @@ export type AppTab =
   | 'overview'
   | 'schedule'
   | 'attendance'
+  | 'luckyWheel'
   | 'staff'
   | 'feedback'
   | 'warehouse'
@@ -79,6 +80,7 @@ export interface ModuleAccessFlags {
   overview: boolean;
   schedule: boolean;
   attendance: boolean;
+  luckyWheel: boolean;
   staff: boolean;
   feedback: boolean;
   warehouse: boolean;
@@ -170,53 +172,47 @@ export interface ScheduleStaffMember {
   email?: string;
 }
 
-export type ScheduleWheelShiftCode =
-  | 'ca_sang'
-  | 'hanh_chinh'
-  | 'ca_chieu'
-  | 'do'
-  | 'may_man';
-
-export interface ScheduleWheelSlotConfig {
-  enabled: boolean;
+export interface LuckyWheelPrize {
+  id: string;
+  name: string;
   total: number;
   remaining: number;
+  color: string;
 }
 
-export interface ScheduleWheelSettings {
-  enabled: boolean;
-  activeDate: string; // YYYY-MM-DD
-  modeLabel: string;
-  memberUids: string[];
-  updatedBy: string;
-  updatedByName: string;
-  createdAt: string | null;
-  updatedAt: string | null;
-}
-
-export interface ScheduleWheelPool {
-  date: string; // YYYY-MM-DD
-  modeLabel: string;
-  isActiveForSpin: boolean;
-  slots: Record<ScheduleWheelShiftCode, ScheduleWheelSlotConfig>;
-  spunUids: string[];
-  memberUids: string[];
-  updatedBy: string;
-  updatedByName: string;
-  createdAt: string | null;
-  updatedAt: string | null;
-}
-
-export interface ScheduleWheelSpin {
+export interface LuckyWheelTopic {
   id: string;
-  date: string; // YYYY-MM-DD
-  staffUid: string;
-  staffName: string;
-  department: string;
-  shiftType: ScheduleWheelShiftCode;
-  scheduleId: string;
+  title: string;
+  description: string;
+  isActive: boolean;
+  allowMultipleSpinsPerUser: boolean;
+  prizes: LuckyWheelPrize[];
+  totalSpins: number;
+  lastSpinResultId: string;
+  lastSpinPrizeId: string;
+  lastSpinBy: string;
+  memberUids: string[];
   createdBy: string;
+  createdByName: string;
+  updatedBy: string;
+  updatedByName: string;
   createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface LuckyWheelResult {
+  id: string;
+  topicId: string;
+  topicTitle: string;
+  prizeId: string;
+  prizeName: string;
+  prizeColor: string;
+  spinnerUid: string;
+  spinnerEmail: string;
+  spinnerName: string;
+  spinnerDepartment: string;
+  memberUids: string[];
+  spunAt: string | null;
 }
 
 export interface ModulePermissions {
@@ -526,6 +522,7 @@ export type ActivityModule =
   | 'barcode'
   | 'schedule'
   | 'attendance'
+  | 'luckyWheel'
   | 'staff'
   | 'feedback'
   | 'warehouse'

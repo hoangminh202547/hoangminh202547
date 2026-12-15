@@ -39,6 +39,7 @@ import {
   ClipboardList,
   Clock,
   Database,
+  Gift,
   HardDrive,
   History,
   LayoutDashboard,
@@ -166,6 +167,9 @@ const WorkScheduleTab = lazy(() =>
 );
 const AttendanceTab = lazy(() =>
   import('./components/ops/AttendanceTab').then((m) => ({ default: m.AttendanceTab }))
+);
+const LuckyWheelTab = lazy(() =>
+  import('./components/ops/LuckyWheelTab').then((m) => ({ default: m.LuckyWheelTab }))
 );
 const StaffProfileTab = lazy(() =>
   import('./components/ops/StaffProfileTab').then((m) => ({ default: m.StaffProfileTab }))
@@ -328,6 +332,7 @@ function buildEffectivePermissions(
           overview: false,
           schedule: false,
           attendance: false,
+          luckyWheel: false,
           staff: false,
           feedback: false,
           warehouse: false,
@@ -354,6 +359,7 @@ function buildEffectivePermissions(
     overview: active && resolvedModules.overview,
     schedule: active && resolvedModules.schedule,
     attendance: active && resolvedModules.attendance,
+    luckyWheel: active && resolvedModules.luckyWheel,
     staff: active && resolvedModules.staff,
     feedback: active && resolvedModules.feedback,
     warehouse: active && resolvedModules.warehouse,
@@ -400,6 +406,7 @@ const TAB_ICONS: Record<AppTab, typeof LayoutDashboard> = {
   overview: LayoutDashboard,
   schedule: CalendarDays,
   attendance: Clock,
+  luckyWheel: Gift,
   staff: Users,
   feedback: MessageSquareText,
   warehouse: Boxes,
@@ -428,6 +435,10 @@ const TAB_META: Record<AppTab, { title: string; subtitle: string }> = {
   attendance: {
     title: 'Chấm công',
     subtitle: 'Vào ca / Kết ca theo thời gian máy chủ, lịch sử tăng ca – về sớm – phát sinh',
+  },
+  luckyWheel: {
+    title: 'Vòng quay may mắn',
+    subtitle: 'Thiết lập chủ đề, phần thưởng, số lượng và quay thưởng trực tiếp theo thời gian thực',
   },
   staff: {
     title: 'Nhân sự',
@@ -656,6 +667,7 @@ function MainApp() {
       overview: false,
       schedule: false,
       attendance: false,
+      luckyWheel: false,
       staff: false,
       feedback: false,
       warehouse: false,
@@ -1043,6 +1055,7 @@ function MainApp() {
           overview: false,
           schedule: false,
           attendance: false,
+          luckyWheel: false,
           staff: false,
           feedback: false,
           warehouse: false,
@@ -1157,7 +1170,7 @@ function MainApp() {
           return;
         }
         const data = snap.data();
-        const role = normalizeRole(data.role);
+        const role = normalizeRole(data.appRole || data.role);
         const defaults = ROLE_DEFAULT_PERMS[role];
         const mapped: AuthorizedEmail = {
           id: snap.id,
@@ -1754,7 +1767,7 @@ function MainApp() {
       (snapshot) => {
         const list: AuthorizedEmail[] = snapshot.docs.map((d) => {
           const data = d.data();
-          const role = normalizeRole(data.role);
+          const role = normalizeRole(data.appRole || data.role);
           const defaults = ROLE_DEFAULT_PERMS[role];
           return {
             id: d.id,
@@ -2189,7 +2202,7 @@ function MainApp() {
         if (needsGoogleSyncPrompt) {
           notify(
             'info',
-            `Để ${cleanEmail} quay được Vòng quay xếp lịch, hãy bấm "Kết nối Google & Đồng bộ" ở đầu trang Phân quyền.`
+            `Để ${cleanEmail} sử dụng được Lịch làm việc trên Firestore, hãy bấm "Kết nối Google & Đồng bộ" ở đầu trang Phân quyền.`
           );
         }
         return;
@@ -2213,6 +2226,7 @@ function MainApp() {
         const fbPayload = {
           displayName: safeDisplayName,
           role: legacyRole,
+          appRole: params.role,
           allowBarcode: params.barcodeView,
           allowSchedule: params.scheduleView,
           allowExport: params.allowExport,
@@ -2855,7 +2869,7 @@ function MainApp() {
           const data = d.data();
           const memberEmail = normalizeEmail(String(data.email || ''));
           if (!memberEmail || memberEmail === SUPER_ADMIN_EMAIL) continue;
-          const role = normalizeRole(data.role);
+          const role = normalizeRole(data.appRole || data.role);
           const defaults = ROLE_DEFAULT_PERMS[role];
           const res = await saveUserAccessInSupabase(supabaseClient, {
             email: memberEmail,
@@ -3602,7 +3616,7 @@ function MainApp() {
                           Google Auth ({firebaseUser?.email}) đang khác tài khoản ứng dụng ({currentUser.email})
                         </p>
                         <p className="text-xs text-amber-800 mt-0.5">
-                          Vui lòng kết nối lại đúng Gmail để tự động đồng bộ quyền Lịch làm việc &amp; Vòng quay xếp lịch trên Firestore.
+                          Vui lòng kết nối lại đúng Gmail để tự động đồng bộ quyền Lịch làm việc trên Firestore.
                         </p>
                       </>
                     ) : !firebaseUser ? (
@@ -3611,7 +3625,7 @@ function MainApp() {
                           Chưa kết nối Google Auth để tự động đồng bộ quyền Lịch làm việc lên Firestore
                         </p>
                         <p className="text-xs text-amber-800 mt-0.5">
-                          Quản lý cần kết nối Google một lần để hệ thống tự động cấp quyền Lịch làm việc &amp; Vòng quay xếp lịch cho toàn bộ nhân sự.
+                          Quản lý cần kết nối Google một lần để hệ thống tự động cấp quyền Lịch làm việc cho toàn bộ nhân sự.
                         </p>
                       </>
                     ) : (
@@ -3620,7 +3634,7 @@ function MainApp() {
                           Đồng bộ phân quyền Lịch làm việc lên Firestore chưa hoàn tất
                         </p>
                         <p className="text-xs text-amber-800 mt-0.5">
-                          {firestoreSyncError || 'Vui lòng thử đồng bộ lại để nhân sự quay xếp lịch bình thường.'}
+                          {firestoreSyncError || 'Vui lòng thử đồng bộ lại để nhân sự sử dụng Lịch làm việc bình thường.'}
                         </p>
                       </>
                     )}
@@ -3702,6 +3716,30 @@ function MainApp() {
                 onNotify={notify}
                 onLogActivity={(action, targetId, summary) => {
                   void recordActivity('attendance', action, targetId, summary);
+                }}
+              />
+            )}
+
+            {activeTab === 'luckyWheel' && canSeeTab('luckyWheel') && (
+              <LuckyWheelTab
+                currentUser={currentUser}
+                firebaseUser={firebaseUser}
+                departmentLabel={ROLE_LABELS[permissions.role]}
+                canManageTopics={permissions.role !== 'staff'}
+                canDeleteResults={
+                  permissions.role === 'store_manager' ||
+                  permissions.role === 'supervisor'
+                }
+                canExportExcel={exportCaps.allowExcel}
+                onSyncFirestoreAccess={
+                  isStoreManager ? handleManualFirestoreSync : undefined
+                }
+                syncingFirestoreAccess={
+                  connectingGoogleAuth || firestoreSyncState === 'syncing'
+                }
+                onNotify={notify}
+                onActivity={(action, targetId, summary) => {
+                  void recordActivity('luckyWheel', action, targetId, summary);
                 }}
               />
             )}

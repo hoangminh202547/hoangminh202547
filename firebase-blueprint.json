@@ -71,6 +71,11 @@
           "enum": ["admin", "manager", "staff", "viewer"],
           "description": "Assigned role."
         },
+        "appRole": {
+          "type": "string",
+          "enum": ["store_manager", "supervisor", "shift_lead", "staff"],
+          "description": "Optional granular application role distinguishing supervisor from shift_lead."
+        },
         "allowBarcode": {
           "type": "boolean",
           "description": "Permission to scan and manage barcodes."
@@ -577,203 +582,6 @@
         "updatedAt"
       ]
     },
-    "ScheduleWheelSettings": {
-      "title": "ScheduleWheelSettings",
-      "description": "Admin-controlled activation state and active date settings for the shift spin wheel (scheduleConfigs/wheel_settings).",
-      "type": "object",
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "description": "Whether the shift wheel is active and visible to staff."
-        },
-        "activeDate": {
-          "type": "string",
-          "minLength": 10,
-          "maxLength": 10,
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
-          "description": "Default featured spin date in YYYY-MM-DD."
-        },
-        "modeLabel": {
-          "type": "string",
-          "maxLength": 80,
-          "description": "Preset or mode label."
-        },
-        "memberUids": {
-          "type": "array",
-          "description": "Authorized member UIDs."
-        },
-        "updatedBy": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Admin UID of last editor."
-        },
-        "updatedByName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 120,
-          "description": "Admin display name."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server creation timestamp."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server update timestamp."
-        }
-      },
-      "required": [
-        "enabled",
-        "activeDate",
-        "modeLabel",
-        "memberUids",
-        "updatedBy",
-        "updatedByName",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "ScheduleWheelPool": {
-      "title": "ScheduleWheelPool",
-      "description": "Per-date spin wheel prize pool quantities and probability state.",
-      "type": "object",
-      "properties": {
-        "date": {
-          "type": "string",
-          "minLength": 10,
-          "maxLength": 10,
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
-          "description": "Target work date in YYYY-MM-DD."
-        },
-        "modeLabel": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80,
-          "description": "Configured mode name for this date."
-        },
-        "isActiveForSpin": {
-          "type": "boolean",
-          "description": "Whether staff can spin for this date."
-        },
-        "slots": {
-          "type": "object",
-          "description": "Configured slot enabled/total/remaining counts for ca_sang, hanh_chinh, ca_chieu, do, and optional may_man."
-        },
-        "spunUids": {
-          "type": "array",
-          "description": "UIDs that have already spun for this date."
-        },
-        "memberUids": {
-          "type": "array",
-          "description": "Authorized member UIDs."
-        },
-        "updatedBy": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "UID of last updater."
-        },
-        "updatedByName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 120,
-          "description": "Display name of last updater."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server creation timestamp."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server update timestamp."
-        }
-      },
-      "required": [
-        "date",
-        "modeLabel",
-        "isActiveForSpin",
-        "slots",
-        "spunUids",
-        "memberUids",
-        "updatedBy",
-        "updatedByName",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "ScheduleWheelSpin": {
-      "title": "ScheduleWheelSpin",
-      "description": "Immutable spin outcome recording a staff spin result and staff info on a date.",
-      "type": "object",
-      "properties": {
-        "date": {
-          "type": "string",
-          "minLength": 10,
-          "maxLength": 10,
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
-          "description": "Target work date in YYYY-MM-DD."
-        },
-        "staffUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Spinning staff Firebase UID."
-        },
-        "staffName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 120,
-          "description": "Staff display name."
-        },
-        "department": {
-          "type": "string",
-          "maxLength": 120,
-          "description": "Staff department or position."
-        },
-        "shiftType": {
-          "type": "string",
-          "enum": ["ca_sang", "hanh_chinh", "ca_chieu", "do", "may_man"],
-          "description": "Won shift, DO, or lucky prize code."
-        },
-        "scheduleId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Deterministic spin outcome reference ID (wheel_{date}_{uid} or lucky_{date}_{uid})."
-        },
-        "createdBy": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Creator Firebase UID."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server creation timestamp."
-        }
-      },
-      "required": [
-        "date",
-        "staffUid",
-        "staffName",
-        "department",
-        "shiftType",
-        "scheduleId",
-        "createdBy",
-        "createdAt"
-      ]
-    },
     "PromoProposal": {
       "title": "PromoProposal",
       "description": "CTKM proposal item with catalog pricing lookup, old/new discount rates, optional parallel promo (B) suffix, and computed totals.",
@@ -960,6 +768,205 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "LuckyWheelTopic": {
+      "title": "LuckyWheelTopic",
+      "description": "Configurable Lucky Wheel campaign with topic name, prize entries, and remaining quantities.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Topic title for this lucky wheel."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Optional short rules or campaign notes."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether users can currently spin this wheel topic."
+        },
+        "allowMultipleSpinsPerUser": {
+          "type": "boolean",
+          "description": "Whether a user can spin more than once in this topic."
+        },
+        "prizeOrder": {
+          "type": "array",
+          "description": "Ordered list of prize IDs in this wheel."
+        },
+        "prizeMap": {
+          "type": "object",
+          "description": "Map of prizeId to { name, total, remaining, color }."
+        },
+        "totalSpins": {
+          "type": "integer",
+          "description": "Cumulative count of spins performed in this topic."
+        },
+        "lastSpinResultId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Latest spin result document ID for atomic transaction verification."
+        },
+        "lastSpinPrizeId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Latest won prize ID for atomic transaction verification."
+        },
+        "lastSpinBy": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID of the latest spinning user."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Authorized member UIDs."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Creator Firebase UID."
+        },
+        "createdByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Creator display name."
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Last updater Firebase UID."
+        },
+        "updatedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Last updater display name."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "title",
+        "description",
+        "isActive",
+        "allowMultipleSpinsPerUser",
+        "prizeOrder",
+        "prizeMap",
+        "totalSpins",
+        "lastSpinResultId",
+        "lastSpinPrizeId",
+        "lastSpinBy",
+        "memberUids",
+        "createdBy",
+        "createdByName",
+        "updatedBy",
+        "updatedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LuckyWheelResult": {
+      "title": "LuckyWheelResult",
+      "description": "Immutable spin outcome saved when any authorized user spins a Lucky Wheel topic.",
+      "type": "object",
+      "properties": {
+        "topicId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Target LuckyWheelTopic document ID."
+        },
+        "topicTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Topic title snapshot at spin time."
+        },
+        "prizeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Won prize ID."
+        },
+        "prizeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Won prize name."
+        },
+        "prizeColor": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9A-Fa-f]{6}$",
+          "description": "Hex slice color of the won prize."
+        },
+        "spinnerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase UID of the spinning user."
+        },
+        "spinnerEmail": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Email of the spinning user."
+        },
+        "spinnerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the spinning user."
+        },
+        "spinnerDepartment": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Department or role label of the spinning user."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Authorized member UIDs."
+        },
+        "spunAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the spin was recorded."
+        }
+      },
+      "required": [
+        "topicId",
+        "topicTitle",
+        "prizeId",
+        "prizeName",
+        "prizeColor",
+        "spinnerUid",
+        "spinnerEmail",
+        "spinnerName",
+        "spinnerDepartment",
+        "memberUids",
+        "spunAt"
+      ]
     }
   },
   "firestore": {
@@ -989,19 +996,19 @@
     },
     "/scheduleConfigs/{configId}": {
       "schema": { "$ref": "#/entities/ScheduleWeeklyMatrixConfig" },
-      "description": "Weekly matrix sort order (weekly_matrix) and shift wheel global settings (wheel_settings)."
-    },
-    "/scheduleWheelPools/{poolDate}": {
-      "schema": { "$ref": "#/entities/ScheduleWheelPool" },
-      "description": "Per-date spin wheel configuration and remaining shift slot counts."
-    },
-    "/scheduleWheelSpins/{spinId}": {
-      "schema": { "$ref": "#/entities/ScheduleWheelSpin" },
-      "description": "Immutable spin records saving spin results and staff info per date without syncing to workSchedules."
+      "description": "Weekly matrix sort order and visibility config (weekly_matrix)."
     },
     "/promoProposals/{proposalId}": {
       "schema": { "$ref": "#/entities/PromoProposal" },
       "description": "Promotion proposal records created by authorized staff."
+    },
+    "/luckyWheelTopics/{topicId}": {
+      "schema": { "$ref": "#/entities/LuckyWheelTopic" },
+      "description": "Configurable Lucky Wheel topics with prize names and remaining quantities."
+    },
+    "/luckyWheelResults/{resultId}": {
+      "schema": { "$ref": "#/entities/LuckyWheelResult" },
+      "description": "Saved Lucky Wheel spin results; creatable by any active user, deletable only by Supervisor or Store Manager."
     }
   }
 }

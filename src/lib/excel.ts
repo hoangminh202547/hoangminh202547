@@ -20,6 +20,7 @@ import type {
   BarcodeScan,
   CustomerFeedback,
   ExpiryTrackingItem,
+  LuckyWheelResult,
   PromoProposalItem,
   PromotionItem,
   ReturnRecordItem,
@@ -1161,4 +1162,118 @@ export async function exportPromoProposalsToExcel(
   triggerBlobDownload(blob, fileName);
   return fileName;
 }
+
+export async function exportLuckyWheelResultsToExcel(
+  results: LuckyWheelResult[],
+  topicLabel = 'Tất cả chủ đề'
+): Promise<string> {
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'Cửa hàng Mini';
+  workbook.created = new Date();
+
+  const sheet = workbook.addWorksheet('KetQuaVongQuay', {
+    views: [{ state: 'frozen', ySplit: 4 }],
+  });
+
+  sheet.columns = [
+    { key: 'stt', width: 7 },
+    { key: 'spunAt', width: 20 },
+    { key: 'topicTitle', width: 28 },
+    { key: 'spinnerName', width: 22 },
+    { key: 'spinnerDepartment', width: 18 },
+    { key: 'spinnerEmail', width: 28 },
+    { key: 'prizeName', width: 28 },
+  ];
+
+  sheet.mergeCells('A1:G1');
+  const titleCell = sheet.getCell('A1');
+  titleCell.value = 'KẾT QUẢ VÒNG QUAY MAY MẮN';
+  titleCell.font = { name: 'Roboto', size: 14, bold: true, color: { argb: 'FF0F172A' } };
+  titleCell.alignment = { vertical: 'middle', horizontal: 'center' };
+  sheet.getRow(1).height = 28;
+
+  sheet.mergeCells('A2:G2');
+  const subCell = sheet.getCell('A2');
+  subCell.value = `Chủ đề: ${topicLabel}   |   Ngày xuất: ${formatViDate(formatYmd(new Date()))}   |   Tổng lượt quay: ${results.length}`;
+  subCell.font = { name: 'Roboto', size: 10, italic: true, color: { argb: 'FF475569' } };
+  subCell.alignment = { vertical: 'middle', horizontal: 'center' };
+  sheet.getRow(2).height = 20;
+
+  sheet.getRow(3).height = 8;
+
+  const headerRow = sheet.getRow(4);
+  headerRow.values = [
+    'STT',
+    'Thời gian quay',
+    'Chủ đề',
+    'Nhân sự quay',
+    'Bộ phận / Chức vụ',
+    'Email',
+    'Phần thưởng trúng',
+  ];
+  headerRow.height = 28;
+  headerRow.eachCell((cell) => {
+    cell.font = { name: 'Roboto', size: 10.5, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = {
+      type: 'pattern',
+      pattern: 'solid',
+      fgColor: { argb: 'FF0369A1' },
+    };
+    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+    cell.border = {
+      top: { style: 'thin', color: { argb: 'FF0284C7' } },
+      left: { style: 'thin', color: { argb: 'FF0284C7' } },
+      bottom: { style: 'thin', color: { argb: 'FF0284C7' } },
+      right: { style: 'thin', color: { argb: 'FF0284C7' } },
+    };
+  });
+
+  results.forEach((item, index) => {
+    const row = sheet.addRow({
+      stt: index + 1,
+      spunAt: formatDateTime(item.spunAt),
+      topicTitle: item.topicTitle,
+      spinnerName: item.spinnerName,
+      spinnerDepartment: item.spinnerDepartment || 'Nhân viên',
+      spinnerEmail: item.spinnerEmail,
+      prizeName: item.prizeName,
+    });
+    row.height = 24;
+    row.eachCell((cell, colNumber) => {
+      cell.font = {
+        name: 'Roboto',
+        size: 10.5,
+        bold: colNumber === 7,
+        color: { argb: 'FF0F172A' },
+      };
+      cell.alignment = {
+        vertical: 'middle',
+        horizontal: colNumber === 1 || colNumber === 2 ? 'center' : 'left',
+        wrapText: true,
+      };
+      cell.border = {
+        top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+      };
+      if (index % 2 === 1) {
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FFF8FAFC' },
+        };
+      }
+    });
+  });
+
+  const fileName = `vong-quay-may-man-${formatYmd(new Date())}.xlsx`;
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  triggerBlobDownload(blob, fileName);
+  return fileName;
+}
+
 

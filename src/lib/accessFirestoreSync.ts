@@ -23,6 +23,7 @@ const VALID_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 interface FirestoreAccessFields {
   displayName: string;
   role: 'admin' | 'manager' | 'staff';
+  appRole: AuthorizedEmail['role'];
   allowBarcode: boolean;
   allowSchedule: boolean;
   allowExport: boolean;
@@ -105,6 +106,7 @@ function mapMemberToFirestoreAccess(
     fields: {
       displayName: safeName,
       role,
+      appRole: member.role,
       allowBarcode,
       allowSchedule,
       allowExport: Boolean(member.allowExport),
@@ -121,6 +123,7 @@ const ALLOWED_FIRESTORE_ACCESS_KEYS = new Set([
   'email',
   'displayName',
   'role',
+  'appRole',
   'allowBarcode',
   'allowSchedule',
   'allowExport',
@@ -154,6 +157,7 @@ function hasAccessFieldsChanged(
   return (
     String(existingData.displayName || '') !== fields.displayName ||
     String(existingData.role || '') !== fields.role ||
+    String(existingData.appRole || '') !== fields.appRole ||
     Boolean(existingData.allowBarcode) !== fields.allowBarcode ||
     Boolean(existingData.allowSchedule) !== fields.allowSchedule ||
     Boolean(existingData.allowExport) !== fields.allowExport ||
