@@ -117,6 +117,36 @@ function mapMemberToFirestoreAccess(
   };
 }
 
+const ALLOWED_FIRESTORE_ACCESS_KEYS = new Set([
+  'email',
+  'displayName',
+  'role',
+  'allowBarcode',
+  'allowSchedule',
+  'allowExport',
+  'allowSupabase',
+  'scheduleLevel',
+  'active',
+  'note',
+  'grantedBy',
+  'createdAt',
+  'updatedAt',
+]);
+
+function hasUnexpectedKeysOrInvalidShape(
+  existingData: Record<string, unknown>,
+  expectedEmail: string
+): boolean {
+  if (String(existingData.email || '') !== expectedEmail) return true;
+  if (!existingData.createdAt) return true;
+  for (const key of Object.keys(existingData)) {
+    if (!ALLOWED_FIRESTORE_ACCESS_KEYS.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasAccessFieldsChanged(
   existingData: Record<string, unknown>,
   fields: FirestoreAccessFields
@@ -135,6 +165,25 @@ function hasAccessFieldsChanged(
   );
 }
 
+async function recreateAccessDoc(
+  docId: string,
+  cleanEmail: string,
+  fields: FirestoreAccessFields
+): Promise<void> {
+  const ref = doc(db, 'authorized_emails', docId);
+  try {
+    await deleteDoc(ref);
+  } catch {
+    // Proceed to setDoc if doc didn't exist or couldn't be deleted first
+  }
+  await setDoc(ref, {
+    email: cleanEmail,
+    ...fields,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
 export async function syncSingleMemberToFirestore(
   member: AuthorizedEmail,
   fallbackGrantedBy: string
@@ -147,8 +196,16 @@ export async function syncSingleMemberToFirestore(
   const existing = await getDoc(ref);
   if (existing.exists()) {
     const existingData = existing.data() as Record<string, unknown>;
-    if (!hasAccessFieldsChanged(existingData, mapped.fields)) {
+    const needsRecreate = hasUnexpectedKeysOrInvalidShape(
+      existingData,
+      mapped.cleanEmail
+    );
+    if (!needsRecreate && !hasAccessFieldsChanged(existingData, mapped.fields)) {
       return false;
+    }
+    if (needsRecreate) {
+      await recreateAccessDoc(mapped.docId, mapped.cleanEmail, mapped.fields);
+      return true;
     }
     await updateDoc(ref, {
       ...mapped.fields,
@@ -180,7 +237,33 @@ export async function deleteMemberFromFirestore(
   return true;
 }
 
-export async function syncAllMembersToFirestore(
+type PendingSyncOp =
+  | {
+      type: 'create';
+      docId: string;
+      cleanEmail: string;
+      fields: FirestoreAccessFields;
+    }
+  | {
+      type: 'update';
+      docId: string;
+      cleanEmail: string;
+      fields: FirestoreAccessFields;
+    }
+  | {
+      type: 'recreate';
+      docId: string;
+      cleanEmail: string;
+      fields: FirestoreAccessFields;
+    };
+
+let inFlightSyncAll: Promise<number> | null = null;
+let queuedSyncAllArgs: {
+  members: AuthorizedEmail[];
+  fallbackGrantedBy: string;
+} | null = null;
+
+async function runSyncAllMembersToFirestoreOnce(
   members: AuthorizedEmail[],
   fallbackGrantedBy: string
 ): Promise<number> {
@@ -192,19 +275,7 @@ export async function syncAllMembersToFirestore(
     existingById.set(d.id, d.data() as Record<string, unknown>);
   }
 
-  const pendingOps: Array<
-    | {
-        type: 'create';
-        docId: string;
-        cleanEmail: string;
-        fields: FirestoreAccessFields;
-      }
-    | {
-        type: 'update';
-        docId: string;
-        fields: FirestoreAccessFields;
-      }
-  > = [];
+  const pendingOps: PendingSyncOp[] = [];
 
   for (const member of members) {
     const mapped = mapMemberToFirestoreAccess(member, fallbackGrantedBy);
@@ -221,14 +292,21 @@ export async function syncAllMembersToFirestore(
       continue;
     }
 
-    if (
-      String(existingData.email || '') === mapped.cleanEmail &&
-      existingData.createdAt &&
-      hasAccessFieldsChanged(existingData, mapped.fields)
-    ) {
+    if (hasUnexpectedKeysOrInvalidShape(existingData, mapped.cleanEmail)) {
+      pendingOps.push({
+        type: 'recreate',
+        docId: mapped.docId,
+        cleanEmail: mapped.cleanEmail,
+        fields: mapped.fields,
+      });
+      continue;
+    }
+
+    if (hasAccessFieldsChanged(existingData, mapped.fields)) {
       pendingOps.push({
         type: 'update',
         docId: mapped.docId,
+        cleanEmail: mapped.cleanEmail,
         fields: mapped.fields,
       });
     }
@@ -236,28 +314,118 @@ export async function syncAllMembersToFirestore(
 
   if (pendingOps.length === 0) return 0;
 
-  const chunkSize = 400;
-  for (let i = 0; i < pendingOps.length; i += chunkSize) {
-    const chunk = pendingOps.slice(i, i + chunkSize);
-    const batch = writeBatch(db);
-    for (const op of chunk) {
-      const ref = doc(db, 'authorized_emails', op.docId);
-      if (op.type === 'create') {
-        batch.set(ref, {
-          email: op.cleanEmail,
-          ...op.fields,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.update(ref, {
-          ...op.fields,
-          updatedAt: serverTimestamp(),
-        });
-      }
+  let syncedCount = 0;
+  const recreateOps = pendingOps.filter((op) => op.type === 'recreate');
+  const batchableOps = pendingOps.filter((op) => op.type !== 'recreate');
+
+  for (const op of recreateOps) {
+    try {
+      await recreateAccessDoc(op.docId, op.cleanEmail, op.fields);
+      syncedCount += 1;
+    } catch (err) {
+      console.warn(`Không thể tái tạo quyền Firestore cho ${op.cleanEmail}:`, err);
     }
-    await batch.commit();
   }
 
-  return pendingOps.length;
+  const chunkSize = 400;
+  for (let i = 0; i < batchableOps.length; i += chunkSize) {
+    const chunk = batchableOps.slice(i, i + chunkSize);
+    try {
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        const ref = doc(db, 'authorized_emails', op.docId);
+        if (op.type === 'create') {
+          batch.set(ref, {
+            email: op.cleanEmail,
+            ...op.fields,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.update(ref, {
+            ...op.fields,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+      syncedCount += chunk.length;
+    } catch (batchErr) {
+      console.warn(
+        'Đồng bộ theo lô thất bại, đang chuyển sang đồng bộ từng tài khoản:',
+        batchErr
+      );
+      for (const op of chunk) {
+        const ref = doc(db, 'authorized_emails', op.docId);
+        try {
+          if (op.type === 'create') {
+            await setDoc(ref, {
+              email: op.cleanEmail,
+              ...op.fields,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await updateDoc(ref, {
+              ...op.fields,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          syncedCount += 1;
+        } catch {
+          try {
+            await recreateAccessDoc(op.docId, op.cleanEmail, op.fields);
+            syncedCount += 1;
+          } catch (singleErr) {
+            console.warn(
+              `Không thể đồng bộ quyền Firestore cho ${op.cleanEmail}:`,
+              singleErr
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return syncedCount;
+}
+
+export async function syncAllMembersToFirestore(
+  members: AuthorizedEmail[],
+  fallbackGrantedBy: string
+): Promise<number> {
+  if (!auth.currentUser || members.length === 0) return 0;
+
+  if (inFlightSyncAll) {
+    queuedSyncAllArgs = { members, fallbackGrantedBy };
+    return inFlightSyncAll;
+  }
+
+  const run = (async () => {
+    let totalSynced = 0;
+    let currentArgs: {
+      members: AuthorizedEmail[];
+      fallbackGrantedBy: string;
+    } | null = { members, fallbackGrantedBy };
+
+    while (currentArgs) {
+      const nextBatch = currentArgs;
+      queuedSyncAllArgs = null;
+      totalSynced += await runSyncAllMembersToFirestoreOnce(
+        nextBatch.members,
+        nextBatch.fallbackGrantedBy
+      );
+      currentArgs = queuedSyncAllArgs;
+    }
+    return totalSynced;
+  })();
+
+  inFlightSyncAll = run;
+  try {
+    return await run;
+  } finally {
+    if (inFlightSyncAll === run) {
+      inFlightSyncAll = null;
+    }
+  }
 }

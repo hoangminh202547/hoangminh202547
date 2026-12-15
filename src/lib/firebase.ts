@@ -104,6 +104,7 @@ export async function signInWithGmail(loginHint?: string): Promise<User> {
 }
 
 let pendingTokenLink: Promise<User | null> | null = null;
+let pendingTokenEmail = '';
 
 export async function waitForPendingGoogleTokenLink(): Promise<User | null> {
   if (pendingTokenLink) {
@@ -128,7 +129,14 @@ export async function signInWithFirebaseGoogleToken(
     return auth.currentUser;
   }
   if (pendingTokenLink) {
-    return pendingTokenLink;
+    if (!targetEmail || !pendingTokenEmail || pendingTokenEmail === targetEmail) {
+      return pendingTokenLink;
+    }
+    try {
+      await pendingTokenLink;
+    } catch {
+      // Ignore prior failed attempt before switching account
+    }
   }
   const run = (async () => {
     const credential = GoogleAuthProvider.credential(idToken ?? null, accessToken ?? null);
@@ -136,11 +144,13 @@ export async function signInWithFirebaseGoogleToken(
     return result.user;
   })();
   pendingTokenLink = run;
+  pendingTokenEmail = targetEmail;
   try {
     return await run;
   } finally {
     if (pendingTokenLink === run) {
       pendingTokenLink = null;
+      pendingTokenEmail = '';
     }
   }
 }

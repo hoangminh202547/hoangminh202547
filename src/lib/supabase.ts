@@ -763,6 +763,7 @@ export async function signInWithSupabaseGooglePopup(
     options: {
       redirectTo,
       skipBrowserRedirect: true,
+      scopes: 'openid email profile',
       queryParams: {
         prompt: 'select_account',
       },
@@ -859,12 +860,17 @@ export async function signInWithSupabaseGooglePopup(
         return;
       }
 
+      if (payload.providerToken) {
+        lastOAuthProviderToken = payload.providerToken;
+      }
+
       const { data: sessionData, error: sessionErr } =
         await client.auth.setSession({
           access_token: payload.accessToken,
           refresh_token: payload.refreshToken,
         });
       if (sessionErr || !sessionData.session) {
+        lastOAuthProviderToken = null;
         reject(
           new Error(
             sessionErr
@@ -874,9 +880,8 @@ export async function signInWithSupabaseGooglePopup(
         );
         return;
       }
-      if (payload.providerToken || sessionData.session.provider_token) {
-        lastOAuthProviderToken =
-          payload.providerToken || sessionData.session.provider_token || null;
+      if (sessionData.session.provider_token) {
+        lastOAuthProviderToken = sessionData.session.provider_token;
       }
       resolve(sessionData.session);
     };

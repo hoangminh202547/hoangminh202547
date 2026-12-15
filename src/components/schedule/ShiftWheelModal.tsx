@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   Lock,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Settings2,
@@ -58,6 +59,11 @@ interface ShiftWheelModalProps {
   wheelSpins: ScheduleWheelSpin[];
   officialSchedules: OfficialWorkSchedule[];
   firestoreAccessIssue: string | null;
+  onRecheckFirestoreAccess?: () => Promise<void>;
+  recheckingFirestoreAccess?: boolean;
+  onSyncFirestoreAccess?: () => Promise<void> | void;
+  syncingFirestoreAccess?: boolean;
+  onReconnectGoogle?: () => Promise<void>;
   onNavigateToWeek?: (dateYmd: string) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
   onScheduleActivity?: (
@@ -203,6 +209,11 @@ export function ShiftWheelModal({
   wheelSpins,
   officialSchedules,
   firestoreAccessIssue,
+  onRecheckFirestoreAccess,
+  recheckingFirestoreAccess = false,
+  onSyncFirestoreAccess,
+  syncingFirestoreAccess = false,
+  onReconnectGoogle,
   onNavigateToWeek,
   onNotify,
   onScheduleActivity,
@@ -1254,10 +1265,50 @@ export function ShiftWheelModal({
                         </button>
 
                         {firestoreAccessIssue && (
-                          <p className="text-xs text-rose-700 text-center flex items-center gap-1">
-                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                            <span>{firestoreAccessIssue}</span>
-                          </p>
+                          <div className="w-full flex flex-col items-center gap-2 text-center">
+                            <p className="text-xs text-rose-700 flex items-center justify-center gap-1">
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                              <span>{firestoreAccessIssue}</span>
+                            </p>
+                            <div className="flex flex-wrap items-center justify-center gap-2">
+                              {onReconnectGoogle && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onReconnectGoogle()}
+                                  className="min-h-[32px] px-3 py-1 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 inline-flex items-center gap-1.5 whitespace-nowrap"
+                                >
+                                  <RefreshCw className="h-3 w-3" />
+                                  <span>Kết nối lại đúng Google</span>
+                                </button>
+                              )}
+                              {!onReconnectGoogle && onSyncFirestoreAccess && (
+                                <button
+                                  type="button"
+                                  disabled={syncingFirestoreAccess}
+                                  onClick={() => void onSyncFirestoreAccess()}
+                                  className="min-h-[32px] px-3 py-1 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                                >
+                                  <RefreshCw
+                                    className={`h-3 w-3 ${syncingFirestoreAccess ? 'animate-spin' : ''}`}
+                                  />
+                                  <span>Đồng bộ phân quyền ngay</span>
+                                </button>
+                              )}
+                              {!onReconnectGoogle && onRecheckFirestoreAccess && (
+                                <button
+                                  type="button"
+                                  disabled={recheckingFirestoreAccess}
+                                  onClick={() => void onRecheckFirestoreAccess()}
+                                  className="min-h-[32px] px-3 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                                >
+                                  <RefreshCw
+                                    className={`h-3 w-3 ${recheckingFirestoreAccess ? 'animate-spin' : ''}`}
+                                  />
+                                  <span>Kiểm tra lại đồng bộ</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         )}
                       </div>
                     )}

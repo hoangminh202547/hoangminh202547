@@ -45,6 +45,7 @@ export function SignInScreen({
 
   const syncFirebaseGoogleForSchedule = async (session: Session) => {
     const expectedEmail = (session.user?.email || '').trim().toLowerCase();
+    const providerToken = session.provider_token || getOAuthProviderToken();
     const pendingUser = await waitForPendingGoogleTokenLink();
     const currentFbEmail = (pendingUser?.email || auth.currentUser?.email || '').trim().toLowerCase();
     if ((pendingUser || auth.currentUser) && (!expectedEmail || currentFbEmail === expectedEmail)) {
@@ -52,15 +53,15 @@ export function SignInScreen({
       return;
     }
 
-    const providerToken = session.provider_token || getOAuthProviderToken();
-    if (providerToken) {
+    if (providerToken && (!auth.currentUser || currentFbEmail !== expectedEmail)) {
       try {
         const linked = await signInWithFirebaseGoogleToken(
           null,
           providerToken,
           session.user?.email || null
         );
-        if (linked) {
+        const linkedEmail = (linked?.email || '').trim().toLowerCase();
+        if (linked && (!expectedEmail || linkedEmail === expectedEmail)) {
           clearOAuthProviderToken();
           return;
         }
@@ -70,8 +71,11 @@ export function SignInScreen({
     }
 
     try {
-      await signInWithFirebaseGmail(session.user?.email || undefined);
-      clearOAuthProviderToken();
+      const fbUser = await signInWithFirebaseGmail(session.user?.email || undefined);
+      const fbEmail = (fbUser?.email || '').trim().toLowerCase();
+      if (!expectedEmail || fbEmail === expectedEmail) {
+        clearOAuthProviderToken();
+      }
     } catch {
       // Do not block main app sign-in if browser blocked a second popup
       clearOAuthProviderToken();

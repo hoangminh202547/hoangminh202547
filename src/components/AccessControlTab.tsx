@@ -4,6 +4,7 @@ import {
   Edit3,
   Lock,
   MailPlus,
+  RefreshCw,
   Search,
   ShieldCheck,
   Trash2,
@@ -44,6 +45,13 @@ interface AccessControlTabProps {
   members: AuthorizedEmail[];
   loading: boolean;
   currentUserEmail: string;
+  firestoreSyncAvailable?: boolean;
+  hasGoogleAuthConnected?: boolean;
+  firestoreSyncState?: 'idle' | 'syncing' | 'synced' | 'error';
+  firestoreSyncError?: string | null;
+  firestoreSyncedCount?: number;
+  syncingFirestore?: boolean;
+  onSyncFirestore?: () => Promise<void> | void;
   onSaveMember: (params: SaveMemberParams) => Promise<void>;
   onToggleActive: (member: AuthorizedEmail) => Promise<void>;
   onDeleteMember: (member: AuthorizedEmail) => Promise<void>;
@@ -61,6 +69,13 @@ export function AccessControlTab({
   members,
   loading,
   currentUserEmail,
+  firestoreSyncAvailable = false,
+  hasGoogleAuthConnected = false,
+  firestoreSyncState = 'idle',
+  firestoreSyncError = null,
+  firestoreSyncedCount = 0,
+  syncingFirestore = false,
+  onSyncFirestore,
   onSaveMember,
   onToggleActive,
   onDeleteMember,
@@ -295,17 +310,58 @@ export function AccessControlTab({
             <p className="mt-0.5 text-sm font-mono text-slate-700">
               {SUPER_ADMIN_EMAIL}
             </p>
+            {firestoreSyncAvailable && (
+              <p className="mt-1 text-xs text-slate-600">
+                Firestore Lịch làm việc:{' '}
+                {!hasGoogleAuthConnected ? (
+                  <span className="font-semibold text-amber-700">
+                    Chưa kết nối Google Auth để đồng bộ
+                  </span>
+                ) : firestoreSyncState === 'syncing' ? (
+                  <span className="font-semibold text-blue-700">
+                    Đang đồng bộ phân quyền...
+                  </span>
+                ) : firestoreSyncState === 'error' ? (
+                  <span className="font-semibold text-rose-700">
+                    Lỗi đồng bộ{firestoreSyncError ? ` (${firestoreSyncError})` : ''}
+                  </span>
+                ) : (
+                  <span className="font-semibold text-emerald-700">
+                    Đã đồng bộ ({firestoreSyncedCount || members.length} tài khoản)
+                  </span>
+                )}
+              </p>
+            )}
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={openAddModal}
-          className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0"
-        >
-          <MailPlus className="h-4 w-4" />
-          <span>Cấp quyền tài khoản mới</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {firestoreSyncAvailable && onSyncFirestore && (
+            <button
+              type="button"
+              disabled={syncingFirestore}
+              onClick={() => void onSyncFirestore()}
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-700 bg-slate-50 border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${syncingFirestore ? 'animate-spin' : ''}`}
+              />
+              <span>
+                {!hasGoogleAuthConnected
+                  ? 'Kết nối Google & Đồng bộ'
+                  : 'Đồng bộ Firestore'}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0"
+          >
+            <MailPlus className="h-4 w-4" />
+            <span>Cấp quyền tài khoản mới</span>
+          </button>
+        </div>
       </div>
 
       {/* Filter + Member List */}

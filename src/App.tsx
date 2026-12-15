@@ -28,6 +28,7 @@ import {
 } from 'firebase/firestore';
 import {
   Activity,
+  AlertTriangle,
   Boxes,
   CalendarClock,
   CalendarDays,
@@ -46,6 +47,7 @@ import {
   MessageSquareText,
   PanelLeftClose,
   PanelLeftOpen,
+  RefreshCw,
   RotateCcw,
   ScanBarcode,
   Settings,
@@ -71,8 +73,10 @@ import {
   auth,
   db,
   signInWithFirebaseGoogleToken,
+  signInWithGmail,
   signOutAccount as signOutFirebase,
   testConnection as testFirebaseConnection,
+  waitForPendingGoogleTokenLink,
 } from './lib/firebase';
 import {
   EMPTY_MODULE_PERMISSIONS,
@@ -695,6 +699,12 @@ function MainApp() {
   const [orphanedCallback, setOrphanedCallback] = useState<{
     error?: string;
   } | null>(null);
+  const [firestoreSyncState, setFirestoreSyncState] = useState<
+    'idle' | 'syncing' | 'synced' | 'error'
+  >('idle');
+  const [firestoreSyncError, setFirestoreSyncError] = useState<string | null>(null);
+  const [firestoreSyncedCount, setFirestoreSyncedCount] = useState<number>(0);
+  const [connectingGoogleAuth, setConnectingGoogleAuth] = useState(false);
 
   const realtimeRef = useRef<RealtimeSubscriptionHandle | null>(null);
   const prevChannelDisconnectedRef = useRef(false);
@@ -818,13 +828,21 @@ function MainApp() {
           const oauthToken =
             activeSession?.provider_token || getOAuthProviderToken();
           if (activeSession?.user && oauthToken) {
+            const expectedEmail = normalizeEmail(activeSession.user.email || '');
             void signInWithFirebaseGoogleToken(
               null,
               oauthToken,
               activeSession.user.email || null
             )
-              .then(() => clearOAuthProviderToken())
-              .catch(() => {});
+              .then((fbUser) => {
+                const linkedEmail = normalizeEmail(fbUser?.email || '');
+                if (fbUser && (!expectedEmail || linkedEmail === expectedEmail)) {
+                  clearOAuthProviderToken();
+                }
+              })
+              .catch((err) => {
+                console.warn('Không thể tự động liên kết Google Auth khi khởi tạo phiên:', err);
+              });
           }
         }
       } catch {
@@ -849,13 +867,21 @@ function MainApp() {
         setSupabaseAuthReady(true);
         const oauthToken = nextSession?.provider_token || getOAuthProviderToken();
         if (nextSession?.user && oauthToken) {
+          const expectedEmail = normalizeEmail(nextSession.user.email || '');
           void signInWithFirebaseGoogleToken(
             null,
             oauthToken,
             nextSession.user.email || null
           )
-            .then(() => clearOAuthProviderToken())
-            .catch(() => {});
+            .then((fbUser) => {
+              const linkedEmail = normalizeEmail(fbUser?.email || '');
+              if (fbUser && (!expectedEmail || linkedEmail === expectedEmail)) {
+                clearOAuthProviderToken();
+              }
+            })
+            .catch((err) => {
+              console.warn('Không thể tự động liên kết Google Auth khi thay đổi phiên:', err);
+            });
         }
       }
     });
@@ -1037,6 +1063,9 @@ function MainApp() {
       setScans([]);
       setSchedules([]);
       setActivityLogs([]);
+      setFirestoreSyncState('idle');
+      setFirestoreSyncError(null);
+      setFirestoreSyncedCount(0);
       setSyncState('disconnected');
     }
   }, [currentUserUid]);
@@ -1298,14 +1327,6 @@ function MainApp() {
       setSchedules(res.schedules);
       if (permissions.role === 'store_manager') {
         setAuthorizedMembers(res.members);
-        if (auth.currentUser && res.members.length > 0) {
-          void syncAllMembersToFirestore(
-            res.members,
-            currentUserRef.current?.email || SUPER_ADMIN_EMAIL
-          ).catch((err) => {
-            console.warn('Không thể đồng bộ phân quyền sang Firestore:', err);
-          });
-        }
       }
       if (permissions.activityView) {
         setActivityLogs(filterLogsLast60Days(res.logs));
@@ -1424,14 +1445,23 @@ function MainApp() {
               : [...prev, newRow];
             return [...next].sort((a, b) => a.email.localeCompare(b.email));
           });
-          if (auth.currentUser) {
+          const fbEmail = normalizeEmail(auth.currentUser?.email || '');
+          const appEmailNorm = normalizeEmail(currentUserEmail || '');
+          if (auth.currentUser && (!appEmailNorm || !fbEmail || fbEmail === appEmailNorm)) {
             if (eventType === 'DELETE' && oldId) {
-              void deleteMemberFromFirestore(oldId).catch(() => {});
+              void deleteMemberFromFirestore(oldId).catch((err) => {
+                console.warn('Không thể xóa quyền trên Firestore:', err);
+              });
             } else if (newRow) {
               void syncSingleMemberToFirestore(
                 newRow,
                 currentUserEmail || SUPER_ADMIN_EMAIL
-              ).catch(() => {});
+              ).catch((err) => {
+                const msg =
+                  err instanceof Error ? err.message : 'Lỗi đồng bộ phân quyền Firestore.';
+                setFirestoreSyncState('error');
+                setFirestoreSyncError(msg);
+              });
             }
           }
         }
@@ -1573,30 +1603,134 @@ function MainApp() {
     notify,
   ]);
 
-  // Ensure Firestore authorized_emails stays synced whenever store_manager has Google Auth connected
+  const hasFirebaseEmailMismatch = Boolean(
+    backendMode === 'supabase' &&
+      currentUserEmail &&
+      firebaseUser?.email &&
+      normalizeEmail(currentUserEmail) !== normalizeEmail(firebaseUser.email)
+  );
+
+  const runFirestoreAccessSync = useCallback(
+    async (membersToSync: AuthorizedEmail[], showToast = false): Promise<boolean> => {
+      if (
+        backendMode !== 'supabase' ||
+        !permissions.authorized ||
+        permissions.role !== 'store_manager' ||
+        !auth.currentUser ||
+        hasFirebaseEmailMismatch ||
+        membersToSync.length === 0
+      ) {
+        return false;
+      }
+
+      setFirestoreSyncState('syncing');
+      setFirestoreSyncError(null);
+      try {
+        const updatedCount = await syncAllMembersToFirestore(
+          membersToSync,
+          currentUserEmail || SUPER_ADMIN_EMAIL
+        );
+        setFirestoreSyncState('synced');
+        setFirestoreSyncedCount(membersToSync.length);
+        if (showToast) {
+          notify(
+            'success',
+            updatedCount > 0
+              ? `Đã đồng bộ ${updatedCount} phân quyền nhân sự lên Firestore Lịch làm việc.`
+              : `Toàn bộ ${membersToSync.length} phân quyền nhân sự đã khớp trên Firestore.`
+          );
+        }
+        return true;
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Không thể đồng bộ phân quyền lên Firestore.';
+        console.warn('Đồng bộ authorized_emails Firestore:', err);
+        setFirestoreSyncState('error');
+        setFirestoreSyncError(msg);
+        if (showToast) {
+          notify('error', `Đồng bộ phân quyền Firestore thất bại: ${msg}`);
+        }
+        return false;
+      }
+    },
+    [
+      backendMode,
+      permissions.authorized,
+      permissions.role,
+      hasFirebaseEmailMismatch,
+      currentUserEmail,
+      notify,
+    ]
+  );
+
+  const handleManualFirestoreSync = useCallback(async () => {
+    if (!firebaseUser || hasFirebaseEmailMismatch) {
+      setConnectingGoogleAuth(true);
+      try {
+        await waitForPendingGoogleTokenLink();
+        const fbUser = await signInWithGmail(currentUserEmail || undefined);
+        const linkedEmail = normalizeEmail(fbUser.email || '');
+        const expectedEmail = normalizeEmail(currentUserEmail || '');
+        if (expectedEmail && linkedEmail && linkedEmail !== expectedEmail) {
+          notify(
+            'error',
+            `Bạn vừa chọn Google (${fbUser.email}) khác với tài khoản đăng nhập (${currentUserEmail}). Vui lòng chọn đúng Gmail.`
+          );
+          return;
+        }
+        if (permissions.role === 'store_manager' && authorizedMembers.length > 0) {
+          await runFirestoreAccessSync(authorizedMembers, true);
+        } else {
+          notify('success', 'Đã kết nối Google Auth thành công.');
+        }
+      } catch (err) {
+        notify(
+          'error',
+          err instanceof Error ? err.message : 'Không thể kết nối Google Auth.'
+        );
+      } finally {
+        setConnectingGoogleAuth(false);
+      }
+      return;
+    }
+
+    if (permissions.role === 'store_manager' && authorizedMembers.length > 0) {
+      await runFirestoreAccessSync(authorizedMembers, true);
+    }
+  }, [
+    firebaseUser,
+    hasFirebaseEmailMismatch,
+    currentUserEmail,
+    permissions.role,
+    authorizedMembers,
+    runFirestoreAccessSync,
+    notify,
+  ]);
+
+  // Ensure Firestore authorized_emails stays synced whenever store_manager has matching Google Auth connected
   useEffect(() => {
     if (
       backendMode !== 'supabase' ||
       !permissions.authorized ||
       permissions.role !== 'store_manager' ||
       !firebaseUser ||
+      hasFirebaseEmailMismatch ||
       authorizedMembers.length === 0
     ) {
       return;
     }
-    void syncAllMembersToFirestore(
-      authorizedMembers,
-      currentUserEmail || SUPER_ADMIN_EMAIL
-    ).catch((err) => {
-      console.warn('Đồng bộ authorized_emails Firestore:', err);
-    });
+    void runFirestoreAccessSync(authorizedMembers, false);
   }, [
     backendMode,
     permissions.authorized,
     permissions.role,
     firebaseUser,
+    hasFirebaseEmailMismatch,
     authorizedMembers,
-    currentUserEmail,
+    realtimeEpoch,
+    runFirestoreAccessSync,
   ]);
 
   // ============================================================================
@@ -2011,16 +2145,25 @@ function MainApp() {
           return [...next].sort((a, b) => a.email.localeCompare(b.email));
         });
         let fbSyncNote = '';
-        if (auth.currentUser) {
+        if (auth.currentUser && !hasFirebaseEmailMismatch) {
           try {
             await syncSingleMemberToFirestore(saved, currentUser.email);
+            setFirestoreSyncState('synced');
+            setFirestoreSyncError(null);
           } catch (err) {
             console.warn('Lỗi đồng bộ phân quyền sang Firestore:', err);
+            const msg =
+              err instanceof Error
+                ? err.message
+                : 'Chưa đồng bộ được sang Firestore Lịch làm việc';
+            setFirestoreSyncState('error');
+            setFirestoreSyncError(msg);
             fbSyncNote = ' (Lưu ý: chưa đồng bộ được sang Firestore Lịch làm việc)';
           }
         } else {
-          fbSyncNote =
-            ' (Lưu ý: hãy kết nối Google Auth để đồng bộ quyền Lịch làm việc cho nhân sự)';
+          fbSyncNote = hasFirebaseEmailMismatch
+            ? ' (Lưu ý: Google Auth đang khác Gmail ứng dụng, hãy kết nối lại để đồng bộ Firestore)'
+            : ' (Lưu ý: hãy kết nối Google Auth để đồng bộ quyền Lịch làm việc cho nhân sự)';
         }
         setSyncState('synced');
         setLastSyncedAt(new Date().toISOString());
@@ -3432,6 +3575,72 @@ function MainApp() {
             {TAB_META[activeTab].subtitle}
           </p>
 
+          {backendMode === 'supabase' &&
+            permissions.authorized &&
+            (hasFirebaseEmailMismatch ||
+              (isStoreManager &&
+                (!firebaseUser || firestoreSyncState === 'error'))) && (
+              <div
+                role="alert"
+                className="mb-5 bg-amber-50 border border-amber-300 rounded-xl p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+              >
+                <div className="flex items-start gap-2.5 text-xs sm:text-sm text-amber-900">
+                  <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    {hasFirebaseEmailMismatch ? (
+                      <>
+                        <p className="font-bold">
+                          Google Auth ({firebaseUser?.email}) đang khác tài khoản ứng dụng ({currentUser.email})
+                        </p>
+                        <p className="text-xs text-amber-800 mt-0.5">
+                          Vui lòng kết nối lại đúng Gmail để tự động đồng bộ quyền Lịch làm việc &amp; Vòng quay xếp lịch trên Firestore.
+                        </p>
+                      </>
+                    ) : !firebaseUser ? (
+                      <>
+                        <p className="font-bold">
+                          Chưa kết nối Google Auth để tự động đồng bộ quyền Lịch làm việc lên Firestore
+                        </p>
+                        <p className="text-xs text-amber-800 mt-0.5">
+                          Quản lý cần kết nối Google một lần để hệ thống tự động cấp quyền Lịch làm việc &amp; Vòng quay xếp lịch cho toàn bộ nhân sự.
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="font-bold">
+                          Đồng bộ phân quyền Lịch làm việc lên Firestore chưa hoàn tất
+                        </p>
+                        <p className="text-xs text-amber-800 mt-0.5">
+                          {firestoreSyncError || 'Vui lòng thử đồng bộ lại để nhân sự quay xếp lịch bình thường.'}
+                        </p>
+                      </>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={connectingGoogleAuth || firestoreSyncState === 'syncing'}
+                  onClick={() => void handleManualFirestoreSync()}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      connectingGoogleAuth || firestoreSyncState === 'syncing'
+                        ? 'animate-spin'
+                        : ''
+                    }`}
+                  />
+                  <span>
+                    {hasFirebaseEmailMismatch
+                      ? `Kết nối lại bằng ${currentUser.email}`
+                      : !firebaseUser
+                        ? 'Kết nối Google & Đồng bộ ngay'
+                        : 'Thử đồng bộ lại Firestore'}
+                  </span>
+                </button>
+              </div>
+            )}
+
           <Suspense fallback={<ModuleSuspenseFallback />}>
             {/* Group 1: Vận hành */}
             {activeTab === 'overview' && canSeeTab('overview') && (
@@ -3456,6 +3665,12 @@ function MainApp() {
                 canExportExcel={exportCaps.allowExcel}
                 departmentLabel={ROLE_LABELS[permissions.role]}
                 teamMembers={scheduleTeamMembers}
+                onSyncFirestoreAccess={
+                  isStoreManager ? handleManualFirestoreSync : undefined
+                }
+                syncingFirestoreAccess={
+                  connectingGoogleAuth || firestoreSyncState === 'syncing'
+                }
                 onExportLogged={handleScheduleExportLogged}
                 onScheduleActivity={handleScheduleActivity}
                 onNotify={notify}
@@ -3729,6 +3944,13 @@ function MainApp() {
                 members={authorizedMembers}
                 loading={membersLoading}
                 currentUserEmail={currentUser.email}
+                firestoreSyncAvailable={backendMode === 'supabase'}
+                hasGoogleAuthConnected={Boolean(firebaseUser && !hasFirebaseEmailMismatch)}
+                firestoreSyncState={firestoreSyncState}
+                firestoreSyncError={firestoreSyncError}
+                firestoreSyncedCount={firestoreSyncedCount}
+                syncingFirestore={connectingGoogleAuth || firestoreSyncState === 'syncing'}
+                onSyncFirestore={handleManualFirestoreSync}
                 onSaveMember={handleSaveAuthorizedMember}
                 onToggleActive={handleToggleMemberActive}
                 onDeleteMember={handleDeleteMember}
