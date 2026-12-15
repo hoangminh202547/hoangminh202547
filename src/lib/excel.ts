@@ -967,8 +967,8 @@ export async function exportPromoProposalsToExcel(
     { key: 'unit', width: 9 },
     { key: 'quantity', width: 11 },
     { key: 'expDate', width: 14 },
-    { key: 'oldRate', width: 11 },
-    { key: 'newRate', width: 11 },
+    { key: 'oldRate', width: 16 },
+    { key: 'newRate', width: 16 },
     { key: 'regularPrice', width: 14 },
     { key: 'promoPrice', width: 14 },
     { key: 'totalRegularPrice', width: 16 },
@@ -1056,8 +1056,12 @@ export async function exportPromoProposalsToExcel(
       unit: item.unit,
       quantity: item.quantity,
       expDate: item.expDate ? formatViDate(item.expDate) : '',
-      oldRate: (Number(item.oldDiscountRate) || 0) / 100,
-      newRate: (Number(item.newDiscountRate) || 0) / 100,
+      oldRate: item.isOldBuyOneGetOne
+        ? 'Mua 1 tặng 1'
+        : (Number(item.oldDiscountRate) || 0) / 100,
+      newRate: item.isBuyOneGetOne
+        ? 'Mua 1 tặng 1'
+        : (Number(item.newDiscountRate) || 0) / 100,
       regularPrice: item.regularPrice,
       promoPrice: item.promoPrice,
       totalRegularPrice: item.totalRegularPrice,
@@ -1074,11 +1078,16 @@ export async function exportPromoProposalsToExcel(
       let horizontal: 'center' | 'left' | 'right' = 'left';
       if ([1, 2, 3, 4, 6, 8].includes(colNumber)) horizontal = 'center';
       if ([7, 9, 10, 11, 12, 13, 14].includes(colNumber)) horizontal = 'right';
+      if (colNumber === 9 && item.isOldBuyOneGetOne) horizontal = 'center';
+      if (colNumber === 10 && item.isBuyOneGetOne) horizontal = 'center';
 
       cell.alignment = { vertical: 'middle', horizontal, wrapText: true };
       if (colNumber === 7 || colNumber >= 11 && colNumber <= 14) {
         cell.numFmt = '#,##0';
-      } else if (colNumber === 9 || colNumber === 10) {
+      } else if (
+        (colNumber === 9 || colNumber === 10) &&
+        typeof cell.value === 'number'
+      ) {
         cell.numFmt = '0.##%';
       }
 

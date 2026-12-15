@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  AlertTriangle,
   CalendarCheck,
   CheckCircle2,
   ChevronDown,
@@ -29,15 +30,23 @@ import {
 } from '../../lib/excel';
 import type { ExportOrientation } from '../../lib/media';
 import type { StructuredExportSpec } from '../../lib/exportEngine';
-import { extractShortStaffName } from '../../lib/permissions';
+import { emailToKey, extractShortStaffName } from '../../lib/permissions';
+import {
+  createPromoProposal,
+  subscribePromoProposals,
+} from '../../lib/promoProposalFirestore';
 import {
   BUY_1_GET_1_RATE,
   calcPromoPrice,
+  findMatchingPromoProposals,
   formatDiscountRateLabel,
+  formatProposalDiscountLabel,
+  formatProposalProductName,
   isBuyOneGetOneRate,
   parsePromotionDiscountRate,
+  stripTrailingBadgeB,
 } from '../../lib/promoUtils';
-import { formatViDate } from '../../lib/scheduleMeta';
+import { formatViDate, formatYmd } from '../../lib/scheduleMeta';
 import {
   batchSyncActivePromotions,
   deleteAllPromotions,
@@ -60,6 +69,7 @@ import type {
   AuthenticatedUser,
   AuthorizedEmail,
   ProductCatalogItem,
+  PromoProposalItem,
   PromotionItem,
 } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
@@ -72,6 +82,7 @@ interface PromotionsTabProps {
   user: AuthenticatedUser;
   authorizedMembers?: AuthorizedEmail[];
   canEdit: boolean;
+  canProposePromo?: boolean;
   canDelete: boolean;
   canExport: boolean;
   canExportImage?: boolean;
@@ -197,6 +208,7 @@ export function PromotionsTab({
   user,
   authorizedMembers = [],
   canEdit,
+  canProposePromo = true,
   canDelete,
   canExport,
   canExportImage = canExport,
@@ -268,6 +280,24 @@ export function PromotionsTab({
   const [lastRealtimeSyncedAt, setLastRealtimeSyncedAt] = useState<Date | null>(() =>
     loadSavedPromoSyncTime()
   );
+
+  // Synced Promo Proposals (Đề xuất CTKM) & Duplicate Detection
+  const [promoProposals, setPromoProposals] = useState<PromoProposalItem[]>([]);
+  const [proposalModalItem, setProposalModalItem] = useState<PromotionItem | null>(null);
+  const [proposalSaving, setProposalSaving] = useState(false);
+  const [proposalConfirmDuplicate, setProposalConfirmDuplicate] = useState(false);
+  const [proposalForm, setProposalForm] = useState({
+    staffUid: user.uid,
+    staffEmail: user.email,
+    staffShortName: defaultShortPt || 'NV',
+    quantity: 1,
+    expDate: '',
+    oldDiscountRate: 0,
+    isOldBuyOneGetOne: false,
+    isParallelPromo: false,
+    regularPrice: 0,
+    reason: '',
+  });
 
   // Close Người PT suggestion dropdown on outside click
   useEffect(() => {
@@ -1250,6 +1280,216 @@ export function PromotionsTab({
   );
   const isModalBogo = isBuyOneGetOneRate(form.discountRate);
 
+  useEffect(() => {
+    const unsub = subscribePromoProposals(
+      (items) => {
+        setPromoProposals(items);
+      },
+      (err) => {
+        console.error('subscribePromoProposals error in PromotionsTab:', err);
+      }
+    );
+    return () => unsub();
+  }, []);
+
+  const resolveProposalStaff = useCallback(
+    (ptCode: string) => {
+      const rowShortPt = extractShortStaffName(ptCode) || defaultShortPt || 'NV';
+      const matchedStaff =
+        staffOptions.find(
+          (s) => normalizePromoLookupKey(s.shortName) === normalizePromoLookupKey(rowShortPt)
+        ) ||
+        staffOptions.find(
+          (s) => normalizePromoLookupKey(s.email) === normalizePromoLookupKey(user.email)
+        );
+      const resolvedEmail = matchedStaff?.email || user.email;
+      const resolvedUid =
+        normalizePromoLookupKey(resolvedEmail) === normalizePromoLookupKey(user.email)
+          ? user.uid
+          : resolvedEmail
+            ? emailToKey(resolvedEmail)
+            : user.uid;
+      return { rowShortPt, resolvedEmail, resolvedUid };
+    },
+    [staffOptions, defaultShortPt, user.email, user.uid]
+  );
+
+  const proposalDuplicateMatches = useMemo(() => {
+    if (!proposalModalItem) return [];
+    return findMatchingPromoProposals(promoProposals, {
+      productCode: proposalModalItem.productCode,
+      expDate: proposalForm.expDate,
+      oldDiscountRate: proposalForm.oldDiscountRate,
+      isOldBuyOneGetOne: proposalForm.isOldBuyOneGetOne,
+      isParallelPromo: proposalForm.isParallelPromo,
+      proposalDate: formatYmd(new Date()),
+      staffUid: proposalForm.staffUid,
+      staffEmail: proposalForm.staffEmail,
+      staffShortName: proposalForm.staffShortName,
+    });
+  }, [
+    promoProposals,
+    proposalModalItem,
+    proposalForm.expDate,
+    proposalForm.oldDiscountRate,
+    proposalForm.isOldBuyOneGetOne,
+    proposalForm.isParallelPromo,
+    proposalForm.staffUid,
+    proposalForm.staffEmail,
+    proposalForm.staffShortName,
+  ]);
+
+  useEffect(() => {
+    setProposalConfirmDuplicate(false);
+  }, [
+    proposalModalItem?.id,
+    proposalForm.expDate,
+    proposalForm.oldDiscountRate,
+    proposalForm.isOldBuyOneGetOne,
+    proposalForm.isParallelPromo,
+  ]);
+
+  const closeProposalModal = useCallback(() => {
+    if (proposalSaving) return;
+    setProposalModalItem(null);
+    setProposalConfirmDuplicate(false);
+  }, [proposalSaving]);
+
+  useEffect(() => {
+    if (!proposalModalItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !proposalSaving) {
+        closeProposalModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [proposalModalItem, proposalSaving, closeProposalModal]);
+
+  const openProposalModal = (item: PromotionItem) => {
+    markInteraction();
+    const { rowShortPt, resolvedEmail, resolvedUid } = resolveProposalStaff(item.ptCode);
+
+    const isOldBogo = isBuyOneGetOneRate(item.discountRate);
+    const oldRate = isOldBogo
+      ? 0
+      : Math.max(0, Math.min(100, Number(item.discountRate) || 0));
+    const isParallel = Boolean(item.hasBBadge);
+    const todayYmd = formatYmd(new Date());
+
+    const existingMatches = findMatchingPromoProposals(promoProposals, {
+      productCode: item.productCode,
+      expDate: item.expDate,
+      oldDiscountRate: oldRate,
+      isOldBuyOneGetOne: isOldBogo,
+      isParallelPromo: isParallel,
+      proposalDate: todayYmd,
+      staffUid: resolvedUid,
+      staffEmail: resolvedEmail,
+      staffShortName: rowShortPt,
+    });
+
+    setProposalConfirmDuplicate(false);
+    setProposalModalItem(item);
+    setProposalForm({
+      staffUid: resolvedUid,
+      staffEmail: resolvedEmail,
+      staffShortName: rowShortPt,
+      quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
+      expDate: item.expDate || '',
+      oldDiscountRate: oldRate,
+      isOldBuyOneGetOne: isOldBogo,
+      isParallelPromo: isParallel,
+      regularPrice: Math.max(0, Math.round(Number(item.regularPrice) || 0)),
+      reason: '',
+    });
+
+    if (existingMatches.length > 0) {
+      onNotify(
+        'info',
+        `Cảnh báo trùng lặp: Mã ${item.productCode}${item.expDate ? ` (HSD ${formatViDate(item.expDate)})` : ''} cùng tỷ lệ cũ, chế độ CTKM, ngày ${formatViDate(todayYmd)} và NV ${rowShortPt} đã được đề xuất (${existingMatches.length} dòng).`
+      );
+    }
+  };
+
+  const handleSubmitProposal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!proposalModalItem || proposalSaving) return;
+
+    const cleanCode = proposalModalItem.productCode.trim();
+    const cleanName = stripTrailingBadgeB(proposalModalItem.productName) || cleanCode;
+    const cleanReason = proposalForm.reason.trim();
+    if (!cleanCode) {
+      onNotify('error', 'Thiếu Mã hàng để tạo đề xuất CTKM.');
+      return;
+    }
+    if (!cleanReason) {
+      onNotify('error', 'Vui lòng nhập Lý do chạy CTKM.');
+      return;
+    }
+    if (proposalDuplicateMatches.length > 0 && !proposalConfirmDuplicate) {
+      onNotify(
+        'info',
+        `Đề xuất mã ${cleanCode}${proposalForm.expDate ? ` (HSD ${formatViDate(proposalForm.expDate)})` : ''} bị trùng lặp (cùng Mã hàng, HSD, tỷ lệ cũ, chế độ CTKM, ngày gửi & nhân sự). Vui lòng tick xác nhận trùng lặp nếu vẫn muốn gửi.`
+      );
+      return;
+    }
+
+    const cleanQty = Math.max(1, Math.round(Number(proposalForm.quantity) || 1));
+    const isOldBogo = Boolean(proposalForm.isOldBuyOneGetOne);
+    const oldRate = isOldBogo
+      ? 0
+      : Math.max(0, Math.min(100, Number(proposalForm.oldDiscountRate) || 0));
+    const cleanPrice = Math.max(0, Math.round(Number(proposalForm.regularPrice) || 0));
+
+    setProposalSaving(true);
+    try {
+      const proposalId = await createPromoProposal({
+        proposalDate: formatYmd(new Date()),
+        staffUid: proposalForm.staffUid || user.uid,
+        staffEmail: proposalForm.staffEmail || user.email,
+        staffShortName: proposalForm.staffShortName || defaultShortPt || 'NV',
+        productCode: cleanCode,
+        barcode: proposalModalItem.barcode.trim(),
+        productName: cleanName,
+        isParallelPromo: Boolean(proposalForm.isParallelPromo),
+        unit: proposalModalItem.unit.trim() || 'Hộp',
+        quantity: cleanQty,
+        expDate: proposalForm.expDate.trim(),
+        oldDiscountRate: oldRate,
+        isOldBuyOneGetOne: isOldBogo,
+        newDiscountRate: 0,
+        isBuyOneGetOne: false,
+        regularPrice: cleanPrice,
+        reason: cleanReason,
+        status: 'pending',
+        sourceExpiryId: null,
+        approvedBy: '',
+        updatedBy: user.email,
+      });
+
+      const oldRateText = formatProposalDiscountLabel(oldRate, isOldBogo);
+      onNotify(
+        'success',
+        `Đã gửi đề xuất CTKM mã ${cleanCode} (Tỷ lệ cũ: ${oldRateText}) vào mục Chờ duyệt.`
+      );
+      onLogActivity(
+        'create',
+        proposalId,
+        `Đề xuất CTKM từ Chương trình KM mã ${cleanCode} (SL ${cleanQty}, TL cũ ${oldRateText})`
+      );
+      setProposalModalItem(null);
+      setProposalConfirmDuplicate(false);
+    } catch (err) {
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Không thể gửi đề xuất CTKM.'
+      );
+    } finally {
+      setProposalSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-4" onMouseMove={markInteraction} onKeyDown={markInteraction}>
       {/* Top Realtime Status Banner */}
@@ -1944,7 +2184,9 @@ export function PromotionsTab({
                 <th className="py-3 px-3 text-right">Giá KM</th>
                 <th className="py-3 px-3">Người PT</th>
                 <th className="py-3 px-3">Trạng thái</th>
-                {canEdit && <th className="py-3 px-3 text-right">Sửa</th>}
+                {(canProposePromo || canEdit) && (
+                  <th className="py-3 px-3 text-right">Thao tác</th>
+                )}
               </tr>
             </thead>
             <tbody
@@ -1955,7 +2197,7 @@ export function PromotionsTab({
               {loading && visibleRows.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={11 + (canDelete ? 1 : 0) + (canEdit ? 1 : 0) + 1}
+                    colSpan={12 + (canDelete ? 1 : 0) + (canProposePromo || canEdit ? 1 : 0)}
                     className="py-8 text-center text-slate-500"
                   >
                     Đang tải chương trình khuyến mãi...
@@ -1964,7 +2206,7 @@ export function PromotionsTab({
               ) : visibleRows.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={11 + (canDelete ? 1 : 0) + (canEdit ? 1 : 0) + 1}
+                    colSpan={12 + (canDelete ? 1 : 0) + (canProposePromo || canEdit ? 1 : 0)}
                     className="py-10 text-center text-slate-500"
                   >
                     Chưa có sản phẩm khuyến mãi nào.
@@ -2074,21 +2316,62 @@ export function PromotionsTab({
                           <option value="ended">Đã kết thúc</option>
                         </select>
                       </td>
-                      {canEdit && (
+                      {(canProposePromo || canEdit) && (
                         <td className="py-3 px-3 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => startEditItem(item)}
-                            title="Sửa thông tin khuyến mãi"
-                            className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-medium inline-flex items-center gap-1 ${
-                              isEditingRow
-                                ? 'border-blue-600 bg-blue-600 text-white'
-                                : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
-                            }`}
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                            <span>Sửa</span>
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {canProposePromo &&
+                              (() => {
+                                const staffMeta = resolveProposalStaff(item.ptCode);
+                                const rowOldBogo = isBuyOneGetOneRate(item.discountRate);
+                                const dupList = findMatchingPromoProposals(promoProposals, {
+                                  productCode: item.productCode,
+                                  expDate: item.expDate,
+                                  oldDiscountRate: rowOldBogo ? 0 : Number(item.discountRate) || 0,
+                                  isOldBuyOneGetOne: rowOldBogo,
+                                  isParallelPromo: Boolean(item.hasBBadge),
+                                  proposalDate: formatYmd(new Date()),
+                                  staffUid: staffMeta.resolvedUid,
+                                  staffEmail: staffMeta.resolvedEmail,
+                                  staffShortName: staffMeta.rowShortPt,
+                                });
+                                const hasDuplicate = dupList.length > 0;
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => openProposalModal(item)}
+                                    title={
+                                      hasDuplicate
+                                        ? `Đã có ${dupList.length} đề xuất CTKM trùng lặp hôm nay (nhấn để xem hoặc đề xuất thêm)`
+                                        : 'Đề xuất CTKM cho mã hàng này'
+                                    }
+                                    aria-label={`Đề xuất CTKM mã ${item.productCode}`}
+                                    className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                                      hasDuplicate
+                                        ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                        : 'border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100'
+                                    }`}
+                                  >
+                                    <Tag className="h-3.5 w-3.5" />
+                                    <span>ĐX CTKM</span>
+                                  </button>
+                                );
+                              })()}
+                            {canEdit && (
+                              <button
+                                type="button"
+                                onClick={() => startEditItem(item)}
+                                title="Sửa thông tin khuyến mãi"
+                                className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
+                                  isEditingRow
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                                }`}
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                                <span>Sửa</span>
+                              </button>
+                            )}
+                          </div>
                         </td>
                       )}
                     </tr>
@@ -2259,20 +2542,54 @@ export function PromotionsTab({
                     </div>
                   </div>
 
-                  {canEdit && (
-                    <div className="flex justify-end pt-1">
-                      <button
-                        type="button"
-                        onClick={() => startEditItem(item)}
-                        className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 ${
-                          isEditingRow
-                            ? 'border-blue-600 bg-blue-600 text-white'
-                            : 'border-blue-200 bg-blue-50 text-blue-700'
-                        }`}
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                        <span>Điều chỉnh</span>
-                      </button>
+                  {(canProposePromo || canEdit) && (
+                    <div className="flex justify-end gap-2 pt-1">
+                      {canProposePromo &&
+                        (() => {
+                          const staffMeta = resolveProposalStaff(item.ptCode);
+                          const rowOldBogo = isBuyOneGetOneRate(item.discountRate);
+                          const dupList = findMatchingPromoProposals(promoProposals, {
+                            productCode: item.productCode,
+                            expDate: item.expDate,
+                            oldDiscountRate: rowOldBogo ? 0 : Number(item.discountRate) || 0,
+                            isOldBuyOneGetOne: rowOldBogo,
+                            isParallelPromo: Boolean(item.hasBBadge),
+                            proposalDate: formatYmd(new Date()),
+                            staffUid: staffMeta.resolvedUid,
+                            staffEmail: staffMeta.resolvedEmail,
+                            staffShortName: staffMeta.rowShortPt,
+                          });
+                          const hasDuplicate = dupList.length > 0;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => openProposalModal(item)}
+                              aria-label={`Đề xuất CTKM mã ${item.productCode}`}
+                              className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 ${
+                                hasDuplicate
+                                  ? 'border-amber-300 bg-amber-50 text-amber-800'
+                                  : 'border-sky-200 bg-sky-50 text-sky-700'
+                              }`}
+                            >
+                              <Tag className="h-3.5 w-3.5" />
+                              <span>ĐX CTKM</span>
+                            </button>
+                          );
+                        })()}
+                      {canEdit && (
+                        <button
+                          type="button"
+                          onClick={() => startEditItem(item)}
+                          className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 ${
+                            isEditingRow
+                              ? 'border-blue-600 bg-blue-600 text-white'
+                              : 'border-blue-200 bg-blue-50 text-blue-700'
+                          }`}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          <span>Điều chỉnh</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2575,6 +2892,357 @@ export function PromotionsTab({
                   : editingId
                     ? 'Lưu điều chỉnh'
                     : 'Lưu khuyến mãi'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Đề xuất CTKM từ Chương trình khuyến mãi */}
+      {proposalModalItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-[1px] p-3 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="promo-tab-proposal-modal-title"
+          onClick={closeProposalModal}
+        >
+          <form
+            onSubmit={(e) => void handleSubmitProposal(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden flex flex-col max-h-[92vh]"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 bg-slate-50/70 flex items-start justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Tag className="h-4 w-4 text-sky-600 shrink-0" />
+                  <h3
+                    id="promo-tab-proposal-modal-title"
+                    className="text-base font-bold text-slate-900 truncate"
+                  >
+                    Đề xuất CTKM từ Chương trình khuyến mãi
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Thông tin được lấy từ mã hàng đang chọn và đồng bộ trực tiếp vào bảng chờ duyệt Đề xuất CTKM. Tỷ lệ mới sẽ được thiết lập khi duyệt.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={proposalSaving}
+                onClick={closeProposalModal}
+                aria-label="Đóng cửa sổ"
+                className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="h-4.5 w-4.5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              {/* Pre-filled SKU summary */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-bold text-sky-700 bg-white border border-sky-200 px-2 py-0.5 rounded">
+                      {proposalModalItem.productCode}
+                    </span>
+                    {proposalModalItem.barcode && (
+                      <span className="font-mono text-slate-600">
+                        MV: {proposalModalItem.barcode}
+                      </span>
+                    )}
+                    <span className="text-slate-600">
+                      ĐVT: <strong>{proposalModalItem.unit || 'Hộp'}</strong>
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 text-slate-600">
+                    <span>
+                      HSD:{' '}
+                      <strong className="font-mono tabular-nums text-slate-900">
+                        {proposalForm.expDate
+                          ? formatViDate(proposalForm.expDate)
+                          : '—'}
+                      </strong>
+                    </span>
+                    <span>
+                      NV PT:{' '}
+                      <strong className="text-slate-900">
+                        {proposalForm.staffShortName}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+                <p className="text-sm font-bold text-slate-900">
+                  {formatProposalProductName(
+                    stripTrailingBadgeB(proposalModalItem.productName),
+                    proposalForm.isParallelPromo
+                  ) || proposalModalItem.productCode}
+                </p>
+              </div>
+
+              {/* Duplicate Warning Banner */}
+              {proposalDuplicateMatches.length > 0 && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-xs text-amber-900">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-1">
+                      <p className="font-bold">
+                        Cảnh báo trùng lặp: Mã {proposalModalItem.productCode}
+                        {proposalForm.expDate
+                          ? ` (HSD ${formatViDate(proposalForm.expDate)})`
+                          : ''}{' '}
+                        · TL cũ{' '}
+                        {formatProposalDiscountLabel(
+                          proposalForm.oldDiscountRate,
+                          proposalForm.isOldBuyOneGetOne
+                        )}{' '}
+                        · {proposalForm.isParallelPromo ? 'Song song (B)' : 'Thường'}{' '}
+                        · NV {proposalForm.staffShortName} trong hôm nay đã có{' '}
+                        {proposalDuplicateMatches.length} đề xuất trùng!
+                      </p>
+                      <ul className="space-y-0.5 text-[11px] text-amber-800">
+                        {proposalDuplicateMatches.slice(0, 3).map((dup) => (
+                          <li key={dup.id}>
+                            · {formatViDate(dup.proposalDate)} · NV:{' '}
+                            <strong>{dup.staffShortName}</strong> ·{' '}
+                            {dup.sourceExpiryId
+                              ? 'Từ Kiểm soát HSD'
+                              : 'Từ Đề xuất CTKM'}{' '}
+                            ·{' '}
+                            <strong>
+                              {dup.status === 'approved'
+                                ? `Đã duyệt (${formatProposalDiscountLabel(dup.newDiscountRate, dup.isBuyOneGetOne)})`
+                                : dup.status === 'rejected'
+                                  ? 'Từ chối'
+                                  : `Chờ duyệt (TL cũ: ${formatProposalDiscountLabel(dup.oldDiscountRate, dup.isOldBuyOneGetOne)})`}
+                            </strong>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 pt-1 cursor-pointer select-none font-semibold text-amber-950">
+                    <input
+                      type="checkbox"
+                      checked={proposalConfirmDuplicate}
+                      onChange={(e) => setProposalConfirmDuplicate(e.target.checked)}
+                      className="h-4 w-4 rounded border-amber-400 text-amber-600 focus:ring-amber-600"
+                    />
+                    <span>
+                      Xác nhận vẫn gửi đề xuất trùng mã hàng &amp; hạn sử dụng này
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              {/* Parallel promo checkbox */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <label className="inline-flex items-center gap-2.5 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100/80 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={proposalForm.isParallelPromo}
+                    onChange={(e) =>
+                      setProposalForm((prev) => ({
+                        ...prev,
+                        isParallelPromo: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+                  />
+                  <Sparkles className="h-4 w-4 text-sky-600 shrink-0" />
+                  <span className="text-xs font-semibold text-slate-800">
+                    Chế độ CTKM song song (thêm{' '}
+                    <span className="font-mono text-sky-700">(B)</span>)
+                  </span>
+                </label>
+              </div>
+
+              {/* Fields: Số lượng, Hạn sử dụng, Tỷ lệ cũ (only), Giá bán */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Số lượng *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={999999}
+                    required
+                    value={proposalForm.quantity}
+                    onChange={(e) =>
+                      setProposalForm((prev) => ({
+                        ...prev,
+                        quantity: Math.max(1, Math.round(Number(e.target.value) || 1)),
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Hạn sử dụng
+                  </label>
+                  <input
+                    type="date"
+                    value={proposalForm.expDate}
+                    onChange={(e) =>
+                      setProposalForm((prev) => ({ ...prev, expDate: e.target.value }))
+                    }
+                    className="w-full min-h-[42px] px-2.5 py-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {proposalForm.isOldBuyOneGetOne ? 'Tỷ lệ cũ' : 'Tỷ lệ cũ (%)'}
+                  </label>
+                  {proposalForm.isOldBuyOneGetOne ? (
+                    <div className="w-full min-h-[42px] px-2.5 py-2 text-xs font-bold text-amber-800 bg-amber-50 border border-amber-300 rounded-lg flex items-center justify-between gap-1">
+                      <span>Mua 1 tặng 1</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setProposalForm((prev) => ({
+                            ...prev,
+                            isOldBuyOneGetOne: false,
+                            oldDiscountRate: 0,
+                          }))
+                        }
+                        title="Đổi sang nhập %"
+                        aria-label="Tắt Mua 1 tặng 1 tỷ lệ cũ"
+                        className="text-amber-700 hover:text-amber-950 p-0.5 rounded cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step="0.5"
+                        value={proposalForm.oldDiscountRate}
+                        onChange={(e) =>
+                          setProposalForm((prev) => ({
+                            ...prev,
+                            oldDiscountRate: Math.max(
+                              0,
+                              Math.min(100, Number(e.target.value) || 0)
+                            ),
+                          }))
+                        }
+                        className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setProposalForm((prev) => ({
+                            ...prev,
+                            isOldBuyOneGetOne: true,
+                            oldDiscountRate: 0,
+                          }))
+                        }
+                        className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 text-[11px] font-semibold cursor-pointer"
+                      >
+                        <Tag className="h-3 w-3 shrink-0" />
+                        <span>CTKM Mua 1 tặng 1</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Giá bán (VNĐ)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={proposalForm.regularPrice}
+                    onChange={(e) =>
+                      setProposalForm((prev) => ({
+                        ...prev,
+                        regularPrice: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+              </div>
+
+              {/* Price Summary */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                <div>
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Đơn giá bán
+                  </p>
+                  <p className="mt-0.5 text-sm font-bold text-slate-900 font-mono tabular-nums">
+                    {Math.round(proposalForm.regularPrice).toLocaleString('vi-VN')} đ
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Tổng giá bán
+                  </p>
+                  <p className="mt-0.5 text-sm font-bold text-slate-900 font-mono tabular-nums">
+                    {Math.round(
+                      Math.max(1, proposalForm.quantity) *
+                        Math.max(0, proposalForm.regularPrice)
+                    ).toLocaleString('vi-VN')}{' '}
+                    đ
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] font-medium text-slate-600">
+                    Tỷ lệ mới &amp; Giá KM
+                  </p>
+                  <p className="mt-0.5 text-xs font-semibold text-amber-700">
+                    Thiết lập khi duyệt đề xuất
+                  </p>
+                </div>
+              </div>
+
+              {/* Lý do chạy CTKM */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Lý do chạy CTKM *
+                </label>
+                <textarea
+                  required
+                  rows={2}
+                  maxLength={500}
+                  value={proposalForm.reason}
+                  onChange={(e) =>
+                    setProposalForm((prev) => ({ ...prev, reason: e.target.value }))
+                  }
+                  placeholder="Ví dụ: Đề xuất gia hạn hoặc điều chỉnh tỷ lệ khuyến mãi..."
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={proposalSaving}
+                onClick={closeProposalModal}
+                className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  proposalSaving ||
+                  (proposalDuplicateMatches.length > 0 &&
+                    !proposalConfirmDuplicate)
+                }
+                className="min-h-[40px] px-5 py-2 rounded-lg bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+              >
+                {proposalSaving ? 'Đang gửi...' : 'Gửi đề xuất CTKM'}
               </button>
             </div>
           </form>

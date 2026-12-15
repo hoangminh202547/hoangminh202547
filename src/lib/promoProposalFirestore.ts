@@ -50,15 +50,20 @@ function mapPromoProposal(
 ): PromoProposalItem {
   const quantity = Math.max(1, Math.round(Number(data.quantity) || 1));
   const regularPrice = Math.max(0, Math.round(Number(data.regularPrice) || 0));
-  const oldDiscountRate = Math.max(
-    0,
-    Math.min(100, Number(data.oldDiscountRate) || 0)
+  const isOldBuyOneGetOne = Boolean(data.isOldBuyOneGetOne);
+  const isBuyOneGetOne = Boolean(data.isBuyOneGetOne);
+  const oldDiscountRate = isOldBuyOneGetOne
+    ? 0
+    : Math.max(0, Math.min(100, Number(data.oldDiscountRate) || 0));
+  const newDiscountRate = isBuyOneGetOne
+    ? 0
+    : Math.max(0, Math.min(100, Number(data.newDiscountRate) || 0));
+  const computed = calcProposalLineTotals(
+    quantity,
+    regularPrice,
+    newDiscountRate,
+    isBuyOneGetOne
   );
-  const newDiscountRate = Math.max(
-    0,
-    Math.min(100, Number(data.newDiscountRate) || 0)
-  );
-  const computed = calcProposalLineTotals(quantity, regularPrice, newDiscountRate);
 
   return {
     id,
@@ -77,10 +82,13 @@ function mapPromoProposal(
     quantity,
     expDate: String(data.expDate || ''),
     oldDiscountRate,
+    isOldBuyOneGetOne,
     newDiscountRate,
+    isBuyOneGetOne,
     regularPrice,
-    promoPrice:
-      typeof data.promoPrice === 'number' && Number.isFinite(data.promoPrice)
+    promoPrice: isBuyOneGetOne
+      ? regularPrice
+      : typeof data.promoPrice === 'number' && Number.isFinite(data.promoPrice)
         ? Math.max(0, Math.round(data.promoPrice))
         : computed.promoPrice,
     totalRegularPrice:
@@ -159,7 +167,9 @@ export interface PromoProposalInput {
   quantity: number;
   expDate: string;
   oldDiscountRate: number;
+  isOldBuyOneGetOne?: boolean;
   newDiscountRate: number;
+  isBuyOneGetOne?: boolean;
   regularPrice: number;
   reason: string;
   status?: PromoProposalStatus;
@@ -182,15 +192,20 @@ function normalizeProposalPayload(input: PromoProposalInput) {
     0,
     Math.min(1000000000, Math.round(Number(input.regularPrice) || 0))
   );
-  const oldDiscountRate = Math.max(
-    0,
-    Math.min(100, Number(input.oldDiscountRate) || 0)
+  const isOldBuyOneGetOne = Boolean(input.isOldBuyOneGetOne);
+  const isBuyOneGetOne = Boolean(input.isBuyOneGetOne);
+  const oldDiscountRate = isOldBuyOneGetOne
+    ? 0
+    : Math.max(0, Math.min(100, Number(input.oldDiscountRate) || 0));
+  const newDiscountRate = isBuyOneGetOne
+    ? 0
+    : Math.max(0, Math.min(100, Number(input.newDiscountRate) || 0));
+  const totals = calcProposalLineTotals(
+    quantity,
+    regularPrice,
+    newDiscountRate,
+    isBuyOneGetOne
   );
-  const newDiscountRate = Math.max(
-    0,
-    Math.min(100, Number(input.newDiscountRate) || 0)
-  );
-  const totals = calcProposalLineTotals(quantity, regularPrice, newDiscountRate);
 
   const cleanShortName = (
     extractShortStaffName(input.staffShortName, input.staffEmail) || 'NV'
@@ -214,7 +229,9 @@ function normalizeProposalPayload(input: PromoProposalInput) {
     quantity,
     expDate: input.expDate.trim().slice(0, 10),
     oldDiscountRate: Math.round(oldDiscountRate * 100) / 100,
+    isOldBuyOneGetOne,
     newDiscountRate: Math.round(newDiscountRate * 100) / 100,
+    isBuyOneGetOne,
     regularPrice,
     promoPrice: totals.promoPrice,
     totalRegularPrice: totals.totalRegularPrice,

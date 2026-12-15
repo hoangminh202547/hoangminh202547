@@ -571,10 +571,11 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'proposalDate', 'staffUid', 'staffEmail', 'staffShortName',
           'productCode', 'barcode', 'productName', 'isParallelPromo',
-          'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
-          'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
-          'reason', 'status', 'sourceExpiryId', 'approvedBy', 'approvedAt',
-          'rejectionReason', 'memberUids', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+          'unit', 'quantity', 'expDate', 'oldDiscountRate', 'isOldBuyOneGetOne', 'newDiscountRate',
+          'isBuyOneGetOne', 'regularPrice', 'promoPrice', 'totalRegularPrice',
+          'totalPromoPrice', 'reason', 'status', 'sourceExpiryId', 'approvedBy',
+          'approvedAt', 'rejectionReason', 'memberUids', 'createdBy', 'updatedBy',
+          'createdAt', 'updatedAt'
         ])
         && isValidYmdId(data.proposalDate)
         && isValidId(data.staffUid)
@@ -603,9 +604,11 @@ service cloud.firestore {
         && data.oldDiscountRate is number
         && data.oldDiscountRate >= 0
         && data.oldDiscountRate <= 100
+        && (!('isOldBuyOneGetOne' in data) || data.isOldBuyOneGetOne is bool)
         && data.newDiscountRate is number
         && data.newDiscountRate >= 0
         && data.newDiscountRate <= 100
+        && (!('isBuyOneGetOne' in data) || (data.isBuyOneGetOne is bool && (data.isBuyOneGetOne == false || data.promoPrice == data.regularPrice)))
         && data.regularPrice is number
         && data.regularPrice >= 0
         && data.regularPrice <= 1000000000
@@ -948,15 +951,14 @@ service cloud.firestore {
               (incoming().diff(existing()).affectedKeys().hasOnly([
                 'proposalDate', 'staffUid', 'staffEmail', 'staffShortName',
                 'productCode', 'barcode', 'productName', 'isParallelPromo',
-                'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
-                'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
-                'reason', 'status', 'sourceExpiryId', 'approvedBy', 'approvedAt',
-                'rejectionReason', 'memberUids', 'updatedBy', 'updatedAt'
+                'unit', 'quantity', 'expDate', 'oldDiscountRate', 'isOldBuyOneGetOne', 'newDiscountRate',
+                'isBuyOneGetOne', 'regularPrice', 'promoPrice', 'totalRegularPrice',
+                'totalPromoPrice', 'reason', 'status', 'sourceExpiryId', 'approvedBy',
+                'approvedAt', 'rejectionReason', 'memberUids', 'updatedBy', 'updatedAt'
               ]))
             )) ||
-          // Tier 2: Regular staff can only edit their own pending proposal without self-approving
-          ((existing().createdBy == request.auth.uid || existing().staffUid == request.auth.uid)
-            && existing().status == 'pending'
+          // Tier 2: Authorized non-viewer staff can edit pending proposals without self-approving; approved/rejected are read-only
+          (existing().status == 'pending'
             && incoming().status == 'pending'
             && incoming().approvedBy == ''
             && incoming().approvedAt == null
@@ -964,9 +966,9 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'proposalDate', 'staffUid', 'staffEmail', 'staffShortName',
               'productCode', 'barcode', 'productName', 'isParallelPromo',
-              'unit', 'quantity', 'expDate', 'oldDiscountRate', 'newDiscountRate',
-              'regularPrice', 'promoPrice', 'totalRegularPrice', 'totalPromoPrice',
-              'reason', 'rejectionReason', 'memberUids', 'updatedBy', 'updatedAt'
+              'unit', 'quantity', 'expDate', 'oldDiscountRate', 'isOldBuyOneGetOne', 'newDiscountRate',
+              'isBuyOneGetOne', 'regularPrice', 'promoPrice', 'totalRegularPrice',
+              'totalPromoPrice', 'reason', 'rejectionReason', 'memberUids', 'updatedBy', 'updatedAt'
             ]))
         );
       allow delete: if isAuthorizedUser() && !isViewer() && isValidId(proposalId)
@@ -974,7 +976,11 @@ service cloud.firestore {
           isManagerOrAdmin()
           || (
             (!('status' in existing()) || existing().status == 'pending')
-            && (existing().createdBy == request.auth.uid || existing().staffUid == request.auth.uid)
+            && (
+              existing().createdBy == request.auth.uid ||
+              existing().staffUid == request.auth.uid ||
+              (existing().staffEmail.size() > 0 && existing().staffEmail.lower() == request.auth.token.email.lower())
+            )
           )
         );
     }

@@ -3611,6 +3611,7 @@ function MainApp() {
                 user={currentUser}
                 authorizedMembers={authorizedMembers}
                 canEdit={permissions.role !== 'staff'}
+                canProposePromo={canSeeTab('promoProposals')}
                 canDelete={
                   permissions.role === 'store_manager' ||
                   permissions.role === 'supervisor'

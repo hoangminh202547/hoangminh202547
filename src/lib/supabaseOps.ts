@@ -2,6 +2,7 @@ import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
 import { useEffect, useRef } from 'react';
 import { appCache } from './cache';
 import { SUPER_ADMIN_EMAIL, extractShortStaffName, normalizeEmail } from './permissions';
+import { extractReturnWithdrawalAlerts } from './returnUtils';
 import {
   formatSupabaseReadError,
   formatSupabaseWriteError,
@@ -19,6 +20,7 @@ import type {
   ProductCatalogItem,
   PromotionItem,
   ReturnRecordItem,
+  ReturnWithdrawalAlertItem,
   ShiftDefinition,
   StorageFileEntry,
   SupplierPolicyItem,
@@ -541,6 +543,7 @@ export interface OverviewSummary {
   processingReturnsCount: number;
   activePromosCount: number;
   tomorrowWithdrawPromos: PromotionItem[];
+  tomorrowWithdrawReturns: ReturnWithdrawalAlertItem[];
 }
 
 export async function fetchOverviewSummary(
@@ -570,65 +573,85 @@ export async function fetchOverviewSummary(
     in30Days.getDate()
   ).padStart(2, '0')}`;
 
-  recordClientDbOp(8);
-  const [schedResInitial, attRes, myFbCount, teamFbCount, expCount, retCount, promoCount, tomorrowPromosRes] =
-    await Promise.all([
+  recordClientDbOp(9);
+  const [
+    schedResInitial,
+    attRes,
+    myFbCount,
+    teamFbCount,
+    expCount,
+    retCount,
+    promoCount,
+    tomorrowPromosRes,
+    processingReturnsRes,
+  ] = await Promise.all([
+    client
+      .from('work_schedules')
+      .select('id,title,start_time,end_time,is_day_off,status')
+      .eq('work_date', todayStr)
+      .ilike('owner_email', cleanEmail)
+      .neq('status', 'cancelled')
+      .limit(50),
+    client
+      .from('attendance_logs')
+      .select('id,shift_name,check_in_at,status')
+      .eq('work_date', todayStr)
+      .ilike('owner_email', cleanEmail)
+      .order('check_in_at', { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    runCountHeadWithFallback((countMode) =>
       client
-        .from('work_schedules')
-        .select('id,title,start_time,end_time,is_day_off,status')
-        .eq('work_date', todayStr)
+        .from('customer_feedbacks')
+        .select('id', { count: countMode, head: true })
+        .eq('feedback_date', todayStr)
         .ilike('owner_email', cleanEmail)
-        .neq('status', 'cancelled')
-        .limit(50),
+    ),
+    runCountHeadWithFallback((countMode) =>
       client
-        .from('attendance_logs')
-        .select('id,shift_name,check_in_at,status')
-        .eq('work_date', todayStr)
-        .ilike('owner_email', cleanEmail)
-        .order('check_in_at', { ascending: false })
-        .limit(1)
-        .maybeSingle(),
-      runCountHeadWithFallback((countMode) =>
-        client
-          .from('customer_feedbacks')
-          .select('id', { count: countMode, head: true })
-          .eq('feedback_date', todayStr)
-          .ilike('owner_email', cleanEmail)
-      ),
-      runCountHeadWithFallback((countMode) =>
-        client
-          .from('customer_feedbacks')
-          .select('id', { count: countMode, head: true })
-          .eq('feedback_date', todayStr)
-      ),
-      runCountHeadWithFallback((countMode) =>
-        client
-          .from('expiry_tracking')
-          .select('id', { count: countMode, head: true })
-          .lte('exp_date', thresholdStr)
-      ),
-      runCountHeadWithFallback((countMode) =>
-        client
-          .from('return_records')
-          .select('id', { count: countMode, head: true })
-          .eq('progress', 'processing')
-      ),
-      runCountHeadWithFallback((countMode) =>
-        client
-          .from('promotions')
-          .select('id', { count: countMode, head: true })
-          .eq('status', 'active')
-      ),
+        .from('customer_feedbacks')
+        .select('id', { count: countMode, head: true })
+        .eq('feedback_date', todayStr)
+    ),
+    runCountHeadWithFallback((countMode) =>
+      client
+        .from('expiry_tracking')
+        .select('id', { count: countMode, head: true })
+        .lte('exp_date', thresholdStr)
+    ),
+    runCountHeadWithFallback((countMode) =>
+      client
+        .from('return_records')
+        .select('id', { count: countMode, head: true })
+        .eq('progress', 'processing')
+    ),
+    runCountHeadWithFallback((countMode) =>
       client
         .from('promotions')
-        .select(
-          'id,product_code,barcode,product_name,has_b_badge,unit,exp_date,quantity,discount_rate,regular_price,promo_price,pt_code,status,updated_by,created_at,updated_at'
-        )
-        .eq('exp_date', tomorrowStr)
-        .neq('status', 'ended')
-        .order('product_code', { ascending: true })
-        .limit(200),
-    ]);
+        .select('id', { count: countMode, head: true })
+        .eq('status', 'active')
+    ),
+    client
+      .from('promotions')
+      .select(
+        'id,product_code,barcode,product_name,has_b_badge,unit,exp_date,quantity,discount_rate,regular_price,promo_price,pt_code,status,updated_by,created_at,updated_at'
+      )
+      .eq('exp_date', tomorrowStr)
+      .neq('status', 'ended')
+      .order('product_code', { ascending: true })
+      .limit(200),
+    fetchAllRowsInChunks(
+      (from, to) =>
+        client
+          .from('return_records')
+          .select(RETURN_COLUMNS_LEGACY)
+          .eq('progress', 'processing')
+          .order('reported_date', { ascending: true })
+          .range(from, to),
+      5000,
+      1000
+    ),
+  ]);
 
   let schedRes = schedResInitial;
   if (
@@ -657,6 +680,14 @@ export async function fetchOverviewSummary(
     ? tomorrowPromosRes.data.map((r) => mapPromotion(r as Record<string, unknown>))
     : [];
 
+  const processingReturnRecords = !processingReturnsRes.error
+    ? processingReturnsRes.rows.map((r) => mapReturnRecord(r))
+    : [];
+  const tomorrowWithdrawReturns = extractReturnWithdrawalAlerts(
+    processingReturnRecords,
+    tomorrowStr
+  );
+
   const summary: OverviewSummary = {
     todayDate: todayStr,
     tomorrowDate: tomorrowStr,
@@ -682,6 +713,7 @@ export async function fetchOverviewSummary(
     processingReturnsCount: retCount,
     activePromosCount: promoCount,
     tomorrowWithdrawPromos,
+    tomorrowWithdrawReturns,
   };
   appCache.set(cacheKey, summary, 20_000);
   return summary;

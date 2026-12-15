@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Download,
@@ -44,9 +45,12 @@ import {
   subscribePromoProposals,
 } from '../../lib/promoProposalFirestore';
 import {
-  calcProposalLineTotals,
+  buildExpiryPromoNoteTag,
+  findMatchingPromoProposals,
+  formatProposalDiscountLabel,
   formatProposalProductName,
   mergeExpiryPromoNote,
+  stripExpiryPromoNoteTag,
   stripTrailingBadgeB,
 } from '../../lib/promoUtils';
 import {
@@ -391,6 +395,7 @@ export function ExpiryControlTab({
   const [promoModalItem, setPromoModalItem] = useState<ExpiryTrackingItem | null>(null);
   const [promoSaving, setPromoSaving] = useState(false);
   const [promoLookupLoading, setPromoLookupLoading] = useState(false);
+  const [promoConfirmDuplicate, setPromoConfirmDuplicate] = useState(false);
   const promoModalTokenRef = useRef(0);
   const [promoForm, setPromoForm] = useState({
     staffUid: user.uid,
@@ -398,7 +403,7 @@ export function ExpiryControlTab({
     staffShortName: defaultShortPt,
     quantity: 1,
     oldDiscountRate: 0,
-    newDiscountRate: 20,
+    isOldBuyOneGetOne: false,
     isParallelPromo: false,
     regularPrice: 0,
     reason: '',
@@ -855,24 +860,77 @@ export function ExpiryControlTab({
     return () => unsub();
   }, []);
 
+  const sortedPromoProposals = useMemo(() => {
+    const recencyKey = (p: PromoProposalItem) =>
+      p.createdAt || p.updatedAt || `${p.proposalDate || '9999-12-31'}T99:99:99.999Z`;
+    return [...promoProposals].sort((a, b) => {
+      const timeCmp = recencyKey(b).localeCompare(recencyKey(a));
+      if (timeCmp !== 0) return timeCmp;
+      return b.proposalDate.localeCompare(a.proposalDate);
+    });
+  }, [promoProposals]);
+
+  const resolveLatestProposalForExpiry = useCallback(
+    (item: ExpiryTrackingItem): PromoProposalItem | undefined => {
+      for (const p of sortedPromoProposals) {
+        if (p.sourceExpiryId && p.sourceExpiryId === item.id) {
+          return p;
+        }
+      }
+      return undefined;
+    },
+    [sortedPromoProposals]
+  );
+
   const latestProposalByExpiryId = useMemo(() => {
     const map = new Map<string, PromoProposalItem>();
-    for (const p of promoProposals) {
-      if (p.sourceExpiryId && !map.has(p.sourceExpiryId)) {
-        map.set(p.sourceExpiryId, p);
+    for (const r of rows) {
+      const latest = resolveLatestProposalForExpiry(r);
+      if (latest) {
+        map.set(r.id, latest);
       }
     }
     return map;
-  }, [promoProposals]);
+  }, [rows, resolveLatestProposalForExpiry]);
 
-  const promoPreviewTotals = useMemo(
+  const promoDuplicateMatches = useMemo(() => {
+    if (!promoModalItem) return [];
+    return findMatchingPromoProposals(promoProposals, {
+      productCode: promoModalItem.productCode,
+      expDate: promoModalItem.expDate,
+      oldDiscountRate: promoForm.oldDiscountRate,
+      isOldBuyOneGetOne: promoForm.isOldBuyOneGetOne,
+      isParallelPromo: promoForm.isParallelPromo,
+      proposalDate: formatYmd(new Date()),
+      staffUid: promoForm.staffUid,
+      staffEmail: promoForm.staffEmail,
+      staffShortName: promoForm.staffShortName,
+    });
+  }, [
+    promoModalItem,
+    promoProposals,
+    promoForm.oldDiscountRate,
+    promoForm.isOldBuyOneGetOne,
+    promoForm.isParallelPromo,
+    promoForm.staffUid,
+    promoForm.staffEmail,
+    promoForm.staffShortName,
+  ]);
+
+  useEffect(() => {
+    setPromoConfirmDuplicate(false);
+  }, [
+    promoModalItem?.id,
+    promoForm.oldDiscountRate,
+    promoForm.isOldBuyOneGetOne,
+    promoForm.isParallelPromo,
+  ]);
+
+  const promoTotalRegularPrice = useMemo(
     () =>
-      calcProposalLineTotals(
-        promoForm.quantity,
-        promoForm.regularPrice,
-        promoForm.newDiscountRate
-      ),
-    [promoForm.quantity, promoForm.regularPrice, promoForm.newDiscountRate]
+      Math.max(1, Math.round(Number(promoForm.quantity) || 1)) *
+      Math.max(0, Math.round(Number(promoForm.regularPrice) || 0)),
+    [promoForm.quantity, promoForm.regularPrice]
   );
 
   const promoPreviewDisplayName = useMemo(
@@ -889,6 +947,7 @@ export function ExpiryControlTab({
     promoModalTokenRef.current += 1;
     setPromoModalItem(null);
     setPromoLookupLoading(false);
+    setPromoConfirmDuplicate(false);
   }, [promoSaving]);
 
   useEffect(() => {
@@ -926,13 +985,30 @@ export function ExpiryControlTab({
           ? emailToKey(resolvedEmail)
           : user.uid;
 
-    const existingProposal = latestProposalByExpiryId.get(item.id);
+    const existingProposal = resolveLatestProposalForExpiry(item);
     const initialQty = Math.max(1, Math.round(Number(item.quantity) || 1));
     const initialPrice =
       matchedCat && matchedCat.price > 0
         ? matchedCat.price
         : existingProposal?.regularPrice || 0;
+    const initialOldBogo = Boolean(existingProposal?.isOldBuyOneGetOne);
+    const initialOldRate = initialOldBogo ? 0 : existingProposal?.oldDiscountRate ?? 0;
+    const initialParallel = existingProposal?.isParallelPromo ?? false;
+    const todayYmd = formatYmd(new Date());
 
+    const duplicateMatches = findMatchingPromoProposals(promoProposals, {
+      productCode: item.productCode,
+      expDate: item.expDate,
+      oldDiscountRate: initialOldRate,
+      isOldBuyOneGetOne: initialOldBogo,
+      isParallelPromo: initialParallel,
+      proposalDate: todayYmd,
+      staffUid: resolvedUid,
+      staffEmail: resolvedEmail,
+      staffShortName: rowShortPt,
+    });
+
+    setPromoConfirmDuplicate(false);
     setPromoModalItem({
       ...item,
       barcode: matchedCat?.barcode || item.barcode,
@@ -944,14 +1020,21 @@ export function ExpiryControlTab({
       staffEmail: resolvedEmail,
       staffShortName: rowShortPt,
       quantity: initialQty,
-      oldDiscountRate: existingProposal?.oldDiscountRate ?? 0,
-      newDiscountRate: existingProposal?.newDiscountRate ?? 20,
-      isParallelPromo: existingProposal?.isParallelPromo ?? false,
+      oldDiscountRate: initialOldRate,
+      isOldBuyOneGetOne: initialOldBogo,
+      isParallelPromo: initialParallel,
       regularPrice: initialPrice,
       reason: item.expDate
         ? `Hàng cận date (HSD ${formatViDate(item.expDate)})`
         : 'Hàng cận date cần đẩy bán nhanh',
     });
+
+    if (duplicateMatches.length > 0) {
+      onNotify(
+        'info',
+        `Cảnh báo trùng lặp: Mã ${item.productCode}${item.expDate ? ` (HSD ${formatViDate(item.expDate)})` : ''} cùng tỷ lệ cũ, chế độ CTKM, ngày ${formatViDate(todayYmd)} và NV ${rowShortPt} đã có ${duplicateMatches.length} đề xuất trước đó.`
+      );
+    }
 
     if (!client) return;
     const token = promoModalTokenRef.current + 1;
@@ -983,6 +1066,15 @@ export function ExpiryControlTab({
           );
         }
 
+        const nextOldBogo =
+          activePromoRate !== null ? activePromoRate <= 0 : initialOldBogo;
+        const nextOldRate =
+          activePromoRate !== null
+            ? activePromoRate <= 0
+              ? 0
+              : activePromoRate
+            : initialOldRate;
+
         setPromoForm((prev) => ({
           ...prev,
           regularPrice:
@@ -991,9 +1083,29 @@ export function ExpiryControlTab({
               : directCat?.price && directCat.price > 0
                 ? directCat.price
                 : prev.regularPrice,
-          oldDiscountRate:
-            activePromoRate !== null ? activePromoRate : prev.oldDiscountRate,
+          isOldBuyOneGetOne: nextOldBogo,
+          oldDiscountRate: nextOldRate,
         }));
+
+        if (activePromoRate !== null && duplicateMatches.length === 0) {
+          const postLookupDupes = findMatchingPromoProposals(promoProposals, {
+            productCode: item.productCode,
+            expDate: item.expDate,
+            oldDiscountRate: nextOldRate,
+            isOldBuyOneGetOne: nextOldBogo,
+            isParallelPromo: initialParallel,
+            proposalDate: todayYmd,
+            staffUid: resolvedUid,
+            staffEmail: resolvedEmail,
+            staffShortName: rowShortPt,
+          });
+          if (postLookupDupes.length > 0) {
+            onNotify(
+              'info',
+              `Cảnh báo trùng lặp: Mã ${item.productCode}${item.expDate ? ` (HSD ${formatViDate(item.expDate)})` : ''} cùng tỷ lệ cũ, chế độ CTKM, ngày ${formatViDate(todayYmd)} và NV ${rowShortPt} đã có ${postLookupDupes.length} đề xuất trước đó.`
+            );
+          }
+        }
       } finally {
         if (promoModalTokenRef.current === token) {
           setPromoLookupLoading(false);
@@ -1017,10 +1129,19 @@ export function ExpiryControlTab({
       onNotify('error', 'Vui lòng nhập Lý do chạy CTKM.');
       return;
     }
+    if (promoDuplicateMatches.length > 0 && !promoConfirmDuplicate) {
+      onNotify(
+        'info',
+        `Đề xuất mã ${cleanCode} bị trùng lặp (cùng Mã hàng, HSD, tỷ lệ cũ, chế độ CTKM, ngày gửi & nhân sự). Vui lòng tick xác nhận trùng lặp nếu vẫn muốn gửi.`
+      );
+      return;
+    }
 
     const cleanQty = Math.max(1, Math.round(Number(promoForm.quantity) || 1));
-    const oldRate = Math.max(0, Math.min(100, Number(promoForm.oldDiscountRate) || 0));
-    const newRate = Math.max(0, Math.min(100, Number(promoForm.newDiscountRate) || 0));
+    const isOldBogo = Boolean(promoForm.isOldBuyOneGetOne);
+    const oldRate = isOldBogo
+      ? 0
+      : Math.max(0, Math.min(100, Number(promoForm.oldDiscountRate) || 0));
     const cleanPrice = Math.max(0, Math.round(Number(promoForm.regularPrice) || 0));
 
     setPromoSaving(true);
@@ -1038,7 +1159,9 @@ export function ExpiryControlTab({
         quantity: cleanQty,
         expDate: promoModalItem.expDate || '',
         oldDiscountRate: oldRate,
-        newDiscountRate: newRate,
+        isOldBuyOneGetOne: isOldBogo,
+        newDiscountRate: 0,
+        isBuyOneGetOne: false,
         regularPrice: cleanPrice,
         reason: cleanReason,
         status: 'pending',
@@ -1048,10 +1171,11 @@ export function ExpiryControlTab({
       });
 
       if (client) {
+        // Pending proposals must not appear as CTKM notes on Expiry Control until approved
         const noteRes = await updateExpiryPromoNoteById(
           client,
           promoModalItem.id,
-          (curNote) => mergeExpiryPromoNote(curNote, newRate, 'pending'),
+          (curNote) => mergeExpiryPromoNote(curNote, 0, 'pending', '', false),
           user.email
         );
         if (!noteRes.error) {
@@ -1071,15 +1195,16 @@ export function ExpiryControlTab({
         }
       }
 
+      const oldDiscountLabel = formatProposalDiscountLabel(oldRate, isOldBogo);
       captureScrollAnchor(promoModalItem.id);
       onNotify(
         'success',
-        `Đã gửi đề xuất CTKM mã ${cleanCode} (Tỷ lệ KM ${newRate}%) vào mục Chờ duyệt.`
+        `Đã gửi đề xuất CTKM mã ${cleanCode} (TL cũ: ${oldDiscountLabel}) vào mục Chờ duyệt.`
       );
       onLogActivity(
         'create',
         proposalId,
-        `Đề xuất CTKM từ HSD mã ${cleanCode} (SL ${cleanQty}, KM ${newRate}%)`
+        `Đề xuất CTKM từ HSD mã ${cleanCode} (SL ${cleanQty}, TL cũ: ${oldDiscountLabel})`
       );
       promoModalTokenRef.current += 1;
       setPromoModalItem(null);
@@ -1639,10 +1764,28 @@ export function ExpiryControlTab({
         return;
       }
 
+      const normalizedExportRows = filteredExportRows.map((r) => {
+        const latestProp = resolveLatestProposalForExpiry(r);
+        const baseNote = stripExpiryPromoNoteTag(r.note);
+        const approvedTag =
+          latestProp?.status === 'approved'
+            ? buildExpiryPromoNoteTag(
+                latestProp.newDiscountRate,
+                'approved',
+                '',
+                latestProp.isBuyOneGetOne
+              )
+            : '';
+        return {
+          ...r,
+          note: [baseNote, approvedTag].filter(Boolean).join(' · '),
+        };
+      });
+
       if (format === 'excel') {
-        const f = await exportExpiryToExcel(filteredExportRows, exportOrientation);
-        onNotify('success', `Đã xuất ${f} (${filteredExportRows.length} dòng)`);
-        onLogActivity('export', f, `Xuất Excel HSD (${filteredExportRows.length} dòng)`);
+        const f = await exportExpiryToExcel(normalizedExportRows, exportOrientation);
+        onNotify('success', `Đã xuất ${f} (${normalizedExportRows.length} dòng)`);
+        onLogActivity('export', f, `Xuất Excel HSD (${normalizedExportRows.length} dòng)`);
         return;
       }
 
@@ -1650,7 +1793,7 @@ export function ExpiryControlTab({
       let returnDueCount = 0;
       let activeCount = 0;
 
-      const exportRows: StructuredExportSpec['rows'] = filteredExportRows.map((r, idx) => {
+      const exportRows: StructuredExportSpec['rows'] = normalizedExportRows.map((r, idx) => {
         const alert = getExpiryAlertStatus(r.expDate, r.warnMonthsBefore, r.returnPolicy);
         const effStatus = resolveEffectiveItemStatus(r);
         if (alert.code === 'expired') expiredCount += 1;
@@ -2290,6 +2433,7 @@ export function ExpiryControlTab({
                         <td className="py-3 px-3 text-xs align-top space-y-0.5">
                           {(() => {
                             const linkedProp = latestProposalByExpiryId.get(item.id);
+                            const cleanUserNote = stripExpiryPromoNoteTag(item.note);
                             return (
                               <>
                                 <p className={alert.cls}>{alert.label}</p>
@@ -2301,26 +2445,18 @@ export function ExpiryControlTab({
                                     Ngành hàng NCC: {matchedPol.category}
                                   </p>
                                 )}
-                                {item.note && (
+                                {cleanUserNote && (
                                   <p className="text-slate-700 italic leading-snug">
-                                    Ghi chú: {item.note}
+                                    Ghi chú: {cleanUserNote}
                                   </p>
                                 )}
-                                {linkedProp && (
-                                  <p
-                                    className={`text-[11px] font-semibold leading-snug ${
-                                      linkedProp.status === 'approved'
-                                        ? 'text-emerald-700'
-                                        : linkedProp.status === 'rejected'
-                                          ? 'text-rose-700'
-                                          : 'text-amber-700'
-                                    }`}
-                                  >
-                                    {linkedProp.status === 'approved'
-                                      ? `CTKM đã duyệt: KM ${linkedProp.newDiscountRate}% (${linkedProp.approvedBy || 'QL'})`
-                                      : linkedProp.status === 'rejected'
-                                        ? `ĐX CTKM bị từ chối (${linkedProp.newDiscountRate}%)${linkedProp.rejectionReason ? `: ${linkedProp.rejectionReason}` : ''}`
-                                        : `Đang chờ duyệt ĐX CTKM (${linkedProp.newDiscountRate}%)`}
+                                {linkedProp?.status === 'approved' && (
+                                  <p className="text-[11px] font-semibold leading-snug text-emerald-700">
+                                    CTKM đã duyệt:{' '}
+                                    {linkedProp.isBuyOneGetOne
+                                      ? 'Mua 1 tặng 1'
+                                      : `KM ${linkedProp.newDiscountRate}%`}{' '}
+                                    ({linkedProp.approvedBy || 'QL'})
                                   </p>
                                 )}
                               </>
@@ -2343,9 +2479,7 @@ export function ExpiryControlTab({
                                   className={`h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
                                     linkedProp?.status === 'approved'
                                       ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                                      : linkedProp?.status === 'pending'
-                                        ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
-                                        : 'border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100'
+                                      : 'border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100'
                                   }`}
                                 >
                                   <Tag className="h-3.5 w-3.5" />
@@ -2470,9 +2604,7 @@ export function ExpiryControlTab({
                         className={`h-8 px-2 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 ${
                           latestProposalByExpiryId.get(item.id)?.status === 'approved'
                             ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                            : latestProposalByExpiryId.get(item.id)?.status === 'pending'
-                              ? 'border-amber-300 bg-amber-50 text-amber-800'
-                              : 'border-sky-200 bg-sky-50 text-sky-700'
+                            : 'border-sky-200 bg-sky-50 text-sky-700'
                         }`}
                       >
                         <Tag className="h-3.5 w-3.5" />
@@ -2541,28 +2673,23 @@ export function ExpiryControlTab({
                     {isExpanded && matchedPol?.category && (
                       <p className="text-slate-600">Ngành hàng NCC: {matchedPol.category}</p>
                     )}
-                    {item.note && (
-                      <p className="text-slate-700 italic">Ghi chú: {item.note}</p>
-                    )}
                     {(() => {
+                      const cleanUserNote = stripExpiryPromoNoteTag(item.note);
                       const linkedProp = latestProposalByExpiryId.get(item.id);
-                      if (!linkedProp) return null;
                       return (
-                        <p
-                          className={`font-semibold ${
-                            linkedProp.status === 'approved'
-                              ? 'text-emerald-700'
-                              : linkedProp.status === 'rejected'
-                                ? 'text-rose-700'
-                                : 'text-amber-700'
-                          }`}
-                        >
-                          {linkedProp.status === 'approved'
-                            ? `CTKM đã duyệt: KM ${linkedProp.newDiscountRate}%`
-                            : linkedProp.status === 'rejected'
-                              ? `ĐX CTKM bị từ chối (${linkedProp.newDiscountRate}%)${linkedProp.rejectionReason ? `: ${linkedProp.rejectionReason}` : ''}`
-                              : `Đang chờ duyệt ĐX CTKM (${linkedProp.newDiscountRate}%)`}
-                        </p>
+                        <>
+                          {cleanUserNote && (
+                            <p className="text-slate-700 italic">Ghi chú: {cleanUserNote}</p>
+                          )}
+                          {linkedProp?.status === 'approved' && (
+                            <p className="font-semibold text-emerald-700">
+                              CTKM đã duyệt:{' '}
+                              {linkedProp.isBuyOneGetOne
+                                ? 'Mua 1 tặng 1'
+                                : `KM ${linkedProp.newDiscountRate}%`}
+                            </p>
+                          )}
+                        </>
                       );
                     })()}
                   </div>
@@ -3035,7 +3162,7 @@ export function ExpiryControlTab({
                   </h3>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Thông tin sản phẩm được lấy trực tiếp từ dòng đang chọn; sau khi gửi sẽ tự động ghi chú vào Kiểm soát HSD và chuyển sang chờ duyệt ở Đề xuất CTKM.
+                  Thông tin sản phẩm được lấy trực tiếp từ dòng đang chọn và chuyển sang chờ duyệt ở Đề xuất CTKM. Tỷ lệ mới sẽ được thiết lập khi duyệt đề xuất.
                 </p>
               </div>
               <button
@@ -3088,36 +3215,84 @@ export function ExpiryControlTab({
                 )}
               </div>
 
-              {latestProposalByExpiryId.get(promoModalItem.id)?.status === 'pending' && (
-                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-800">
-                  Mã này hiện đã có đề xuất CTKM đang chờ duyệt (KM{' '}
-                  <strong>{latestProposalByExpiryId.get(promoModalItem.id)?.newDiscountRate}%</strong>
-                  ). Bạn vẫn có thể gửi đề xuất mới nếu muốn bổ sung/điều chỉnh.
+              {promoDuplicateMatches.length > 0 && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-xs text-amber-900">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-1">
+                      <p className="font-bold">
+                        Cảnh báo trùng lặp: Mã {promoModalItem.productCode}
+                        {promoModalItem.expDate
+                          ? ` (HSD ${formatViDate(promoModalItem.expDate)})`
+                          : ''}{' '}
+                        · TL cũ{' '}
+                        {formatProposalDiscountLabel(
+                          promoForm.oldDiscountRate,
+                          promoForm.isOldBuyOneGetOne
+                        )}{' '}
+                        · {promoForm.isParallelPromo ? 'Song song (B)' : 'Thường'}{' '}
+                        · NV {promoForm.staffShortName} trong hôm nay đã có{' '}
+                        {promoDuplicateMatches.length} đề xuất trùng!
+                      </p>
+                      <ul className="space-y-0.5 text-[11px] text-amber-800">
+                        {promoDuplicateMatches.slice(0, 3).map((dup) => (
+                          <li key={dup.id}>
+                            · {formatViDate(dup.proposalDate)} · NV:{' '}
+                            <strong>{dup.staffShortName}</strong> ·{' '}
+                            {dup.sourceExpiryId
+                              ? 'Kiểm soát HSD'
+                              : 'Đề xuất CTKM / CTKM'}{' '}
+                            ·{' '}
+                            <strong>
+                              {dup.status === 'approved'
+                                ? `Đã duyệt (${formatProposalDiscountLabel(dup.newDiscountRate, dup.isBuyOneGetOne)})`
+                                : dup.status === 'rejected'
+                                  ? 'Từ chối'
+                                  : `Chờ duyệt (${formatProposalDiscountLabel(dup.oldDiscountRate, dup.isOldBuyOneGetOne)})`}
+                            </strong>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 pt-1 cursor-pointer select-none font-semibold text-amber-950">
+                    <input
+                      type="checkbox"
+                      checked={promoConfirmDuplicate}
+                      onChange={(e) => setPromoConfirmDuplicate(e.target.checked)}
+                      className="h-4 w-4 rounded border-amber-400 text-amber-600 focus:ring-amber-600"
+                    />
+                    <span>
+                      Xác nhận vẫn gửi đề xuất mới (thay thế khi được duyệt)
+                    </span>
+                  </label>
                 </div>
               )}
 
               {/* Parallel promo checkbox */}
-              <label className="inline-flex items-center gap-2.5 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100/80 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={promoForm.isParallelPromo}
-                  onChange={(e) =>
-                    setPromoForm((prev) => ({
-                      ...prev,
-                      isParallelPromo: e.target.checked,
-                    }))
-                  }
-                  className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
-                />
-                <Sparkles className="h-4 w-4 text-sky-600 shrink-0" />
-                <span className="text-xs font-semibold text-slate-800">
-                  Chế độ CTKM song song (thêm ký tự{' '}
-                  <span className="font-mono text-sky-700">(B)</span> vào cuối tên hàng)
-                </span>
-              </label>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <label className="inline-flex items-center gap-2.5 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100/80 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={promoForm.isParallelPromo}
+                    onChange={(e) =>
+                      setPromoForm((prev) => ({
+                        ...prev,
+                        isParallelPromo: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+                  />
+                  <Sparkles className="h-4 w-4 text-sky-600 shrink-0" />
+                  <span className="text-xs font-semibold text-slate-800">
+                    Chế độ CTKM song song (thêm{' '}
+                    <span className="font-mono text-sky-700">(B)</span>)
+                  </span>
+                </label>
+              </div>
 
-              {/* Editable Fields: Số lượng, Tỷ lệ cũ, Tỷ lệ mới, Giá bán */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {/* Editable Fields: Số lượng, Tỷ lệ cũ, Giá bán */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Số lượng *
@@ -3140,49 +3315,62 @@ export function ExpiryControlTab({
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Tỷ lệ cũ (%)
+                    {promoForm.isOldBuyOneGetOne ? 'Tỷ lệ cũ' : 'Tỷ lệ cũ (%)'}
                   </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    step="0.5"
-                    value={promoForm.oldDiscountRate}
-                    onChange={(e) =>
-                      setPromoForm((prev) => ({
-                        ...prev,
-                        oldDiscountRate: Math.max(
-                          0,
-                          Math.min(100, Number(e.target.value) || 0)
-                        ),
-                      }))
-                    }
-                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Tỷ lệ mới (%) *
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    step="0.5"
-                    required
-                    value={promoForm.newDiscountRate}
-                    onChange={(e) =>
-                      setPromoForm((prev) => ({
-                        ...prev,
-                        newDiscountRate: Math.max(
-                          0,
-                          Math.min(100, Number(e.target.value) || 0)
-                        ),
-                      }))
-                    }
-                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
-                  />
+                  {promoForm.isOldBuyOneGetOne ? (
+                    <div className="w-full min-h-[42px] px-2.5 py-2 text-xs font-bold text-amber-800 bg-amber-50 border border-amber-300 rounded-lg flex items-center justify-between gap-1">
+                      <span>Mua 1 tặng 1</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPromoForm((prev) => ({
+                            ...prev,
+                            isOldBuyOneGetOne: false,
+                            oldDiscountRate: 0,
+                          }))
+                        }
+                        title="Đổi sang nhập %"
+                        aria-label="Tắt Mua 1 tặng 1 tỷ lệ cũ"
+                        className="text-amber-700 hover:text-amber-950 p-0.5 rounded cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step="0.5"
+                        value={promoForm.oldDiscountRate}
+                        onChange={(e) =>
+                          setPromoForm((prev) => ({
+                            ...prev,
+                            oldDiscountRate: Math.max(
+                              0,
+                              Math.min(100, Number(e.target.value) || 0)
+                            ),
+                          }))
+                        }
+                        className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPromoForm((prev) => ({
+                            ...prev,
+                            isOldBuyOneGetOne: true,
+                            oldDiscountRate: 0,
+                          }))
+                        }
+                        className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 text-[11px] font-semibold cursor-pointer"
+                      >
+                        <Tag className="h-3 w-3 shrink-0" />
+                        <span>CTKM Mua 1 tặng 1</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -3205,14 +3393,14 @@ export function ExpiryControlTab({
                 </div>
               </div>
 
-              {/* Live Calculated Price Preview */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-sky-50/70 border border-sky-200 rounded-xl p-3">
+              {/* Price Summary */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3">
                 <div>
                   <p className="text-[11px] font-medium text-slate-600">
-                    Giá KM (sau {promoForm.newDiscountRate}%)
+                    Đơn giá bán
                   </p>
-                  <p className="mt-0.5 text-sm font-bold text-sky-700 font-mono tabular-nums">
-                    {Math.round(promoPreviewTotals.promoPrice).toLocaleString('vi-VN')} đ
+                  <p className="mt-0.5 text-sm font-bold text-slate-900 font-mono tabular-nums">
+                    {Math.round(promoForm.regularPrice).toLocaleString('vi-VN')} đ
                   </p>
                 </div>
                 <div>
@@ -3220,15 +3408,15 @@ export function ExpiryControlTab({
                     Tổng giá bán
                   </p>
                   <p className="mt-0.5 text-sm font-bold text-slate-900 font-mono tabular-nums">
-                    {Math.round(promoPreviewTotals.totalRegularPrice).toLocaleString('vi-VN')} đ
+                    {Math.round(promoTotalRegularPrice).toLocaleString('vi-VN')} đ
                   </p>
                 </div>
                 <div>
                   <p className="text-[11px] font-medium text-slate-600">
-                    Tổng giá KM
+                    Tỷ lệ mới &amp; Giá KM
                   </p>
-                  <p className="mt-0.5 text-sm font-bold text-sky-800 font-mono tabular-nums">
-                    {Math.round(promoPreviewTotals.totalPromoPrice).toLocaleString('vi-VN')} đ
+                  <p className="mt-0.5 text-xs font-semibold text-amber-700">
+                    Thiết lập khi duyệt đề xuất
                   </p>
                 </div>
               </div>
@@ -3252,10 +3440,7 @@ export function ExpiryControlTab({
               </div>
 
               <p className="text-[11px] text-slate-500">
-                Ghi chú tự động trên dòng HSD sau khi gửi:{' '}
-                <span className="font-medium text-slate-700">
-                  Đã đề xuất CTKM (Tỷ lệ KM {promoForm.newDiscountRate}% - Chờ duyệt)
-                </span>
+                Ghi chú đề xuất CTKM chỉ hiển thị trên Kiểm soát HSD sau khi được duyệt, và sẽ tự động thay thế theo đề xuất mới nhất.
               </p>
             </div>
 
@@ -3270,7 +3455,10 @@ export function ExpiryControlTab({
               </button>
               <button
                 type="submit"
-                disabled={promoSaving}
+                disabled={
+                  promoSaving ||
+                  (promoDuplicateMatches.length > 0 && !promoConfirmDuplicate)
+                }
                 className="min-h-[40px] px-5 py-2 rounded-lg bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
               >
                 {promoSaving ? 'Đang gửi...' : 'Gửi đề xuất CTKM'}

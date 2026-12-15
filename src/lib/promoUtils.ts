@@ -53,9 +53,13 @@ export function parsePromotionDiscountRate(rawCell: unknown): number {
 
 export function calcProposalPromoPrice(
   regularPrice: number,
-  newDiscountRate: number
+  newDiscountRate: number,
+  isBuyOneGetOne = false
 ): number {
-  const basePrice = Math.max(0, Number(regularPrice) || 0);
+  const basePrice = Math.max(0, Math.round(Number(regularPrice) || 0));
+  if (isBuyOneGetOne) {
+    return basePrice;
+  }
   const rate = Math.max(0, Math.min(100, Number(newDiscountRate) || 0));
   return Math.round(basePrice - basePrice * (rate / 100));
 }
@@ -63,7 +67,8 @@ export function calcProposalPromoPrice(
 export function calcProposalLineTotals(
   quantity: number,
   regularPrice: number,
-  newDiscountRate: number
+  newDiscountRate: number,
+  isBuyOneGetOne = false
 ): {
   promoPrice: number;
   totalRegularPrice: number;
@@ -71,12 +76,23 @@ export function calcProposalLineTotals(
 } {
   const qty = Math.max(0, Math.round(Number(quantity) || 0));
   const base = Math.max(0, Math.round(Number(regularPrice) || 0));
-  const promoPrice = calcProposalPromoPrice(base, newDiscountRate);
+  const promoPrice = calcProposalPromoPrice(base, newDiscountRate, isBuyOneGetOne);
   return {
     promoPrice,
     totalRegularPrice: qty * base,
     totalPromoPrice: qty * promoPrice,
   };
+}
+
+export function formatProposalDiscountLabel(
+  newDiscountRate: number,
+  isBuyOneGetOne = false
+): string {
+  if (isBuyOneGetOne) {
+    return 'Mua 1 tặng 1';
+  }
+  const rate = Math.max(0, Math.min(100, Number(newDiscountRate) || 0));
+  return `${rate}%`;
 }
 
 export function stripTrailingBadgeB(rawName: string): string {
@@ -95,40 +111,161 @@ export function formatProposalProductName(
   return isParallelPromo ? `${clean} (B)` : clean;
 }
 
-export function buildExpiryPromoNoteTag(
-  newDiscountRate: number,
-  status: 'pending' | 'approved' | 'rejected',
-  rejectionReason = ''
+export function stripExpiryPromoNoteTag(
+  existingNote: string | null | undefined
 ): string {
-  const rate = Math.max(0, Math.min(100, Number(newDiscountRate) || 0));
-  if (status === 'approved') {
-    return `Đã đề xuất CTKM (Tỷ lệ KM ${rate}% - Đã duyệt)`;
-  }
-  if (status === 'rejected') {
-    const cleanReason = String(rejectionReason || '').trim();
-    return cleanReason
-      ? `Đề xuất CTKM (Tỷ lệ KM ${rate}% - Từ chối: ${cleanReason})`
-      : `Đề xuất CTKM (Tỷ lệ KM ${rate}% - Từ chối)`;
-  }
-  return `Đã đề xuất CTKM (Tỷ lệ KM ${rate}% - Chờ duyệt)`;
-}
-
-export function mergeExpiryPromoNote(
-  existingNote: string | null | undefined,
-  newDiscountRate: number,
-  status: 'pending' | 'approved' | 'rejected',
-  rejectionReason = ''
-): string {
-  const tag = buildExpiryPromoNoteTag(newDiscountRate, status, rejectionReason);
   const raw = String(existingNote || '').trim();
-  const stripped = raw
+  if (!raw) return '';
+  return raw
     .replace(
       /(?:\s*·\s*)?(?:Đã đề xuất CTKM|Đề xuất CTKM)\s*\([^)]*\)/gi,
       ''
     )
     .replace(/^\s*·\s*|\s*·\s*$/g, '')
     .trim();
+}
+
+export function buildExpiryPromoNoteTag(
+  newDiscountRate: number,
+  status: 'pending' | 'approved' | 'rejected',
+  _rejectionReason = '',
+  isBuyOneGetOne = false
+): string {
+  // Only approved CTKM proposals are displayed in Expiry Control notes
+  if (status !== 'approved') {
+    return '';
+  }
+  if (isBuyOneGetOne) {
+    return 'Đã đề xuất CTKM (Mua 1 tặng 1 - Đã duyệt)';
+  }
+  const rate = Math.max(0, Math.min(100, Number(newDiscountRate) || 0));
+  return `Đã đề xuất CTKM (Tỷ lệ KM ${rate}% - Đã duyệt)`;
+}
+
+export function mergeExpiryPromoNote(
+  existingNote: string | null | undefined,
+  newDiscountRate: number,
+  status: 'pending' | 'approved' | 'rejected',
+  rejectionReason = '',
+  isBuyOneGetOne = false
+): string {
+  const stripped = stripExpiryPromoNoteTag(existingNote);
+  const tag = buildExpiryPromoNoteTag(
+    newDiscountRate,
+    status,
+    rejectionReason,
+    isBuyOneGetOne
+  );
+  if (!tag) return stripped;
   return stripped ? `${stripped} · ${tag}` : tag;
 }
 
+export function normalizePromoCodeKey(rawCode: string | null | undefined): string {
+  return String(rawCode || '')
+    .trim()
+    .replace(/\s+/g, '')
+    .toLowerCase();
+}
 
+export interface PromoProposalDuplicateCriteria {
+  productCode: string | null | undefined;
+  expDate: string | null | undefined;
+  oldDiscountRate?: number | null;
+  isOldBuyOneGetOne?: boolean | null;
+  isParallelPromo?: boolean | null;
+  proposalDate?: string | null;
+  staffUid?: string | null;
+  staffEmail?: string | null;
+  staffShortName?: string | null;
+}
+
+function normalizeUserFold(val: string | null | undefined): string {
+  return String(val || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ');
+}
+
+function isSamePromoProposalUser(
+  a: {
+    staffEmail?: string | null;
+    staffUid?: string | null;
+    staffShortName?: string | null;
+  },
+  b: {
+    staffEmail?: string | null;
+    staffUid?: string | null;
+    staffShortName?: string | null;
+  }
+): boolean {
+  const aEmail = String(a.staffEmail || '').trim().toLowerCase();
+  const bEmail = String(b.staffEmail || '').trim().toLowerCase();
+  if (aEmail && bEmail) {
+    return aEmail === bEmail;
+  }
+  const aUid = String(a.staffUid || '').trim();
+  const bUid = String(b.staffUid || '').trim();
+  if (aUid && bUid && aUid === bUid) {
+    return true;
+  }
+  const aShort = normalizeUserFold(a.staffShortName);
+  const bShort = normalizeUserFold(b.staffShortName);
+  if (aShort && bShort) {
+    return aShort === bShort;
+  }
+  return false;
+}
+
+export function findMatchingPromoProposals<
+  T extends {
+    id: string;
+    productCode: string;
+    expDate: string;
+    oldDiscountRate?: number;
+    isOldBuyOneGetOne?: boolean;
+    isParallelPromo?: boolean;
+    proposalDate?: string;
+    staffUid?: string;
+    staffEmail?: string;
+    staffShortName?: string;
+  },
+>(
+  proposals: T[],
+  criteria: PromoProposalDuplicateCriteria,
+  excludeId?: string | null
+): T[] {
+  const targetCode = normalizePromoCodeKey(criteria.productCode);
+  if (!targetCode) return [];
+  const targetExp = String(criteria.expDate || '').trim();
+  const targetOldBogo = Boolean(criteria.isOldBuyOneGetOne);
+  const targetOldRate = targetOldBogo
+    ? 0
+    : Math.round(
+        Math.max(0, Math.min(100, Number(criteria.oldDiscountRate) || 0)) * 100
+      );
+  const targetParallel = Boolean(criteria.isParallelPromo);
+  const targetDate = String(criteria.proposalDate || '').trim();
+  if (!targetDate) return [];
+
+  return proposals.filter((p) => {
+    if (excludeId && p.id === excludeId) return false;
+    if (normalizePromoCodeKey(p.productCode) !== targetCode) return false;
+    if (String(p.expDate || '').trim() !== targetExp) return false;
+    if (String(p.proposalDate || '').trim() !== targetDate) return false;
+    if (Boolean(p.isParallelPromo) !== targetParallel) return false;
+
+    const pOldBogo = Boolean(p.isOldBuyOneGetOne);
+    if (pOldBogo !== targetOldBogo) return false;
+    if (!targetOldBogo) {
+      const pOldRate = Math.round(
+        Math.max(0, Math.min(100, Number(p.oldDiscountRate) || 0)) * 100
+      );
+      if (pOldRate !== targetOldRate) return false;
+    }
+
+    return isSamePromoProposalUser(p, criteria);
+  });
+}

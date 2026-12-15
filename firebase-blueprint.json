@@ -844,9 +844,17 @@
           "type": "number",
           "description": "Previous discount percentage (0-100)."
         },
+        "isOldBuyOneGetOne": {
+          "type": "boolean",
+          "description": "Whether previous promo was Buy 1 Get 1 (displays Mua 1 tặng 1 in Tỷ lệ cũ)."
+        },
         "newDiscountRate": {
           "type": "number",
           "description": "Proposed new discount percentage (0-100)."
+        },
+        "isBuyOneGetOne": {
+          "type": "boolean",
+          "description": "Whether Buy 1 Get 1 promo mode is enabled (promoPrice equals regularPrice and displays Mua 1 tặng 1)."
         },
         "regularPrice": {
           "type": "number",
@@ -854,7 +862,7 @@
         },
         "promoPrice": {
           "type": "number",
-          "description": "Computed promotional unit price: regularPrice - (regularPrice * newDiscountRate / 100)."
+          "description": "Computed promotional unit price: equals regularPrice when isBuyOneGetOne is true, otherwise regularPrice - (regularPrice * newDiscountRate / 100)."
         },
         "totalRegularPrice": {
           "type": "number",

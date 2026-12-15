@@ -7,7 +7,6 @@ import {
   History,
   LogOut as CheckOutIcon,
   Pencil,
-  Plus,
   Search,
   Trash2,
   X,
@@ -152,7 +151,7 @@ export function AttendanceTab({
   client,
   user,
   todaySchedules,
-  shifts,
+  shifts: _shifts,
   defaultPageSize,
   canExport,
   canManage,
@@ -182,14 +181,6 @@ export function AttendanceTab({
   const [searchText, setSearchText] = useState('');
   const debouncedSearch = useDebouncedValue(searchText, 380);
 
-  // Check-in form
-  const firstActiveShift = shifts.find((s) => !s.isDayOff);
-  const [unscheduledShift, setUnscheduledShift] = useState(
-    firstActiveShift
-      ? `${firstActiveShift.name} (${firstActiveShift.startTime}-${firstActiveShift.endTime})`
-      : 'Ca hỗ trợ / phát sinh'
-  );
-  const [initialNote, setInitialNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   // Shift note entry table panel (Tăng ca / Về sớm / Clear giờ)
@@ -352,12 +343,9 @@ export function AttendanceTab({
       sched.endTime
     );
     const convertedToUnscheduled = !withinSchedule;
-    const trimmedInitial = initialNote.trim();
     const effectiveNote = convertedToUnscheduled
-      ? trimmedInitial
-        ? `${trimmedInitial} (Xác nhận lúc ${clickTimeLabel} ngoài giờ lịch ${sched.startTime}–${sched.endTime}, chuyển sang ngoài lịch làm việc)`
-        : `Xác nhận lúc ${clickTimeLabel} ngoài giờ lịch ${sched.startTime}–${sched.endTime}, chuyển sang ngoài lịch làm việc`
-      : trimmedInitial;
+      ? `Xác nhận lúc ${clickTimeLabel} ngoài giờ lịch ${sched.startTime}–${sched.endTime}, chuyển sang ngoài lịch làm việc`
+      : '';
 
     setSubmitting(true);
     const res = await createAttendanceCheckIn(client, {
@@ -376,7 +364,6 @@ export function AttendanceTab({
       onNotify('error', res.error);
       return;
     }
-    setInitialNote('');
     if (convertedToUnscheduled) {
       onNotify(
         'info',
@@ -396,39 +383,6 @@ export function AttendanceTab({
           ? `Xác nhận ca ngoài giờ lịch (${sched.startTime}–${sched.endTime} → Ngoài lịch): ${res.data.shiftName}`
           : `Xác nhận ca ${res.data.shiftName}`
       );
-    }
-    void loadRows();
-  };
-
-  const handleUnscheduledCheckIn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!client) {
-      onNotify('error', 'Vui lòng kích hoạt phiên Supabase Auth để chấm công.');
-      return;
-    }
-    const pressedAt = new Date();
-    const clickTimeLabel = formatTimeHms(pressedAt);
-    setSubmitting(true);
-    const res = await createAttendanceCheckIn(client, {
-      scheduleId: null,
-      ownerId: user.uid,
-      ownerEmail: user.email,
-      employeeName: user.displayName,
-      shiftName: unscheduledShift.trim() || 'Ca phát sinh',
-      workDate: todayStr,
-      checkInAt: pressedAt.toISOString(),
-      isUnscheduled: true,
-      initialNote,
-    });
-    setSubmitting(false);
-    if (res.error) {
-      onNotify('error', res.error);
-      return;
-    }
-    setInitialNote('');
-    onNotify('success', `Đã xác nhận ca ngoài lịch lúc ${clickTimeLabel} (thời gian thực).`);
-    if (res.data) {
-      onLogActivity('create', res.data.id, `Xác nhận ca ngoài lịch ${res.data.shiftName}`);
     }
     void loadRows();
   };
@@ -684,7 +638,11 @@ export function AttendanceTab({
         </div>
 
         {/* Scheduled today */}
-        {myTodaySchedules.length > 0 && (
+        {myTodaySchedules.length === 0 ? (
+          <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs sm:text-sm text-slate-600">
+            Hôm nay bạn chưa có ca làm việc nào trong Lịch làm việc chính thức.
+          </div>
+        ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {myTodaySchedules.map((s) => {
               const myEmailClean = normalizeEmail(user.email);
@@ -789,54 +747,6 @@ export function AttendanceTab({
             })}
           </div>
         )}
-
-        {/* Quick shift confirmation (unscheduled / extra shift) */}
-        <form
-          onSubmit={handleUnscheduledCheckIn}
-          className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-2 border-t border-slate-100"
-        >
-          <div className="sm:col-span-4">
-            <label className="block text-xs font-medium text-slate-600 mb-1">
-              Chọn ca xác nhận nhanh / Ca phát sinh
-            </label>
-            <select
-              value={unscheduledShift}
-              onChange={(e) => setUnscheduledShift(e.target.value)}
-              className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-            >
-              {shifts
-                .filter((s) => !s.isDayOff)
-                .map((s) => (
-                  <option key={s.id} value={`${s.name} (${s.startTime}-${s.endTime})`}>
-                    {s.name} ({s.startTime}–{s.endTime})
-                  </option>
-                ))}
-              <option value="Ca hỗ trợ / phát sinh">Ca hỗ trợ / phát sinh</option>
-            </select>
-          </div>
-          <div className="sm:col-span-5">
-            <label className="block text-xs font-medium text-slate-600 mb-1">
-              Ghi chú ban đầu (tùy chọn)
-            </label>
-            <input
-              type="text"
-              value={initialNote}
-              onChange={(e) => setInitialNote(e.target.value)}
-              placeholder="VD: Hỗ trợ kiểm kê quầy TPCN..."
-              className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
-            />
-          </div>
-          <div className="sm:col-span-3 flex items-end">
-            <button
-              type="submit"
-              disabled={submitting || !client}
-              className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-            >
-              <Plus className="h-4 w-4" />
-              <span>Xác nhận ca ngay</span>
-            </button>
-          </div>
-        </form>
       </div>
 
       {/* Shift Extra Notes Table (Tăng ca / Về sớm / Clear giờ) */}

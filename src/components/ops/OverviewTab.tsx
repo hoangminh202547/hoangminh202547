@@ -141,6 +141,7 @@ export function OverviewTab({
     return formatYmd(d);
   })();
   const tomorrowWithdrawPromos = summary?.tomorrowWithdrawPromos ?? [];
+  const tomorrowWithdrawReturns = summary?.tomorrowWithdrawReturns ?? [];
 
   const promoAlertStats = useMemo(() => {
     const todayYmd = summary?.todayDate || todayFallback;
@@ -829,6 +830,151 @@ export function OverviewTab({
                       <span className="text-slate-500">Người PT: </span>
                       <strong className="text-slate-900">
                         {extractShortStaffName(item.ptCode) || '—'}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Tomorrow Withdrawal Alert for Goods Returns */}
+      <div className="bg-white border border-amber-200 rounded-xl p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="p-2 rounded-lg bg-amber-50 text-amber-700 shrink-0">
+              <RotateCcw className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-900">
+                  Cảnh báo rút hàng đổi trả
+                </h3>
+                <span className="text-xs font-semibold text-amber-800 tabular-nums">
+                  · {loading && !summary ? '—' : tomorrowWithdrawReturns.length} mã hàng
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-600">
+                Các mã hàng trong Đổi trả hàng hóa (đang xử lý) có hạn sử dụng vào ngày tiếp theo (
+                <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                  {formatViDate(summary?.tomorrowDate || tomorrowFallbackDate)}
+                </span>
+                ).
+              </p>
+            </div>
+          </div>
+
+          {modules.returns && (
+            <button
+              type="button"
+              onClick={() => onNavigate('returns')}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 hover:text-amber-800 whitespace-nowrap shrink-0"
+            >
+              <span>Mở Đổi trả hàng hóa</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        {loading && !summary ? (
+          <div className="mt-4 h-16 bg-slate-100 rounded-lg animate-pulse" />
+        ) : tomorrowWithdrawReturns.length === 0 ? (
+          <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+            Không có mã hàng đổi trả nào có hạn sử dụng vào ngày mai (
+            <span className="font-mono tabular-nums">
+              {formatViDate(summary?.tomorrowDate || tomorrowFallbackDate)}
+            </span>
+            ).
+          </div>
+        ) : (
+          <>
+            {/* Desktop table */}
+            <div className="hidden md:block mt-4 overflow-x-auto border border-amber-100 rounded-lg">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-amber-50/70 text-slate-700 font-semibold border-b border-amber-100">
+                  <tr>
+                    <th className="py-2.5 px-3 min-w-[180px]">Tên NCC HT</th>
+                    <th className="py-2.5 px-3 min-w-[240px]">Hàng đổi trả</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">HSD rút đổi trả</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Hình thức đổi trả</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Ngày báo</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Người PT</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Tiến độ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {tomorrowWithdrawReturns.map((item) => (
+                    <tr key={item.id} className="hover:bg-amber-50/30">
+                      <td className="py-2.5 px-3 font-semibold text-slate-900">
+                        {item.supplierSystemName || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-medium text-slate-900">
+                        {item.itemSummary}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-bold text-amber-700 tabular-nums whitespace-nowrap">
+                        {formatViDate(item.expDate)}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-700">
+                        {item.returnMethod || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-600 tabular-nums whitespace-nowrap">
+                        {item.reportedDate ? formatViDate(item.reportedDate) : '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-semibold text-slate-800 whitespace-nowrap">
+                        {extractShortStaffName(item.ptCode) || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-semibold text-amber-800 whitespace-nowrap">
+                        Đang xử lý
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile cards */}
+            <div className="md:hidden mt-4 space-y-2.5">
+              {tomorrowWithdrawReturns.map((item) => (
+                <div
+                  key={`m-${item.id}`}
+                  className="border border-amber-200 bg-amber-50/30 rounded-lg p-3 text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-900">
+                      {item.supplierSystemName || '—'}
+                    </span>
+                    <span className="font-semibold text-amber-800 whitespace-nowrap">
+                      Đang xử lý
+                    </span>
+                  </div>
+                  <p className="font-medium text-slate-900 leading-snug">
+                    {item.itemSummary}
+                  </p>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1.5 border-t border-amber-100">
+                    <div>
+                      <span className="text-slate-500">HSD rút đổi trả: </span>
+                      <strong className="font-mono text-amber-700 tabular-nums">
+                        {formatViDate(item.expDate)}
+                      </strong>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-slate-500">Người PT: </span>
+                      <strong className="text-slate-900">
+                        {extractShortStaffName(item.ptCode) || '—'}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">Hình thức: </span>
+                      <strong className="text-slate-800">
+                        {item.returnMethod || '—'}
+                      </strong>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-slate-500">Ngày báo: </span>
+                      <strong className="font-mono text-slate-800 tabular-nums">
+                        {item.reportedDate ? formatViDate(item.reportedDate) : '—'}
                       </strong>
                     </div>
                   </div>

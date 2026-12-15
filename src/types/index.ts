@@ -441,6 +441,19 @@ export interface ReturnRecordItem {
   updatedAt: string | null;
 }
 
+export interface ReturnWithdrawalAlertItem {
+  id: string;
+  recordId: string;
+  ptCode: string;
+  supplierSystemName: string;
+  itemSummary: string;
+  fullProductSummary: string;
+  expDate: string;
+  returnMethod: string;
+  reportedDate: string;
+  progress: 'processing' | 'completed';
+}
+
 export interface PromotionItem {
   id: string;
   productCode: string;
@@ -476,7 +489,9 @@ export interface PromoProposalItem {
   quantity: number;
   expDate: string; // YYYY-MM-DD
   oldDiscountRate: number;
+  isOldBuyOneGetOne: boolean;
   newDiscountRate: number;
+  isBuyOneGetOne: boolean;
   regularPrice: number;
   promoPrice: number;
   totalRegularPrice: number;
