@@ -33,6 +33,7 @@ import {
   createShiftRegistrationsBatch,
   deleteOfficialWorkSchedule,
   deleteShiftRegistration,
+  formatScheduleFirestoreError,
   markShiftRegistrationsApprovedOnly,
   rejectShiftRegistration,
   saveScheduleMatrixConfig,
@@ -133,45 +134,6 @@ function isRealFirebaseUid(uid: string, emailKey = ''): boolean {
   if (emailKey && clean === emailKey) return false;
   if (clean.startsWith('staff_') || clean.includes('_at_')) return false;
   return true;
-}
-
-function formatScheduleFirestoreError(err: unknown, fallback: string): string {
-  const raw = err instanceof Error ? err.message : String(err || '');
-  let inner = raw;
-  if (raw.trim().startsWith('{')) {
-    try {
-      const parsed = JSON.parse(raw) as { error?: unknown };
-      if (typeof parsed.error === 'string' && parsed.error.trim()) {
-        inner = parsed.error;
-      }
-    } catch {
-      // Keep raw message if JSON parsing fails
-    }
-  }
-  const lower = inner.toLowerCase();
-  if (
-    lower.includes('permission-denied') ||
-    lower.includes('missing or insufficient permissions')
-  ) {
-    return `${fallback}: Tài khoản Google chưa được đồng bộ quyền Lịch làm việc trên Firestore. Vui lòng nhờ Quản lý lưu lại phân quyền hoặc kiểm tra đúng tài khoản Gmail.`;
-  }
-  if (
-    lower.includes('unauthenticated') ||
-    lower.includes('phiên google auth')
-  ) {
-    return `${fallback}: Phiên Google Auth chưa sẵn sàng hoặc đã hết hạn. Vui lòng kết nối lại Google Auth.`;
-  }
-  if (lower.includes('failed-precondition') || lower.includes('index')) {
-    return `${fallback}: Thiếu chỉ mục truy vấn Firestore. Vui lòng liên hệ Quản trị viên.`;
-  }
-  if (
-    lower.includes('unavailable') ||
-    lower.includes('offline') ||
-    lower.includes('network')
-  ) {
-    return `${fallback}: Không thể kết nối máy chủ Firestore. Vui lòng kiểm tra mạng và thử lại.`;
-  }
-  return inner ? `${fallback}: ${inner}` : fallback;
 }
 
 export function WorkScheduleTab({
@@ -393,8 +355,8 @@ export function WorkScheduleTab({
       (cfg) => {
         setWheelSettings(cfg);
       },
-      () => {
-        // Non-fatal: defaults to hidden
+      (err) => {
+        console.warn('Không thể tải cấu hình vòng quay xếp lịch:', err);
       }
     );
 
@@ -403,8 +365,8 @@ export function WorkScheduleTab({
       (pools) => {
         setWheelPools(pools);
       },
-      () => {
-        // Non-fatal: empty pools
+      (err) => {
+        console.warn('Không thể tải danh sách ô quay xếp lịch:', err);
       }
     );
 
@@ -414,8 +376,8 @@ export function WorkScheduleTab({
       (spins) => {
         setWheelSpins(spins);
       },
-      () => {
-        // Non-fatal: empty spin list
+      (err) => {
+        console.warn('Không thể tải lịch sử quay xếp lịch:', err);
       }
     );
 
@@ -1805,7 +1767,7 @@ export function WorkScheduleTab({
         onClose={() => setWheelModalOpen(false)}
         isAdmin={isScheduleAdmin}
         canManage={canManage}
-        canSpin={canCreateSchedule && !hasEmailMismatch}
+        canSpin={canCreateSchedule}
         currentFirebaseUid={firebaseUser.uid}
         canonicalSelfUid={canonicalSelfUid || firebaseUser.uid}
         currentStaffName={

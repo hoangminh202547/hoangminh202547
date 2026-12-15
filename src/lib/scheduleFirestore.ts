@@ -42,6 +42,45 @@ function toIso(val: unknown): string | null {
   return null;
 }
 
+export function formatScheduleFirestoreError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  let inner = raw;
+  if (raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        inner = parsed.error;
+      }
+    } catch {
+      // Keep raw message if JSON parsing fails
+    }
+  }
+  const lower = inner.toLowerCase();
+  if (
+    lower.includes('permission-denied') ||
+    lower.includes('missing or insufficient permissions')
+  ) {
+    return `${fallback}: Tài khoản Google chưa được đồng bộ quyền Lịch làm việc trên Firestore. Vui lòng nhờ Quản lý mở ứng dụng (có kết nối Google) hoặc lưu lại phân quyền của bạn.`;
+  }
+  if (lower.includes('aborted') || lower.includes('contention')) {
+    return `${fallback}: Có lượt quay đồng thời từ nhân sự khác, vui lòng bấm Quay lại.`;
+  }
+  if (lower.includes('unauthenticated') || lower.includes('phiên google auth')) {
+    return `${fallback}: Phiên Google Auth chưa sẵn sàng hoặc đã hết hạn. Vui lòng kết nối lại Google Auth.`;
+  }
+  if (lower.includes('failed-precondition') || lower.includes('index')) {
+    return `${fallback}: Thiếu chỉ mục truy vấn Firestore. Vui lòng liên hệ Quản trị viên.`;
+  }
+  if (
+    lower.includes('unavailable') ||
+    lower.includes('offline') ||
+    lower.includes('network')
+  ) {
+    return `${fallback}: Không thể kết nối máy chủ Firestore. Vui lòng kiểm tra mạng và thử lại.`;
+  }
+  return inner ? `${fallback}: ${inner}` : fallback;
+}
+
 function buildMemberUids(primaryUid: string, extraUids: string[] = []): string[] {
   const actorUid = auth.currentUser?.uid || primaryUid;
   const set = new Set<string>();

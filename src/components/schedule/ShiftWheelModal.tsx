@@ -20,6 +20,7 @@ import {
   WHEEL_SHIFT_ORDER,
   createDefaultWheelSlots,
   deleteScheduleWheelPool,
+  formatScheduleFirestoreError,
   getWheelSlotMeta,
   resetWheelSpinAdmin,
   saveScheduleWheelPool,
@@ -219,6 +220,8 @@ export function ShiftWheelModal({
     shiftType: ScheduleWheelShiftCode;
   } | null>(null);
   const spinTimeoutRef = useRef<number | null>(null);
+  const wasOpenRef = useRef(false);
+  const userPickedDateRef = useRef(false);
 
   // Admin toggle & pool config form state
   const [togglingEnabled, setTogglingEnabled] = useState(false);
@@ -252,25 +255,85 @@ export function ShiftWheelModal({
     return map;
   }, [wheelPools]);
 
-  // Pick initial sensible selectedDate when modal opens
-  useEffect(() => {
-    if (!open) return;
-    setActiveTab('spin');
-    setRevealedResult(null);
-    setConfirmDeleteDate(null);
-    setConfirmResetSpinId(null);
+  const preferredDate = useMemo(() => {
+    const hasRemaining = (p: ScheduleWheelPool) =>
+      WHEEL_SHIFT_ORDER.some((c) => p.slots[c].enabled && p.slots[c].remaining > 0);
+    const hasSpun = (p: ScheduleWheelPool) =>
+      p.spunUids.includes(currentFirebaseUid) ||
+      wheelSpins.some(
+        (sp) =>
+          sp.date === p.date &&
+          (sp.staffUid === currentFirebaseUid ||
+            (canonicalSelfUid && sp.staffUid === canonicalSelfUid))
+      );
 
-    const preferred =
-      (wheelSettings?.activeDate && poolByDate.has(wheelSettings.activeDate)
-        ? wheelSettings.activeDate
-        : '') ||
+    const activeSettingPool = wheelSettings?.activeDate
+      ? poolByDate.get(wheelSettings.activeDate)
+      : undefined;
+
+    if (activeSettingPool && (isAdmin || (activeSettingPool.isActiveForSpin && hasRemaining(activeSettingPool)))) {
+      return activeSettingPool.date;
+    }
+
+    const openUnspunPool = wheelPools.find(
+      (p) => p.isActiveForSpin && hasRemaining(p) && !hasSpun(p)
+    );
+    if (openUnspunPool) return openUnspunPool.date;
+
+    const openRemainingPool = wheelPools.find(
+      (p) => p.isActiveForSpin && hasRemaining(p)
+    );
+    if (openRemainingPool) return openRemainingPool.date;
+
+    return (
+      activeSettingPool?.date ||
       wheelPools.find((p) => p.isActiveForSpin)?.date ||
       wheelPools[0]?.date ||
       wheelSettings?.activeDate ||
-      todayYmd;
-    setSelectedDate(preferred);
-    setConfigDate(preferred);
-  }, [open, wheelSettings?.activeDate, wheelPools, poolByDate, todayYmd]);
+      todayYmd
+    );
+  }, [
+    wheelSettings?.activeDate,
+    poolByDate,
+    wheelPools,
+    wheelSpins,
+    currentFirebaseUid,
+    canonicalSelfUid,
+    isAdmin,
+    todayYmd,
+  ]);
+
+  // Initialize modal state strictly on open transition so realtime pool updates never wipe spin results
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      userPickedDateRef.current = false;
+      return;
+    }
+
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      userPickedDateRef.current = false;
+      setActiveTab('spin');
+      setRevealedResult(null);
+      setConfirmDeleteDate(null);
+      setConfirmResetSpinId(null);
+      setSelectedDate(preferredDate);
+      setConfigDate(preferredDate);
+      return;
+    }
+
+    if (
+      !userPickedDateRef.current &&
+      !spinning &&
+      !revealedResult &&
+      !poolByDate.has(selectedDate) &&
+      poolByDate.has(preferredDate)
+    ) {
+      setSelectedDate(preferredDate);
+      setConfigDate(preferredDate);
+    }
+  }, [open, preferredDate, poolByDate, selectedDate, spinning, revealedResult]);
 
   // Sync Admin config form whenever configDate or its pool updates
   useEffect(() => {
@@ -648,7 +711,7 @@ export function ShiftWheelModal({
       setFrozenSlices(null);
       onNotify(
         'error',
-        err instanceof Error ? err.message : 'Không thể thực hiện quay xếp lịch.'
+        formatScheduleFirestoreError(err, 'Không thể thực hiện quay xếp lịch')
       );
     }
   };
@@ -801,6 +864,7 @@ export function ShiftWheelModal({
                       value={selectedDate}
                       onChange={(e) => {
                         if (e.target.value) {
+                          userPickedDateRef.current = true;
                           setSelectedDate(e.target.value);
                           setRevealedResult(null);
                         }
@@ -833,6 +897,7 @@ export function ShiftWheelModal({
                           type="button"
                           disabled={spinning}
                           onClick={() => {
+                            userPickedDateRef.current = true;
                             setSelectedDate(pool.date);
                             setRevealedResult(null);
                           }}
@@ -1174,15 +1239,17 @@ export function ShiftWheelModal({
                           <span>
                             {spinning
                               ? 'Đang quay xác suất...'
-                              : !wheelEnabled
-                                ? 'Vòng quay đang tắt'
-                                : !selectedPool.isActiveForSpin
-                                  ? 'Ngày quay đang khóa'
-                                  : totalRemainingForDate <= 0
-                                    ? 'Đã hết lượt phần thưởng'
-                                    : !canSpin
-                                      ? 'Tài khoản chỉ xem'
-                                      : `Quay xếp lịch (${formatViDate(selectedDate)})`}
+                              : firestoreAccessIssue
+                                ? 'Chưa đồng bộ quyền quay'
+                                : !wheelEnabled
+                                  ? 'Vòng quay đang tắt'
+                                  : !selectedPool.isActiveForSpin
+                                    ? 'Ngày quay đang khóa'
+                                    : totalRemainingForDate <= 0
+                                      ? 'Đã hết lượt phần thưởng'
+                                      : !canSpin
+                                        ? 'Tài khoản chỉ xem'
+                                        : `Quay xếp lịch (${formatViDate(selectedDate)})`}
                           </span>
                         </button>
 

@@ -781,10 +781,21 @@ service cloud.firestore {
     // Official Weekly Work Schedules collection
     match /workSchedules/{scheduleId} {
       allow get: if isValidId(scheduleId) && isAuthorizedUser() && (
-        existing().isPublished == true
-        || existing().staffUid == request.auth.uid
-        || request.auth.uid in existing().memberUids
-        || isScheduleEditor()
+        isScheduleEditor()
+        || (
+          resource == null
+          && scheduleId.size() > 17
+          && scheduleId[0:6] == 'wheel_'
+          && isValidYmdId(scheduleId[6:16])
+          && scheduleId[16:scheduleId.size()] == '_' + request.auth.uid
+        )
+        || (
+          resource != null && (
+            existing().isPublished == true
+            || existing().staffUid == request.auth.uid
+            || request.auth.uid in existing().memberUids
+          )
+        )
       );
       allow list: if isAuthorizedUser() && (
         existing().isPublished == true
@@ -893,7 +904,16 @@ service cloud.firestore {
     // Schedule Spin Wheel immutable spin log
     match /scheduleWheelSpins/{spinId} {
       allow get: if isValidId(spinId) && isAuthorizedUser() && (
-        existing().staffUid == request.auth.uid || isScheduleManager()
+        isScheduleManager()
+        || (
+          resource == null
+          && spinId.size() > 12
+          && isValidYmdId(spinId[0:10])
+          && spinId[10:spinId.size()] == '__' + request.auth.uid
+        )
+        || (
+          resource != null && existing().staffUid == request.auth.uid
+        )
       );
       allow list: if isAuthorizedUser() && (
         existing().staffUid == request.auth.uid || isScheduleManager()
