@@ -2145,6 +2145,7 @@ function MainApp() {
           return [...next].sort((a, b) => a.email.localeCompare(b.email));
         });
         let fbSyncNote = '';
+        let needsGoogleSyncPrompt = false;
         if (auth.currentUser && !hasFirebaseEmailMismatch) {
           try {
             await syncSingleMemberToFirestore(saved, currentUser.email);
@@ -2159,8 +2160,10 @@ function MainApp() {
             setFirestoreSyncState('error');
             setFirestoreSyncError(msg);
             fbSyncNote = ' (Lưu ý: chưa đồng bộ được sang Firestore Lịch làm việc)';
+            needsGoogleSyncPrompt = true;
           }
         } else {
+          needsGoogleSyncPrompt = true;
           fbSyncNote = hasFirebaseEmailMismatch
             ? ' (Lưu ý: Google Auth đang khác Gmail ứng dụng, hãy kết nối lại để đồng bộ Firestore)'
             : ' (Lưu ý: hãy kết nối Google Auth để đồng bộ quyền Lịch làm việc cho nhân sự)';
@@ -2183,6 +2186,12 @@ function MainApp() {
               : `Đã cấp quyền truy cập cho ${cleanEmail}`
           }${fbSyncNote}`
         );
+        if (needsGoogleSyncPrompt) {
+          notify(
+            'info',
+            `Để ${cleanEmail} quay được Vòng quay xếp lịch, hãy bấm "Kết nối Google & Đồng bộ" ở đầu trang Phân quyền.`
+          );
+        }
         return;
       }
 

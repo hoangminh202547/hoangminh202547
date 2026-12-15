@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Edit3,
   Lock,
@@ -363,6 +364,38 @@ export function AccessControlTab({
           </button>
         </div>
       </div>
+
+      {firestoreSyncAvailable && (!hasGoogleAuthConnected || firestoreSyncState === 'error') && (
+        <div
+          role="alert"
+          className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs sm:text-sm text-amber-900"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-bold">
+                {!hasGoogleAuthConnected
+                  ? 'Chưa kết nối Google Auth để đồng bộ quyền sang Firestore'
+                  : 'Đồng bộ quyền sang Firestore chưa hoàn tất'}
+              </p>
+              <p className="text-xs text-amber-800 leading-relaxed">
+                Nhân viên mới được cấp quyền sẽ <strong>chưa thể quay Vòng quay xếp lịch</strong> hoặc đăng ký Lịch làm việc cho đến khi Quản lý kết nối đúng Gmail và bấm <strong>Kết nối Google &amp; Đồng bộ</strong>.
+              </p>
+            </div>
+          </div>
+          {onSyncFirestore && (
+            <button
+              type="button"
+              disabled={syncingFirestore}
+              onClick={() => void onSyncFirestore()}
+              className="min-h-[40px] px-4 py-2 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingFirestore ? 'animate-spin' : ''}`} />
+              <span>{!hasGoogleAuthConnected ? 'Kết nối Google & Đồng bộ ngay' : 'Thử đồng bộ lại'}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Filter + Member List */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -801,6 +834,15 @@ export function AccessControlTab({
                   className="w-full min-h-[44px] px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
               </div>
+
+              {firestoreSyncAvailable && !hasGoogleAuthConnected && (
+                <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
+                  <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    Bạn chưa kết nối Google Auth: tài khoản mới lưu xong sẽ vào được app nhưng <strong>chưa quay được Vòng quay xếp lịch</strong> cho đến khi bạn bấm <strong>Kết nối Google &amp; Đồng bộ</strong>.
+                  </span>
+                </div>
+              )}
 
               <div className="pt-2 flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5">
                 <button

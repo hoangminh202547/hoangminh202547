@@ -57,6 +57,7 @@ interface ShiftWheelModalProps {
   wheelPools: ScheduleWheelPool[];
   wheelSpins: ScheduleWheelSpin[];
   firestoreAccessIssue: string | null;
+  firestoreAccessChecking?: boolean;
   onRecheckFirestoreAccess?: () => Promise<void>;
   recheckingFirestoreAccess?: boolean;
   onSyncFirestoreAccess?: () => Promise<void> | void;
@@ -205,6 +206,7 @@ export function ShiftWheelModal({
   wheelPools,
   wheelSpins,
   firestoreAccessIssue,
+  firestoreAccessChecking = false,
   onRecheckFirestoreAccess,
   recheckingFirestoreAccess = false,
   onSyncFirestoreAccess,
@@ -478,6 +480,7 @@ export function ShiftWheelModal({
       !mySpinForDate &&
       !selectedPool.spunUids.includes(currentFirebaseUid) &&
       totalRemainingForDate > 0 &&
+      !firestoreAccessChecking &&
       !firestoreAccessIssue &&
       !spinning
   );
@@ -1212,26 +1215,33 @@ export function ShiftWheelModal({
                           <span>
                             {spinning
                               ? 'Đang quay xác suất...'
-                              : firestoreAccessIssue
-                                ? 'Chưa đồng bộ quyền quay'
-                                : !wheelEnabled
-                                  ? 'Vòng quay đang tắt'
-                                  : !selectedPool.isActiveForSpin
-                                    ? 'Ngày quay đang khóa'
-                                    : totalRemainingForDate <= 0
-                                      ? 'Đã hết lượt phần thưởng'
-                                      : !canSpin
-                                        ? 'Tài khoản chỉ xem'
-                                        : `Quay xếp lịch (${formatViDate(selectedDate)})`}
+                              : firestoreAccessChecking
+                                ? 'Đang kiểm tra quyền quay...'
+                                : firestoreAccessIssue
+                                  ? 'Chưa đồng bộ quyền quay'
+                                  : !wheelEnabled
+                                    ? 'Vòng quay đang tắt'
+                                    : !selectedPool.isActiveForSpin
+                                      ? 'Ngày quay đang khóa'
+                                      : totalRemainingForDate <= 0
+                                        ? 'Đã hết lượt phần thưởng'
+                                        : !canSpin
+                                          ? 'Tài khoản chỉ xem'
+                                          : `Quay xếp lịch (${formatViDate(selectedDate)})`}
                           </span>
                         </button>
 
                         {firestoreAccessIssue && (
-                          <div className="w-full flex flex-col items-center gap-2 text-center">
-                            <p className="text-xs text-rose-700 flex items-center justify-center gap-1">
+                          <div className="w-full flex flex-col items-center gap-2 text-center bg-rose-50/70 border border-rose-200 rounded-xl p-3">
+                            <p className="text-xs text-rose-700 flex items-center justify-center gap-1 font-medium">
                               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                               <span>{firestoreAccessIssue}</span>
                             </p>
+                            {!onReconnectGoogle && !onSyncFirestoreAccess && (
+                              <p className="text-[11px] text-slate-600 leading-relaxed max-w-md">
+                                Hướng dẫn nhân viên mới: Nhờ Quản lý vào mục <strong>Phân quyền</strong> và bấm <strong>Kết nối Google &amp; Đồng bộ</strong> (hoặc lưu lại tài khoản của bạn), sau đó bấm <strong>Kiểm tra lại đồng bộ</strong> bên dưới.
+                              </p>
+                            )}
                             <div className="flex flex-wrap items-center justify-center gap-2">
                               {onReconnectGoogle && (
                                 <button

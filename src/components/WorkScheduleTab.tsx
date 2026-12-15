@@ -174,6 +174,7 @@ export function WorkScheduleTab({
   const [wheelModalOpen, setWheelModalOpen] = useState(false);
 
   const [firestoreAccessIssue, setFirestoreAccessIssue] = useState<string | null>(null);
+  const [firestoreAccessChecked, setFirestoreAccessChecked] = useState<boolean>(false);
   const [firestoreAccessEpoch, setFirestoreAccessEpoch] = useState(0);
   const [checkingFirestoreAccess, setCheckingFirestoreAccess] = useState(false);
 
@@ -245,14 +246,17 @@ export function WorkScheduleTab({
     firestoreAccessSigRef.current = null;
     if (!firebaseUser?.email) {
       setFirestoreAccessIssue(null);
+      setFirestoreAccessChecked(false);
       return;
     }
     const cleanGoogleEmail = normalizeEmail(firebaseUser.email);
     if (!cleanGoogleEmail || cleanGoogleEmail === SUPER_ADMIN_EMAIL) {
       setFirestoreAccessIssue(null);
+      setFirestoreAccessChecked(true);
       return;
     }
 
+    setFirestoreAccessChecked(false);
     const accessRef = doc(db, 'authorized_emails', emailToKey(cleanGoogleEmail));
     const unsub = onSnapshot(
       accessRef,
@@ -277,6 +281,7 @@ export function WorkScheduleTab({
         } else {
           setFirestoreAccessIssue(null);
         }
+        setFirestoreAccessChecked(true);
 
         if (firestoreAccessSigRef.current !== null && firestoreAccessSigRef.current !== sig) {
           setFirestoreAccessEpoch((n) => n + 1);
@@ -296,6 +301,7 @@ export function WorkScheduleTab({
             )
           );
         }
+        setFirestoreAccessChecked(true);
       }
     );
 
@@ -1885,6 +1891,9 @@ export function WorkScheduleTab({
           hasEmailMismatch
             ? `Tài khoản Google (${firebaseUser.email}) khác với tài khoản ứng dụng (${currentUser.email}).`
             : firestoreAccessIssue
+        }
+        firestoreAccessChecking={
+          !hasEmailMismatch && Boolean(firebaseUser?.email) && !firestoreAccessChecked
         }
         onRecheckFirestoreAccess={handleRecheckFirestoreAccess}
         recheckingFirestoreAccess={checkingFirestoreAccess}

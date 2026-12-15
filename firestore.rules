@@ -476,10 +476,6 @@ service cloud.firestore {
         && (newSlot.remaining == oldSlot.remaining || oldSlot.enabled == true);
     }
 
-    function wheelSlotRemaining(slots, key) {
-      return (key in slots) ? slots[key].remaining : 0;
-    }
-
     function isValidWheelSpinMayManStep(oldSlots, newSlots) {
       return (!('may_man' in oldSlots) && !('may_man' in newSlots))
         || (
@@ -504,18 +500,35 @@ service cloud.firestore {
         && isValidWheelSpinPoolSlotStep(existing().slots.do, incoming().slots.do)
         && isValidWheelSpinMayManStep(existing().slots, incoming().slots)
         && (
-          incoming().slots.ca_sang.remaining +
-          incoming().slots.hanh_chinh.remaining +
-          incoming().slots.ca_chieu.remaining +
-          incoming().slots.do.remaining +
-          wheelSlotRemaining(incoming().slots, 'may_man')
-        ) == (
-          existing().slots.ca_sang.remaining +
-          existing().slots.hanh_chinh.remaining +
-          existing().slots.ca_chieu.remaining +
-          existing().slots.do.remaining +
-          wheelSlotRemaining(existing().slots, 'may_man')
-        ) - 1
+          (!('may_man' in existing().slots)
+            && !('may_man' in incoming().slots)
+            && (
+              incoming().slots.ca_sang.remaining +
+              incoming().slots.hanh_chinh.remaining +
+              incoming().slots.ca_chieu.remaining +
+              incoming().slots.do.remaining
+            ) == (
+              existing().slots.ca_sang.remaining +
+              existing().slots.hanh_chinh.remaining +
+              existing().slots.ca_chieu.remaining +
+              existing().slots.do.remaining
+            ) - 1) ||
+          (('may_man' in existing().slots)
+            && ('may_man' in incoming().slots)
+            && (
+              incoming().slots.ca_sang.remaining +
+              incoming().slots.hanh_chinh.remaining +
+              incoming().slots.ca_chieu.remaining +
+              incoming().slots.do.remaining +
+              incoming().slots.may_man.remaining
+            ) == (
+              existing().slots.ca_sang.remaining +
+              existing().slots.hanh_chinh.remaining +
+              existing().slots.ca_chieu.remaining +
+              existing().slots.do.remaining +
+              existing().slots.may_man.remaining
+            ) - 1)
+        )
         && existsAfter(/databases/$(database)/documents/scheduleWheelSpins/$(poolDate + '__' + request.auth.uid))
         && getAfter(/databases/$(database)/documents/scheduleWheelSpins/$(poolDate + '__' + request.auth.uid)).data.date == poolDate;
     }
