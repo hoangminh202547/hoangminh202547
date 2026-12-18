@@ -38,7 +38,6 @@ import {
   ClipboardList,
   Clock,
   Database,
-  Gift,
   HardDrive,
   History,
   LayoutDashboard,
@@ -163,9 +162,6 @@ const WorkScheduleTab = lazy(() =>
 );
 const AttendanceTab = lazy(() =>
   import('./components/ops/AttendanceTab').then((m) => ({ default: m.AttendanceTab }))
-);
-const LuckyWheelTab = lazy(() =>
-  import('./components/ops/LuckyWheelTab').then((m) => ({ default: m.LuckyWheelTab }))
 );
 const StaffProfileTab = lazy(() =>
   import('./components/ops/StaffProfileTab').then((m) => ({ default: m.StaffProfileTab }))
@@ -328,7 +324,6 @@ function buildEffectivePermissions(
           overview: false,
           schedule: false,
           attendance: false,
-          luckyWheel: false,
           staff: false,
           feedback: false,
           warehouse: false,
@@ -355,7 +350,6 @@ function buildEffectivePermissions(
     overview: active && resolvedModules.overview,
     schedule: active && resolvedModules.schedule,
     attendance: active && resolvedModules.attendance,
-    luckyWheel: active && resolvedModules.luckyWheel,
     staff: active && resolvedModules.staff,
     feedback: active && resolvedModules.feedback,
     warehouse: active && resolvedModules.warehouse,
@@ -402,7 +396,6 @@ const TAB_ICONS: Record<AppTab, typeof LayoutDashboard> = {
   overview: LayoutDashboard,
   schedule: CalendarDays,
   attendance: Clock,
-  luckyWheel: Gift,
   staff: Users,
   feedback: MessageSquareText,
   warehouse: Boxes,
@@ -431,10 +424,6 @@ const TAB_META: Record<AppTab, { title: string; subtitle: string }> = {
   attendance: {
     title: 'Chấm công',
     subtitle: 'Vào ca / Kết ca theo thời gian máy chủ, lịch sử tăng ca – về sớm – phát sinh',
-  },
-  luckyWheel: {
-    title: 'Vòng quay may mắn',
-    subtitle: 'Cài đặt chủ đề, phần thưởng, số lượng và quay trúng thưởng trực tiếp theo tên người quay',
   },
   staff: {
     title: 'Nhân sự',
@@ -663,7 +652,6 @@ function MainApp() {
       overview: false,
       schedule: false,
       attendance: false,
-      luckyWheel: false,
       staff: false,
       feedback: false,
       warehouse: false,
@@ -1029,7 +1017,6 @@ function MainApp() {
           overview: false,
           schedule: false,
           attendance: false,
-          luckyWheel: false,
           staff: false,
           feedback: false,
           warehouse: false,
@@ -3491,22 +3478,6 @@ function MainApp() {
                 onNotify={notify}
                 onLogActivity={(action, targetId, summary) => {
                   void recordActivity('attendance', action, targetId, summary);
-                }}
-              />
-            )}
-
-            {activeTab === 'luckyWheel' && canSeeTab('luckyWheel') && (
-              <LuckyWheelTab
-                user={currentUser}
-                userRole={permissions.role}
-                members={authorizedMembers}
-                canDeleteResults={
-                  permissions.role === 'supervisor' || permissions.role === 'store_manager'
-                }
-                canExport={exportCaps.allowExcel}
-                onNotify={notify}
-                onLogActivity={(action, targetId, summary) => {
-                  void recordActivity('luckyWheel', action, targetId, summary);
                 }}
               />
             )}

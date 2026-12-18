@@ -18,7 +18,6 @@ const MODULE_LABELS: Record<ActivityModule, string> = {
   barcode: 'Mã vạch',
   schedule: 'Lịch làm việc',
   attendance: 'Chấm công',
-  luckyWheel: 'Vòng quay may mắn',
   staff: 'Nhân sự',
   feedback: 'Ý kiến khách hàng',
   warehouse: 'Kho dữ liệu',

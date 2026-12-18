@@ -2,7 +2,6 @@ export type AppTab =
   | 'overview'
   | 'schedule'
   | 'attendance'
-  | 'luckyWheel'
   | 'staff'
   | 'feedback'
   | 'warehouse'
@@ -80,7 +79,6 @@ export interface ModuleAccessFlags {
   overview: boolean;
   schedule: boolean;
   attendance: boolean;
-  luckyWheel: boolean;
   staff: boolean;
   feedback: boolean;
   warehouse: boolean;
@@ -479,7 +477,6 @@ export type ActivityModule =
   | 'barcode'
   | 'schedule'
   | 'attendance'
-  | 'luckyWheel'
   | 'staff'
   | 'feedback'
   | 'warehouse'
@@ -542,38 +539,3 @@ export interface UiPreferences {
   autoCollapseSidebar?: boolean;
   autoResetPromoIdle: boolean;
 }
-
-export interface LuckyWheelPrize {
-  id: string;
-  name: string;
-  quantity: number;
-  remaining: number;
-  color: string;
-}
-
-export interface LuckyWheelTopic {
-  id: string;
-  title: string;
-  description: string;
-  active: boolean;
-  allowMultipleSpinsPerUser: boolean;
-  prizes: LuckyWheelPrize[];
-  createdByName: string;
-  updatedByName: string;
-  createdAt: string | null;
-  updatedAt: string | null;
-}
-
-export interface LuckyWheelResult {
-  id: string;
-  topicId: string;
-  topicTitle: string;
-  prizeId: string;
-  prizeName: string;
-  prizeColor: string;
-  spinnerName: string;
-  spinnerEmail: string;
-  spinnerDepartment: string;
-  spunAt: string | null;
-}
-

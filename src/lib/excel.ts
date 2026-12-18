@@ -20,7 +20,6 @@ import type {
   BarcodeScan,
   CustomerFeedback,
   ExpiryTrackingItem,
-  LuckyWheelResult,
   PromoProposalItem,
   PromotionItem,
   ReturnRecordItem,
@@ -1162,91 +1161,3 @@ export async function exportPromoProposalsToExcel(
   triggerBlobDownload(blob, fileName);
   return fileName;
 }
-
-export async function exportLuckyWheelResultsToExcel(
-  results: LuckyWheelResult[],
-  topicLabel?: string
-): Promise<string> {
-  const workbook = new ExcelJS.Workbook();
-  const sheet = workbook.addWorksheet('KetQuaVongQuay');
-
-  sheet.columns = [
-    { header: 'STT', key: 'stt', width: 7 },
-    { header: 'Chủ đề vòng quay', key: 'topicTitle', width: 32 },
-    { header: 'Phần thưởng trúng', key: 'prizeName', width: 30 },
-    { header: 'Người quay', key: 'spinnerName', width: 24 },
-    { header: 'Email / Ghi chú', key: 'spinnerEmail', width: 28 },
-    { header: 'Bộ phận', key: 'spinnerDepartment', width: 18 },
-    { header: 'Thời gian quay', key: 'spunAt', width: 22 },
-  ];
-
-  const headerRow = sheet.getRow(1);
-  headerRow.height = 28;
-  headerRow.eachCell((cell) => {
-    cell.font = { name: 'Roboto', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
-    cell.fill = {
-      type: 'pattern',
-      pattern: 'solid',
-      fgColor: { argb: 'FF0F172A' },
-    };
-    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-    cell.border = {
-      top: { style: 'thin', color: { argb: 'FF334155' } },
-      left: { style: 'thin', color: { argb: 'FF334155' } },
-      bottom: { style: 'thin', color: { argb: 'FF334155' } },
-      right: { style: 'thin', color: { argb: 'FF334155' } },
-    };
-  });
-
-  results.forEach((item, index) => {
-    const row = sheet.addRow({
-      stt: index + 1,
-      topicTitle: item.topicTitle,
-      prizeName: item.prizeName,
-      spinnerName: item.spinnerName,
-      spinnerEmail: item.spinnerEmail || '',
-      spinnerDepartment: item.spinnerDepartment || 'Cửa hàng',
-      spunAt: formatDateTime(item.spunAt),
-    });
-    row.height = 24;
-    row.eachCell((cell, colNumber) => {
-      cell.font = { name: 'Roboto', size: 10.5, color: { argb: 'FF0F172A' } };
-      cell.alignment = {
-        vertical: 'middle',
-        horizontal: colNumber === 1 || colNumber === 7 ? 'center' : 'left',
-        wrapText: true,
-      };
-      cell.border = {
-        top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-        left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-        bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-        right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-      };
-      if (index % 2 === 1) {
-        cell.fill = {
-          type: 'pattern',
-          pattern: 'solid',
-          fgColor: { argb: 'FFF8FAFC' },
-        };
-      }
-    });
-  });
-
-  const slug = (topicLabel || 'tat-ca')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/(^-|-$)/g, '')
-    .slice(0, 32);
-
-  const fileName = `vong-quay-may-man-${slug || 'ket-qua'}-${formatYmd(new Date())}.xlsx`;
-  const buffer = await workbook.xlsx.writeBuffer();
-  const blob = new Blob([buffer], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
-  triggerBlobDownload(blob, fileName);
-  return fileName;
-}
-
-

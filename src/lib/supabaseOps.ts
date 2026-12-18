@@ -2,6 +2,7 @@ import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
 import { useEffect, useRef } from 'react';
 import { appCache } from './cache';
 import { SUPER_ADMIN_EMAIL, extractShortStaffName, normalizeEmail } from './permissions';
+import { normalizePromoCodeKey } from './promoUtils';
 import { extractReturnWithdrawalAlerts } from './returnUtils';
 import {
   formatSupabaseReadError,
@@ -3200,6 +3201,89 @@ export async function updateExpiryPromoNoteById(
   }
   appCache.invalidatePrefix('overview:');
   return { nextNote };
+}
+
+export async function updateExpiryPromoNotesByCodeAndExp(
+  client: SupabaseClient,
+  productCode: string,
+  expDate: string,
+  nextNoteBuilder: (currentNote: string) => string,
+  actorEmail: string,
+  excludeIds: string[] = []
+): Promise<{ updatedCount: number; error?: string }> {
+  const targetCodeKey = normalizePromoCodeKey(productCode);
+  const cleanExp = expDate.trim();
+  if (!targetCodeKey || !cleanExp) return { updatedCount: 0 };
+
+  const authCheck = await requireAuthenticatedSession(client);
+  if (!authCheck.ok) return { updatedCount: 0, error: authCheck.error };
+
+  recordClientDbOp();
+  const { data: candidates, error: readErr } = await client
+    .from('expiry_tracking')
+    .select('id,product_code,exp_date,note')
+    .eq('exp_date', cleanExp)
+    .limit(500);
+
+  if (readErr) {
+    return {
+      updatedCount: 0,
+      error: formatSupabaseReadError(readErr.message, 'đồng bộ ghi chú HSD theo mã hàng & HSD'),
+    };
+  }
+
+  const excluded = new Set(excludeIds.filter(Boolean));
+  const matched = (candidates || []).filter((row) => {
+    const id = String(row.id || '');
+    if (!id || excluded.has(id)) return false;
+    return (
+      normalizePromoCodeKey(String(row.product_code || '')) === targetCodeKey &&
+      String(row.exp_date || '').trim() === cleanExp
+    );
+  });
+
+  if (matched.length === 0) {
+    return { updatedCount: 0 };
+  }
+
+  const actor = authCheck.email || normalizeEmail(actorEmail);
+  const nowIso = new Date().toISOString();
+  let updatedCount = 0;
+
+  for (const row of matched) {
+    const curNote = String(row.note || '');
+    const nextNote = nextNoteBuilder(curNote);
+    if (nextNote === curNote) {
+      updatedCount += 1;
+      continue;
+    }
+    recordClientDbOp();
+    const { error: writeErr } = await client
+      .from('expiry_tracking')
+      .update({
+        note: nextNote,
+        updated_by: actor,
+        updated_at: nowIso,
+      })
+      .eq('id', String(row.id));
+
+    if (writeErr) {
+      return {
+        updatedCount,
+        error: formatSupabaseWriteError(
+          writeErr.message,
+          'expiry_tracking',
+          'Không thể đồng bộ ghi chú duyệt CTKM sang Kiểm soát HSD.'
+        ),
+      };
+    }
+    updatedCount += 1;
+  }
+
+  if (updatedCount > 0) {
+    appCache.invalidatePrefix('overview:');
+  }
+  return { updatedCount };
 }
 
 export async function lookupActivePromotionRateByCode(

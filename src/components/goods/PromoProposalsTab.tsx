@@ -43,6 +43,7 @@ import {
   formatProposalDiscountLabel,
   formatProposalProductName,
   mergeExpiryPromoNote,
+  normalizePromoCodeKey,
   stripTrailingBadgeB,
 } from '../../lib/promoUtils';
 import { useDebouncedValue } from '../../lib/cache';
@@ -56,6 +57,7 @@ import {
   fetchAuthorizedStaffOptions,
   lookupCatalogItemDirect,
   updateExpiryPromoNoteById,
+  updateExpiryPromoNotesByCodeAndExp,
   type AuthorizedStaffOption,
 } from '../../lib/supabaseOps';
 import { useScrollAnchor } from '../../lib/useScrollAnchor';
@@ -1023,20 +1025,34 @@ export function PromoProposalsTab({
           status: 'approved',
           approvedBy: defaultShortName,
         });
-        if (approvingItem.sourceExpiryId && client) {
-          await updateExpiryPromoNoteById(
-            client,
-            approvingItem.sourceExpiryId,
-            (curNote) =>
-              mergeExpiryPromoNote(
-                curNote,
-                payload.newDiscountRate,
-                'approved',
-                '',
-                payload.isBuyOneGetOne
-              ),
-            user.email
-          );
+        let syncedExpiryCount = 0;
+        if (client) {
+          const noteBuilder = (curNote: string) =>
+            mergeExpiryPromoNote(
+              curNote,
+              payload.newDiscountRate,
+              'approved',
+              '',
+              payload.isBuyOneGetOne
+            );
+          if (approvingItem.sourceExpiryId) {
+            const noteRes = await updateExpiryPromoNoteById(
+              client,
+              approvingItem.sourceExpiryId,
+              noteBuilder,
+              user.email
+            );
+            if (!noteRes.error) syncedExpiryCount = 1;
+          } else if (payload.productCode && payload.expDate) {
+            const noteRes = await updateExpiryPromoNotesByCodeAndExp(
+              client,
+              payload.productCode,
+              payload.expDate,
+              noteBuilder,
+              user.email
+            );
+            syncedExpiryCount = noteRes.updatedCount;
+          }
         }
         setSelectedIds((prev) => {
           const next = new Set(prev);
@@ -1046,7 +1062,9 @@ export function PromoProposalsTab({
         captureScrollAnchor(approvingItem.id);
         onNotify(
           'success',
-          `Đã duyệt mã ${cleanCode} (${formatProposalDiscountLabel(payload.newDiscountRate, payload.isBuyOneGetOne)}) vào Bảng đề xuất CTKM chính thức.`
+          !approvingItem.sourceExpiryId && syncedExpiryCount > 0
+            ? `Đã duyệt mã ${cleanCode} (${formatProposalDiscountLabel(payload.newDiscountRate, payload.isBuyOneGetOne)}) và đồng bộ ghi chú sang Kiểm soát HSD (${syncedExpiryCount} dòng).`
+            : `Đã duyệt mã ${cleanCode} (${formatProposalDiscountLabel(payload.newDiscountRate, payload.isBuyOneGetOne)}) vào Bảng đề xuất CTKM chính thức.`
         );
         onLogActivity(
           'approve',
@@ -1073,21 +1091,64 @@ export function PromoProposalsTab({
               }
             : {}),
         });
-        if (editingItem.sourceExpiryId && client) {
+        if (client) {
           const syncedStatus = nextStatus || editingItem.status;
-          await updateExpiryPromoNoteById(
-            client,
-            editingItem.sourceExpiryId,
-            (curNote) =>
-              mergeExpiryPromoNote(
-                curNote,
-                payload.newDiscountRate,
-                syncedStatus,
-                '',
-                payload.isBuyOneGetOne
-              ),
-            user.email
-          );
+          const noteBuilder = (curNote: string) =>
+            mergeExpiryPromoNote(
+              curNote,
+              payload.newDiscountRate,
+              syncedStatus,
+              '',
+              payload.isBuyOneGetOne
+            );
+          if (editingItem.sourceExpiryId) {
+            await updateExpiryPromoNoteById(
+              client,
+              editingItem.sourceExpiryId,
+              noteBuilder,
+              user.email
+            );
+          } else if (payload.productCode && payload.expDate && syncedStatus === 'approved') {
+            await updateExpiryPromoNotesByCodeAndExp(
+              client,
+              payload.productCode,
+              payload.expDate,
+              noteBuilder,
+              user.email
+            );
+          } else if (
+            editingItem.status === 'approved' &&
+            syncedStatus !== 'approved' &&
+            payload.productCode &&
+            payload.expDate
+          ) {
+            const targetKey = normalizePromoCodeKey(payload.productCode);
+            const targetExp = payload.expDate.trim();
+            const fallbackApproved = rows.find(
+              (r) =>
+                r.id !== editingItem.id &&
+                r.status === 'approved' &&
+                !r.sourceExpiryId &&
+                normalizePromoCodeKey(r.productCode) === targetKey &&
+                r.expDate.trim() === targetExp
+            );
+            await updateExpiryPromoNotesByCodeAndExp(
+              client,
+              payload.productCode,
+              payload.expDate,
+              (curNote) =>
+                fallbackApproved
+                  ? mergeExpiryPromoNote(
+                      curNote,
+                      fallbackApproved.newDiscountRate,
+                      'approved',
+                      '',
+                      fallbackApproved.isBuyOneGetOne
+                    )
+                  : mergeExpiryPromoNote(curNote, 0, 'pending'),
+              user.email
+            );
+          }
         }
         captureScrollAnchor(editingItem.id);
         onNotify(
@@ -1169,25 +1230,47 @@ export function PromoProposalsTab({
         user.email,
         reasonNote
       );
-      if (item.sourceExpiryId && client) {
-        const noteRes = await updateExpiryPromoNoteById(
-          client,
-          item.sourceExpiryId,
-          (curNote) =>
-            mergeExpiryPromoNote(
-              curNote,
-              item.newDiscountRate,
-              decision,
-              reasonNote,
-              item.isBuyOneGetOne
-            ),
-          user.email
-        );
-        if (noteRes.error) {
-          onNotify(
-            'info',
-            `Đã ${decision === 'approved' ? 'duyệt' : 'từ chối'} nhưng chưa cập nhật ghi chú HSD: ${noteRes.error}`
+      let syncedExpiryCount = 0;
+      if (client) {
+        const noteBuilder = (curNote: string) =>
+          mergeExpiryPromoNote(
+            curNote,
+            item.newDiscountRate,
+            decision,
+            reasonNote,
+            item.isBuyOneGetOne
           );
+        if (item.sourceExpiryId) {
+          const noteRes = await updateExpiryPromoNoteById(
+            client,
+            item.sourceExpiryId,
+            noteBuilder,
+            user.email
+          );
+          if (noteRes.error) {
+            onNotify(
+              'info',
+              `Đã ${decision === 'approved' ? 'duyệt' : 'từ chối'} nhưng chưa cập nhật ghi chú HSD: ${noteRes.error}`
+            );
+          } else {
+            syncedExpiryCount = 1;
+          }
+        } else if (decision === 'approved' && item.productCode && item.expDate) {
+          const noteRes = await updateExpiryPromoNotesByCodeAndExp(
+            client,
+            item.productCode,
+            item.expDate,
+            noteBuilder,
+            user.email
+          );
+          if (noteRes.error) {
+            onNotify(
+              'info',
+              `Đã duyệt nhưng chưa đồng bộ ghi chú sang Kiểm soát HSD: ${noteRes.error}`
+            );
+          } else {
+            syncedExpiryCount = noteRes.updatedCount;
+          }
         }
       }
       setSelectedIds((prev) => {
@@ -1198,7 +1281,9 @@ export function PromoProposalsTab({
       onNotify(
         'success',
         decision === 'approved'
-          ? `Đã duyệt mã ${item.productCode} vào Bảng đề xuất CTKM chính thức.`
+          ? !item.sourceExpiryId && syncedExpiryCount > 0
+            ? `Đã duyệt mã ${item.productCode} và đồng bộ ghi chú sang Kiểm soát HSD (${syncedExpiryCount} dòng).`
+            : `Đã duyệt mã ${item.productCode} vào Bảng đề xuất CTKM chính thức.`
           : `Đã từ chối đề xuất CTKM mã ${item.productCode}.`
       );
       onLogActivity(
@@ -1260,8 +1345,12 @@ export function PromoProposalsTab({
         defaultShortName,
         user.email
       );
+      let batchSyncedByCodeCount = 0;
       if (client) {
         const linked = targets.filter((t) => Boolean(t.sourceExpiryId));
+        const matchByCodeExp = targets.filter(
+          (t) => !t.sourceExpiryId && Boolean(t.productCode.trim()) && Boolean(t.expDate.trim())
+        );
         if (linked.length > 0) {
           await Promise.all(
             linked.map((t) =>
@@ -1281,11 +1370,37 @@ export function PromoProposalsTab({
             )
           );
         }
+        if (matchByCodeExp.length > 0) {
+          const codeSyncResults = await Promise.all(
+            matchByCodeExp.map((t) =>
+              updateExpiryPromoNotesByCodeAndExp(
+                client,
+                t.productCode,
+                t.expDate,
+                (curNote) =>
+                  mergeExpiryPromoNote(
+                    curNote,
+                    t.newDiscountRate,
+                    'approved',
+                    '',
+                    t.isBuyOneGetOne
+                  ),
+                user.email
+              )
+            )
+          );
+          batchSyncedByCodeCount = codeSyncResults.reduce(
+            (sum, r) => sum + r.updatedCount,
+            0
+          );
+        }
       }
       setSelectedIds(new Set());
       onNotify(
         'success',
-        `Đã duyệt ${targets.length} đề xuất vào Bảng đề xuất CTKM chính thức.`
+        batchSyncedByCodeCount > 0
+          ? `Đã duyệt ${targets.length} đề xuất vào Bảng đề xuất CTKM chính thức và đồng bộ ghi chú sang Kiểm soát HSD (${batchSyncedByCodeCount} dòng).`
+          : `Đã duyệt ${targets.length} đề xuất vào Bảng đề xuất CTKM chính thức.`
       );
       onLogActivity(
         'approve',
@@ -1306,13 +1421,42 @@ export function PromoProposalsTab({
     if (!canDeleteItem(item)) return;
     try {
       await deletePromoProposal(item.id);
-      if (item.sourceExpiryId && item.status === 'approved' && client) {
-        await updateExpiryPromoNoteById(
-          client,
-          item.sourceExpiryId,
-          (curNote) => mergeExpiryPromoNote(curNote, 0, 'rejected'),
-          user.email
-        );
+      if (item.status === 'approved' && client) {
+        if (item.sourceExpiryId) {
+          await updateExpiryPromoNoteById(
+            client,
+            item.sourceExpiryId,
+            (curNote) => mergeExpiryPromoNote(curNote, 0, 'rejected'),
+            user.email
+          );
+        } else if (item.productCode && item.expDate) {
+          const targetKey = normalizePromoCodeKey(item.productCode);
+          const targetExp = item.expDate.trim();
+          const fallbackApproved = rows.find(
+            (r) =>
+              r.id !== item.id &&
+              r.status === 'approved' &&
+              !r.sourceExpiryId &&
+              normalizePromoCodeKey(r.productCode) === targetKey &&
+              r.expDate.trim() === targetExp
+          );
+          await updateExpiryPromoNotesByCodeAndExp(
+            client,
+            item.productCode,
+            item.expDate,
+            (curNote) =>
+              fallbackApproved
+                ? mergeExpiryPromoNote(
+                    curNote,
+                    fallbackApproved.newDiscountRate,
+                    'approved',
+                    '',
+                    fallbackApproved.isBuyOneGetOne
+                  )
+                : mergeExpiryPromoNote(curNote, 0, 'rejected'),
+            user.email
+          );
+        }
       }
       setSelectedIds((prev) => {
         const next = new Set(prev);
@@ -1340,7 +1484,8 @@ export function PromoProposalsTab({
     });
     if (idsToDelete.length === 0) return;
 
-    const targetsToDelete = rows.filter((r) => idsToDelete.includes(r.id));
+    const deletedIdSet = new Set(idsToDelete);
+    const targetsToDelete = rows.filter((r) => deletedIdSet.has(r.id));
     setDeletingBatch(true);
     try {
       await deletePromoProposalsBatch(idsToDelete);
@@ -1363,6 +1508,47 @@ export function PromoProposalsTab({
               )
             )
           );
+        }
+        const unlinkedApproved = targetsToDelete.filter(
+          (t) =>
+            !t.sourceExpiryId &&
+            t.status === 'approved' &&
+            Boolean(t.productCode.trim()) &&
+            Boolean(t.expDate.trim())
+        );
+        if (unlinkedApproved.length > 0) {
+          const seenKeys = new Set<string>();
+          for (const t of unlinkedApproved) {
+            const key = `${normalizePromoCodeKey(t.productCode)}__${t.expDate.trim()}`;
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            const targetKey = normalizePromoCodeKey(t.productCode);
+            const targetExp = t.expDate.trim();
+            const fallbackApproved = rows.find(
+              (r) =>
+                !deletedIdSet.has(r.id) &&
+                r.status === 'approved' &&
+                !r.sourceExpiryId &&
+                normalizePromoCodeKey(r.productCode) === targetKey &&
+                r.expDate.trim() === targetExp
+            );
+            await updateExpiryPromoNotesByCodeAndExp(
+              client,
+              t.productCode,
+              t.expDate,
+              (curNote) =>
+                fallbackApproved
+                  ? mergeExpiryPromoNote(
+                      curNote,
+                      fallbackApproved.newDiscountRate,
+                      'approved',
+                      '',
+                      fallbackApproved.isBuyOneGetOne
+                    )
+                  : mergeExpiryPromoNote(curNote, 0, 'rejected'),
+              user.email
+            );
+          }
         }
       }
       setSelectedIds(new Set());

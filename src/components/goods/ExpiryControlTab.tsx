@@ -50,6 +50,7 @@ import {
   formatProposalDiscountLabel,
   formatProposalProductName,
   mergeExpiryPromoNote,
+  normalizePromoCodeKey,
   stripExpiryPromoNoteTag,
   stripTrailingBadgeB,
 } from '../../lib/promoUtils';
@@ -872,12 +873,35 @@ export function ExpiryControlTab({
 
   const resolveLatestProposalForExpiry = useCallback(
     (item: ExpiryTrackingItem): PromoProposalItem | undefined => {
+      const itemCodeKey = normalizePromoCodeKey(item.productCode);
+      const itemExpDate = String(item.expDate || '').trim();
+      let latestDirectOrMatch: PromoProposalItem | undefined;
+      let latestApprovedMatch: PromoProposalItem | undefined;
+
       for (const p of sortedPromoProposals) {
-        if (p.sourceExpiryId && p.sourceExpiryId === item.id) {
-          return p;
+        const isDirectLink = Boolean(p.sourceExpiryId && p.sourceExpiryId === item.id);
+        const isCodeAndExpMatch = Boolean(
+          !p.sourceExpiryId &&
+            itemCodeKey &&
+            itemExpDate &&
+            normalizePromoCodeKey(p.productCode) === itemCodeKey &&
+            String(p.expDate || '').trim() === itemExpDate
+        );
+        if (!isDirectLink && !isCodeAndExpMatch) continue;
+
+        if (!latestDirectOrMatch) {
+          latestDirectOrMatch = p;
+        }
+        if (p.status === 'approved' && !latestApprovedMatch) {
+          latestApprovedMatch = p;
+          break;
         }
       }
-      return undefined;
+
+      if (latestDirectOrMatch?.sourceExpiryId === item.id) {
+        return latestDirectOrMatch;
+      }
+      return latestApprovedMatch || latestDirectOrMatch;
     },
     [sortedPromoProposals]
   );
