@@ -65,16 +65,6 @@ service cloud.firestore {
       return isSuperAdmin() || (hasAccessDoc() && accessData().active == true && accessData().role in ['admin', 'manager']);
     }
 
-    function isSupervisorOrAdmin() {
-      return isAdmin() || (
-        isAuthorizedUser()
-        && (
-          ('appRole' in accessData() && accessData().appRole in ['store_manager', 'supervisor'])
-          || (!('appRole' in accessData()) && accessData().role == 'manager' && 'scheduleLevel' in accessData() && accessData().scheduleLevel in ['manage', 'admin'])
-        )
-      );
-    }
-
     function isViewer() {
       return hasAccessDoc() && accessData().active == true && accessData().role == 'viewer';
     }
@@ -180,7 +170,7 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'email', 'displayName', 'role', 'appRole', 'allowBarcode', 'allowSchedule',
+          'email', 'displayName', 'role', 'allowBarcode', 'allowSchedule',
           'allowExport', 'allowSupabase', 'scheduleLevel', 'active', 'note', 'grantedBy',
           'createdAt', 'updatedAt'
         ])
@@ -194,7 +184,6 @@ service cloud.firestore {
         && data.displayName.size() <= 120
         && data.role is string
         && data.role in ['admin', 'manager', 'staff', 'viewer']
-        && (!('appRole' in data) || (data.appRole is string && data.appRole in ['store_manager', 'supervisor', 'shift_lead', 'staff']))
         && data.allowBarcode is bool
         && data.allowSchedule is bool
         && data.allowExport is bool
@@ -475,145 +464,6 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
-    // Validation blueprint: LuckyWheelPrize entry inside prizeMap
-    function isValidLuckyWheelPrizeEntry(entry) {
-      return entry is map
-        && entry.keys().hasAll(['name', 'total', 'remaining', 'color'])
-        && entry.keys().hasOnly(['name', 'total', 'remaining', 'color'])
-        && entry.name is string
-        && entry.name.size() >= 1
-        && entry.name.size() <= 80
-        && entry.total is int
-        && entry.total >= 0
-        && entry.total <= 10000
-        && entry.remaining is int
-        && entry.remaining >= 0
-        && entry.remaining <= entry.total
-        && entry.color is string
-        && entry.color.size() == 7
-        && entry.color.matches('^#[0-9A-Fa-f]{6}$');
-    }
-
-    // Validation blueprint: LuckyWheelTopic (luckyWheelTopics/{topicId})
-    function isValidLuckyWheelTopic(data) {
-      return data.keys().hasAll([
-          'title', 'description', 'isActive', 'allowMultipleSpinsPerUser',
-          'prizeOrder', 'prizeMap', 'totalSpins',
-          'lastSpinResultId', 'lastSpinPrizeId', 'lastSpinBy',
-          'memberUids', 'createdBy', 'createdByName', 'updatedBy', 'updatedByName',
-          'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'title', 'description', 'isActive', 'allowMultipleSpinsPerUser',
-          'prizeOrder', 'prizeMap', 'totalSpins',
-          'lastSpinResultId', 'lastSpinPrizeId', 'lastSpinBy',
-          'memberUids', 'createdBy', 'createdByName', 'updatedBy', 'updatedByName',
-          'createdAt', 'updatedAt'
-        ])
-        && data.title is string
-        && data.title.size() >= 1
-        && data.title.size() <= 120
-        && data.description is string
-        && data.description.size() <= 300
-        && data.isActive is bool
-        && data.allowMultipleSpinsPerUser is bool
-        && data.prizeOrder is list
-        && data.prizeOrder.size() >= 2
-        && data.prizeOrder.size() <= 20
-        && data.prizeOrder[0] is string
-        && isValidId(data.prizeOrder[0])
-        && data.prizeMap is map
-        && data.prizeMap.size() >= 2
-        && data.prizeMap.size() <= 20
-        && data.prizeOrder[0] in data.prizeMap
-        && isValidLuckyWheelPrizeEntry(data.prizeMap[data.prizeOrder[0]])
-        && data.totalSpins is int
-        && data.totalSpins >= 0
-        && data.totalSpins <= 1000000
-        && data.lastSpinResultId is string
-        && (data.lastSpinResultId == '' || isValidId(data.lastSpinResultId))
-        && data.lastSpinPrizeId is string
-        && (data.lastSpinPrizeId == '' || isValidId(data.lastSpinPrizeId))
-        && data.lastSpinBy is string
-        && (data.lastSpinBy == '' || isValidId(data.lastSpinBy))
-        && isValidMemberUids(data.memberUids)
-        && isValidId(data.createdBy)
-        && data.createdByName is string
-        && data.createdByName.size() >= 1
-        && data.createdByName.size() <= 120
-        && isValidId(data.updatedBy)
-        && data.updatedByName is string
-        && data.updatedByName.size() >= 1
-        && data.updatedByName.size() <= 120
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidLuckyWheelSpinTopicUpdate(topicId) {
-      return existing().isActive == true
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'prizeMap', 'totalSpins', 'lastSpinResultId', 'lastSpinPrizeId', 'lastSpinBy',
-          'updatedBy', 'updatedByName', 'updatedAt'
-        ])
-        && incoming().totalSpins == existing().totalSpins + 1
-        && isValidId(incoming().lastSpinResultId)
-        && isValidId(incoming().lastSpinPrizeId)
-        && incoming().lastSpinBy == request.auth.uid
-        && incoming().updatedBy == request.auth.uid
-        && incoming().lastSpinPrizeId in existing().prizeMap
-        && incoming().lastSpinPrizeId in incoming().prizeMap
-        && incoming().prizeMap.keys() == existing().prizeMap.keys()
-        && incoming().prizeMap.diff(existing().prizeMap).affectedKeys().hasOnly([incoming().lastSpinPrizeId])
-        && isValidLuckyWheelPrizeEntry(incoming().prizeMap[incoming().lastSpinPrizeId])
-        && existing().prizeMap[incoming().lastSpinPrizeId].remaining >= 1
-        && incoming().prizeMap[incoming().lastSpinPrizeId].name == existing().prizeMap[incoming().lastSpinPrizeId].name
-        && incoming().prizeMap[incoming().lastSpinPrizeId].total == existing().prizeMap[incoming().lastSpinPrizeId].total
-        && incoming().prizeMap[incoming().lastSpinPrizeId].color == existing().prizeMap[incoming().lastSpinPrizeId].color
-        && incoming().prizeMap[incoming().lastSpinPrizeId].remaining == existing().prizeMap[incoming().lastSpinPrizeId].remaining - 1
-        && existsAfter(/databases/$(database)/documents/luckyWheelResults/$(incoming().lastSpinResultId))
-        && getAfter(/databases/$(database)/documents/luckyWheelResults/$(incoming().lastSpinResultId)).data.topicId == topicId
-        && getAfter(/databases/$(database)/documents/luckyWheelResults/$(incoming().lastSpinResultId)).data.prizeId == incoming().lastSpinPrizeId
-        && getAfter(/databases/$(database)/documents/luckyWheelResults/$(incoming().lastSpinResultId)).data.spinnerUid == request.auth.uid;
-    }
-
-    // Validation blueprint: LuckyWheelResult (luckyWheelResults/{resultId})
-    function isValidLuckyWheelResult(data) {
-      return data.keys().hasAll([
-          'topicId', 'topicTitle', 'prizeId', 'prizeName', 'prizeColor',
-          'spinnerUid', 'spinnerEmail', 'spinnerName', 'spinnerDepartment',
-          'memberUids', 'spunAt'
-        ])
-        && data.keys().hasOnly([
-          'topicId', 'topicTitle', 'prizeId', 'prizeName', 'prizeColor',
-          'spinnerUid', 'spinnerEmail', 'spinnerName', 'spinnerDepartment',
-          'memberUids', 'spunAt'
-        ])
-        && isValidId(data.topicId)
-        && data.topicTitle is string
-        && data.topicTitle.size() >= 1
-        && data.topicTitle.size() <= 120
-        && isValidId(data.prizeId)
-        && data.prizeName is string
-        && data.prizeName.size() >= 1
-        && data.prizeName.size() <= 80
-        && data.prizeColor is string
-        && data.prizeColor.size() == 7
-        && data.prizeColor.matches('^#[0-9A-Fa-f]{6}$')
-        && isValidId(data.spinnerUid)
-        && data.spinnerEmail is string
-        && data.spinnerEmail.size() >= 3
-        && data.spinnerEmail.size() <= 254
-        && data.spinnerName is string
-        && data.spinnerName.size() >= 1
-        && data.spinnerName.size() <= 120
-        && data.spinnerDepartment is string
-        && data.spinnerDepartment.size() <= 120
-        && isValidMemberUids(data.memberUids)
-        && data.spunAt is timestamp
-        && data.spunAt == request.time;
-    }
-
     // Users collection (PII isolated per owner)
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -645,7 +495,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().email != 'hoangminh202547@gmail.com'
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'displayName', 'role', 'appRole', 'allowBarcode', 'allowSchedule',
+          'displayName', 'role', 'allowBarcode', 'allowSchedule',
           'allowExport', 'allowSupabase', 'scheduleLevel', 'active', 'note', 'grantedBy', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(emailId)
@@ -753,14 +603,10 @@ service cloud.firestore {
     // Official Weekly Work Schedules collection
     match /workSchedules/{scheduleId} {
       allow get: if isValidId(scheduleId) && isAuthorizedUser() && (
-        isScheduleEditor()
-        || (
-          resource != null && (
-            existing().isPublished == true
-            || existing().staffUid == request.auth.uid
-            || request.auth.uid in existing().memberUids
-          )
-        )
+        existing().isPublished == true
+        || existing().staffUid == request.auth.uid
+        || request.auth.uid in existing().memberUids
+        || isScheduleEditor()
       );
       allow list: if isAuthorizedUser() && (
         existing().isPublished == true
@@ -880,61 +726,6 @@ service cloud.firestore {
             )
           )
         );
-    }
-
-    // Lucky Wheel Topics collection
-    match /luckyWheelTopics/{topicId} {
-      allow get: if isValidId(topicId) && isAuthorizedUser();
-      allow list: if isAuthorizedUser();
-      allow create: if isManagerOrAdmin() && isValidId(topicId)
-        && isValidLuckyWheelTopic(incoming())
-        && incoming().createdBy == request.auth.uid
-        && incoming().updatedBy == request.auth.uid
-        && incoming().totalSpins == 0
-        && incoming().lastSpinResultId == ''
-        && incoming().lastSpinPrizeId == ''
-        && incoming().lastSpinBy == ''
-        && incoming().createdAt == request.time;
-      allow update: if isAuthorizedUser() && !isViewer() && isValidId(topicId)
-        && isValidLuckyWheelTopic(incoming())
-        && incoming().createdBy == existing().createdBy
-        && incoming().createdByName == existing().createdByName
-        && incoming().createdAt == existing().createdAt
-        && (
-          (isManagerOrAdmin()
-            && incoming().updatedBy == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'description', 'isActive', 'allowMultipleSpinsPerUser',
-              'prizeOrder', 'prizeMap', 'totalSpins',
-              'lastSpinResultId', 'lastSpinPrizeId', 'lastSpinBy',
-              'memberUids', 'updatedBy', 'updatedByName', 'updatedAt'
-            ])) ||
-          isValidLuckyWheelSpinTopicUpdate(topicId)
-        );
-      allow delete: if isManagerOrAdmin() && isValidId(topicId);
-    }
-
-    // Lucky Wheel Results collection (only Supervisor / Store Manager can delete)
-    match /luckyWheelResults/{resultId} {
-      allow get: if isValidId(resultId) && isAuthorizedUser();
-      allow list: if isAuthorizedUser();
-      allow create: if isAuthorizedUser() && !isViewer() && isValidId(resultId)
-        && isValidLuckyWheelResult(incoming())
-        && incoming().spinnerUid == request.auth.uid
-        && exists(/databases/$(database)/documents/luckyWheelTopics/$(incoming().topicId))
-        && get(/databases/$(database)/documents/luckyWheelTopics/$(incoming().topicId)).data.isActive == true
-        && (
-          get(/databases/$(database)/documents/luckyWheelTopics/$(incoming().topicId)).data.allowMultipleSpinsPerUser == true
-          || resultId == 'once_' + incoming().topicId + '__' + request.auth.uid
-        )
-        && incoming().prizeId in get(/databases/$(database)/documents/luckyWheelTopics/$(incoming().topicId)).data.prizeMap
-        && get(/databases/$(database)/documents/luckyWheelTopics/$(incoming().topicId)).data.prizeMap[incoming().prizeId].remaining >= 1
-        && get(/databases/$(database)/documents/luckyWheelTopics/$(incoming().topicId)).data.prizeMap[incoming().prizeId].name == incoming().prizeName
-        && getAfter(/databases/$(database)/documents/luckyWheelTopics/$(incoming().topicId)).data.lastSpinResultId == resultId
-        && getAfter(/databases/$(database)/documents/luckyWheelTopics/$(incoming().topicId)).data.prizeMap[incoming().prizeId].remaining ==
-           get(/databases/$(database)/documents/luckyWheelTopics/$(incoming().topicId)).data.prizeMap[incoming().prizeId].remaining - 1;
-      allow update: if false;
-      allow delete: if isSupervisorOrAdmin() && isValidId(resultId);
     }
   }
 }

@@ -1165,90 +1165,55 @@ export async function exportPromoProposalsToExcel(
 
 export async function exportLuckyWheelResultsToExcel(
   results: LuckyWheelResult[],
-  topicLabel = 'Tất cả chủ đề'
+  topicLabel?: string
 ): Promise<string> {
   const workbook = new ExcelJS.Workbook();
-  workbook.creator = 'Cửa hàng Mini';
-  workbook.created = new Date();
-
-  const sheet = workbook.addWorksheet('KetQuaVongQuay', {
-    views: [{ state: 'frozen', ySplit: 4 }],
-  });
+  const sheet = workbook.addWorksheet('KetQuaVongQuay');
 
   sheet.columns = [
-    { key: 'stt', width: 7 },
-    { key: 'spunAt', width: 20 },
-    { key: 'topicTitle', width: 28 },
-    { key: 'spinnerName', width: 22 },
-    { key: 'spinnerDepartment', width: 18 },
-    { key: 'spinnerEmail', width: 28 },
-    { key: 'prizeName', width: 28 },
+    { header: 'STT', key: 'stt', width: 7 },
+    { header: 'Chủ đề vòng quay', key: 'topicTitle', width: 32 },
+    { header: 'Phần thưởng trúng', key: 'prizeName', width: 30 },
+    { header: 'Người quay', key: 'spinnerName', width: 24 },
+    { header: 'Email / Ghi chú', key: 'spinnerEmail', width: 28 },
+    { header: 'Bộ phận', key: 'spinnerDepartment', width: 18 },
+    { header: 'Thời gian quay', key: 'spunAt', width: 22 },
   ];
 
-  sheet.mergeCells('A1:G1');
-  const titleCell = sheet.getCell('A1');
-  titleCell.value = 'KẾT QUẢ VÒNG QUAY MAY MẮN';
-  titleCell.font = { name: 'Roboto', size: 14, bold: true, color: { argb: 'FF0F172A' } };
-  titleCell.alignment = { vertical: 'middle', horizontal: 'center' };
-  sheet.getRow(1).height = 28;
-
-  sheet.mergeCells('A2:G2');
-  const subCell = sheet.getCell('A2');
-  subCell.value = `Chủ đề: ${topicLabel}   |   Ngày xuất: ${formatViDate(formatYmd(new Date()))}   |   Tổng lượt quay: ${results.length}`;
-  subCell.font = { name: 'Roboto', size: 10, italic: true, color: { argb: 'FF475569' } };
-  subCell.alignment = { vertical: 'middle', horizontal: 'center' };
-  sheet.getRow(2).height = 20;
-
-  sheet.getRow(3).height = 8;
-
-  const headerRow = sheet.getRow(4);
-  headerRow.values = [
-    'STT',
-    'Thời gian quay',
-    'Chủ đề',
-    'Nhân sự quay',
-    'Bộ phận / Chức vụ',
-    'Email',
-    'Phần thưởng trúng',
-  ];
+  const headerRow = sheet.getRow(1);
   headerRow.height = 28;
   headerRow.eachCell((cell) => {
-    cell.font = { name: 'Roboto', size: 10.5, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.font = { name: 'Roboto', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
     cell.fill = {
       type: 'pattern',
       pattern: 'solid',
-      fgColor: { argb: 'FF0369A1' },
+      fgColor: { argb: 'FF0F172A' },
     };
     cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
     cell.border = {
-      top: { style: 'thin', color: { argb: 'FF0284C7' } },
-      left: { style: 'thin', color: { argb: 'FF0284C7' } },
-      bottom: { style: 'thin', color: { argb: 'FF0284C7' } },
-      right: { style: 'thin', color: { argb: 'FF0284C7' } },
+      top: { style: 'thin', color: { argb: 'FF334155' } },
+      left: { style: 'thin', color: { argb: 'FF334155' } },
+      bottom: { style: 'thin', color: { argb: 'FF334155' } },
+      right: { style: 'thin', color: { argb: 'FF334155' } },
     };
   });
 
   results.forEach((item, index) => {
     const row = sheet.addRow({
       stt: index + 1,
-      spunAt: formatDateTime(item.spunAt),
       topicTitle: item.topicTitle,
-      spinnerName: item.spinnerName,
-      spinnerDepartment: item.spinnerDepartment || 'Nhân viên',
-      spinnerEmail: item.spinnerEmail,
       prizeName: item.prizeName,
+      spinnerName: item.spinnerName,
+      spinnerEmail: item.spinnerEmail || '',
+      spinnerDepartment: item.spinnerDepartment || 'Cửa hàng',
+      spunAt: formatDateTime(item.spunAt),
     });
     row.height = 24;
     row.eachCell((cell, colNumber) => {
-      cell.font = {
-        name: 'Roboto',
-        size: 10.5,
-        bold: colNumber === 7,
-        color: { argb: 'FF0F172A' },
-      };
+      cell.font = { name: 'Roboto', size: 10.5, color: { argb: 'FF0F172A' } };
       cell.alignment = {
         vertical: 'middle',
-        horizontal: colNumber === 1 || colNumber === 2 ? 'center' : 'left',
+        horizontal: colNumber === 1 || colNumber === 7 ? 'center' : 'left',
         wrapText: true,
       };
       cell.border = {
@@ -1267,7 +1232,15 @@ export async function exportLuckyWheelResultsToExcel(
     });
   });
 
-  const fileName = `vong-quay-may-man-${formatYmd(new Date())}.xlsx`;
+  const slug = (topicLabel || 'tat-ca')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '')
+    .slice(0, 32);
+
+  const fileName = `vong-quay-may-man-${slug || 'ket-qua'}-${formatYmd(new Date())}.xlsx`;
   const buffer = await workbook.xlsx.writeBuffer();
   const blob = new Blob([buffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',

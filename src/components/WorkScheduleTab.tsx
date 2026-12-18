@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { User as FirebaseUser } from 'firebase/auth';
-import { doc, getDocFromServer, onSnapshot } from 'firebase/firestore';
+import { doc, onSnapshot } from 'firebase/firestore';
 import {
   AlertTriangle,
   CalendarCheck2,
@@ -32,7 +32,6 @@ import {
   createShiftRegistrationsBatch,
   deleteOfficialWorkSchedule,
   deleteShiftRegistration,
-  formatScheduleFirestoreError,
   markShiftRegistrationsApprovedOnly,
   rejectShiftRegistration,
   saveScheduleMatrixConfig,
@@ -88,8 +87,6 @@ interface WorkScheduleTabProps {
   canExportExcel?: boolean;
   departmentLabel: string;
   teamMembers?: ScheduleTeamMemberInput[];
-  onSyncFirestoreAccess?: () => Promise<void> | void;
-  syncingFirestoreAccess?: boolean;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
   onExportLogged?: (fileName: string, count: number) => void;
   onScheduleActivity?: (
@@ -130,6 +127,45 @@ function isRealFirebaseUid(uid: string, emailKey = ''): boolean {
   return true;
 }
 
+function formatScheduleFirestoreError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  let inner = raw;
+  if (raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        inner = parsed.error;
+      }
+    } catch {
+      // Keep raw message if JSON parsing fails
+    }
+  }
+  const lower = inner.toLowerCase();
+  if (
+    lower.includes('permission-denied') ||
+    lower.includes('missing or insufficient permissions')
+  ) {
+    return `${fallback}: Tài khoản Google chưa được đồng bộ quyền Lịch làm việc trên Firestore. Vui lòng nhờ Quản lý lưu lại phân quyền hoặc kiểm tra đúng tài khoản Gmail.`;
+  }
+  if (
+    lower.includes('unauthenticated') ||
+    lower.includes('phiên google auth')
+  ) {
+    return `${fallback}: Phiên Google Auth chưa sẵn sàng hoặc đã hết hạn. Vui lòng kết nối lại Google Auth.`;
+  }
+  if (lower.includes('failed-precondition') || lower.includes('index')) {
+    return `${fallback}: Thiếu chỉ mục truy vấn Firestore. Vui lòng liên hệ Quản trị viên.`;
+  }
+  if (
+    lower.includes('unavailable') ||
+    lower.includes('offline') ||
+    lower.includes('network')
+  ) {
+    return `${fallback}: Không thể kết nối máy chủ Firestore. Vui lòng kiểm tra mạng và thử lại.`;
+  }
+  return inner ? `${fallback}: ${inner}` : fallback;
+}
+
 export function WorkScheduleTab({
   supabaseClient = null,
   currentUser,
@@ -140,8 +176,6 @@ export function WorkScheduleTab({
   canExportExcel,
   departmentLabel,
   teamMembers = [],
-  onSyncFirestoreAccess,
-  syncingFirestoreAccess = false,
   onNotify,
   onExportLogged,
   onScheduleActivity,
@@ -163,7 +197,6 @@ export function WorkScheduleTab({
 
   const [firestoreAccessIssue, setFirestoreAccessIssue] = useState<string | null>(null);
   const [firestoreAccessEpoch, setFirestoreAccessEpoch] = useState(0);
-  const [checkingFirestoreAccess, setCheckingFirestoreAccess] = useState(false);
 
   // Active authorized staff directory synced from Supabase user_access for non-admin roles
   const [directoryOptions, setDirectoryOptions] = useState<AuthorizedStaffOption[]>([]);
@@ -224,6 +257,7 @@ export function WorkScheduleTab({
 
   const canEdit = scheduleLevel !== 'view';
   const canManage = scheduleLevel === 'manage' || scheduleLevel === 'admin';
+  const isScheduleAdmin = scheduleLevel === 'admin';
   const actorUid = firebaseUser?.uid || '';
 
   // Monitor user's own authorized_emails doc on Firestore so schedule subscriptions
@@ -270,19 +304,8 @@ export function WorkScheduleTab({
         }
         firestoreAccessSigRef.current = sig;
       },
-      (err) => {
-        if (firebaseUser.emailVerified === false) {
-          setFirestoreAccessIssue(
-            `Tài khoản Google (${cleanGoogleEmail}) chưa được xác minh email để truy cập Firestore.`
-          );
-        } else {
-          setFirestoreAccessIssue(
-            formatScheduleFirestoreError(
-              err,
-              'Không thể kiểm tra quyền Lịch làm việc trên Firestore'
-            )
-          );
-        }
+      () => {
+        // Non-fatal: subscription error handlers report exact issue if blocked
       }
     );
 
@@ -830,7 +853,6 @@ export function WorkScheduleTab({
     setSigningInGoogle(true);
     try {
       await signInWithGmail(currentUser.email || undefined);
-      setFirestoreAccessEpoch((n) => n + 1);
       onNotify('success', 'Đã kết nối Google Auth & Firestore realtime.');
     } catch (err) {
       onNotify(
@@ -841,58 +863,6 @@ export function WorkScheduleTab({
       setSigningInGoogle(false);
     }
   };
-
-  const handleRecheckFirestoreAccess = useCallback(async () => {
-    if (!firebaseUser?.email) {
-      onNotify('info', 'Vui lòng kết nối Google Auth trước.');
-      return;
-    }
-    const cleanGoogleEmail = normalizeEmail(firebaseUser.email);
-    if (!cleanGoogleEmail) return;
-    if (cleanGoogleEmail === SUPER_ADMIN_EMAIL) {
-      setFirestoreAccessIssue(null);
-      setFirestoreAccessEpoch((n) => n + 1);
-      return;
-    }
-
-    setCheckingFirestoreAccess(true);
-    try {
-      const accessRef = doc(db, 'authorized_emails', emailToKey(cleanGoogleEmail));
-      const snap = await getDocFromServer(accessRef);
-      const data = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
-      if (!data) {
-        setFirestoreAccessIssue(
-          `Tài khoản Google (${cleanGoogleEmail}) chưa được đồng bộ quyền Lịch làm việc lên Firestore. Vui lòng nhờ Quản lý mở ứng dụng (có kết nối Google) hoặc lưu lại phân quyền của bạn.`
-        );
-        onNotify(
-          'info',
-          `Tài khoản ${cleanGoogleEmail} vẫn chưa có trên Firestore. Nhờ Quản lý mở app hoặc bấm Đồng bộ Firestore.`
-        );
-      } else if (data.active !== true) {
-        setFirestoreAccessIssue(
-          'Tài khoản của bạn đang bị tạm khóa quyền trên Firestore Lịch làm việc.'
-        );
-      } else if (data.allowSchedule !== true || data.role === 'viewer') {
-        setFirestoreAccessIssue(
-          'Tài khoản chưa được bật quyền sử dụng phân hệ Lịch làm việc trên Firestore.'
-        );
-      } else {
-        setFirestoreAccessIssue(null);
-        setFirestoreAccessEpoch((n) => n + 1);
-        onNotify('success', 'Đã xác nhận quyền Lịch làm việc trên Firestore.');
-      }
-    } catch (err) {
-      onNotify(
-        'error',
-        formatScheduleFirestoreError(
-          err,
-          'Không thể kiểm tra lại quyền Firestore'
-        )
-      );
-    } finally {
-      setCheckingFirestoreAccess(false);
-    }
-  }, [firebaseUser, onNotify]);
 
   const handleSubmitRegistration = useCallback(
     async (payload: {
@@ -1637,40 +1607,12 @@ export function WorkScheduleTab({
       {!hasEmailMismatch && firestoreAccessIssue && (
         <div
           role="alert"
-          className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs sm:text-sm text-amber-900"
+          className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex items-start gap-2.5 text-xs sm:text-sm text-amber-900"
         >
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-            <div>
-              <p className="font-bold">Chưa đồng bộ đủ quyền Lịch làm việc trên Firestore</p>
-              <p className="text-xs text-amber-800 mt-0.5">{firestoreAccessIssue}</p>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {onSyncFirestoreAccess && (
-              <button
-                type="button"
-                disabled={syncingFirestoreAccess}
-                onClick={() => void onSyncFirestoreAccess()}
-                className="min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${syncingFirestoreAccess ? 'animate-spin' : ''}`}
-                />
-                <span>Đồng bộ phân quyền ngay</span>
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={checkingFirestoreAccess}
-              onClick={() => void handleRecheckFirestoreAccess()}
-              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold hover:bg-amber-100 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${checkingFirestoreAccess ? 'animate-spin' : ''}`}
-              />
-              <span>Kiểm tra lại quyền</span>
-            </button>
+          <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Chưa đồng bộ đủ quyền Lịch làm việc trên Firestore</p>
+            <p className="text-xs text-amber-800 mt-0.5">{firestoreAccessIssue}</p>
           </div>
         </div>
       )}

@@ -172,49 +172,6 @@ export interface ScheduleStaffMember {
   email?: string;
 }
 
-export interface LuckyWheelPrize {
-  id: string;
-  name: string;
-  total: number;
-  remaining: number;
-  color: string;
-}
-
-export interface LuckyWheelTopic {
-  id: string;
-  title: string;
-  description: string;
-  isActive: boolean;
-  allowMultipleSpinsPerUser: boolean;
-  prizes: LuckyWheelPrize[];
-  totalSpins: number;
-  lastSpinResultId: string;
-  lastSpinPrizeId: string;
-  lastSpinBy: string;
-  memberUids: string[];
-  createdBy: string;
-  createdByName: string;
-  updatedBy: string;
-  updatedByName: string;
-  createdAt: string | null;
-  updatedAt: string | null;
-}
-
-export interface LuckyWheelResult {
-  id: string;
-  topicId: string;
-  topicTitle: string;
-  prizeId: string;
-  prizeName: string;
-  prizeColor: string;
-  spinnerUid: string;
-  spinnerEmail: string;
-  spinnerName: string;
-  spinnerDepartment: string;
-  memberUids: string[];
-  spunAt: string | null;
-}
-
 export interface ModulePermissions {
   scopeAll: boolean;
   barcodeView: boolean;
@@ -585,3 +542,38 @@ export interface UiPreferences {
   autoCollapseSidebar?: boolean;
   autoResetPromoIdle: boolean;
 }
+
+export interface LuckyWheelPrize {
+  id: string;
+  name: string;
+  quantity: number;
+  remaining: number;
+  color: string;
+}
+
+export interface LuckyWheelTopic {
+  id: string;
+  title: string;
+  description: string;
+  active: boolean;
+  allowMultipleSpinsPerUser: boolean;
+  prizes: LuckyWheelPrize[];
+  createdByName: string;
+  updatedByName: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface LuckyWheelResult {
+  id: string;
+  topicId: string;
+  topicTitle: string;
+  prizeId: string;
+  prizeName: string;
+  prizeColor: string;
+  spinnerName: string;
+  spinnerEmail: string;
+  spinnerDepartment: string;
+  spunAt: string | null;
+}
+
