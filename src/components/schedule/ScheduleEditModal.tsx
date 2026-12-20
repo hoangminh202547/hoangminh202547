@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Radio, Trash2, X } from 'lucide-react';
 import {
+  APPROVED_SCHEDULE_NOTE_TAG,
   SHIFT_META,
   SHIFT_ORDER,
   getShiftMeta,
+  hasApprovedScheduleNote,
+  stripApprovedScheduleNote,
 } from '../../lib/scheduleMeta';
 import type {
   OfficialWorkSchedule,
@@ -367,13 +370,33 @@ export function ScheduleEditModal({
           )}
 
           <div>
-            <div className="flex items-center justify-between mb-1">
+            <div className="flex items-center justify-between gap-2 mb-1">
               <label className="block text-xs font-medium text-slate-700">
                 Ghi chú ca
               </label>
-              <span className="text-[11px] text-slate-400 tabular-nums">
-                {note.length}/300
-              </span>
+              <div className="flex items-center gap-2.5">
+                {hasApprovedScheduleNote({ note }) && (
+                  <button
+                    type="button"
+                    onClick={() => setNote(stripApprovedScheduleNote(note))}
+                    className="text-[11px] font-medium text-red-600 hover:text-red-700 hover:underline"
+                  >
+                    Xóa “{APPROVED_SCHEDULE_NOTE_TAG}”
+                  </button>
+                )}
+                {note.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setNote('')}
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-700 hover:underline"
+                  >
+                    Xóa ghi chú
+                  </button>
+                )}
+                <span className="text-[11px] text-slate-400 tabular-nums">
+                  {note.length}/300
+                </span>
+              </div>
             </div>
             <textarea
               rows={2}

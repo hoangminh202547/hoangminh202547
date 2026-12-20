@@ -40,6 +40,7 @@ import {
   subscribeShiftRegistrations,
   subscribeWorkSchedules,
   updateOfficialWorkSchedule,
+  updateShiftRegistrationNote,
 } from '../lib/scheduleFirestore';
 import {
   fetchAuthorizedStaffOptions,
@@ -990,7 +991,7 @@ export function WorkScheduleTab({
       );
       try {
         if (matchedExisting.length > 0) {
-          await markShiftRegistrationsApprovedOnly([reg.id]);
+          await markShiftRegistrationsApprovedOnly([{ id: reg.id, note: reg.note }]);
           await Promise.all(
             matchedExisting
               .filter((s) => !hasApprovedScheduleNote({ note: s.note }))
@@ -1050,7 +1051,7 @@ export function WorkScheduleTab({
 
       const seenSlots = new Set<string>();
       const toPublish: ShiftRegistration[] = [];
-      const approvedOnlyIds: string[] = [];
+      const approvedOnlyRegs: Array<Pick<ShiftRegistration, 'id' | 'note'>> = [];
       const existingToMarkApproved = new Map<string, OfficialWorkSchedule>();
 
       for (const r of eligible) {
@@ -1067,7 +1068,7 @@ export function WorkScheduleTab({
         const exists = matchedExisting.length > 0 || seenSlots.has(slotKey);
 
         if (exists) {
-          approvedOnlyIds.push(r.id);
+          approvedOnlyRegs.push({ id: r.id, note: r.note });
           for (const existing of matchedExisting) {
             if (!hasApprovedScheduleNote({ note: existing.note })) {
               existingToMarkApproved.set(existing.id, existing);
@@ -1088,8 +1089,8 @@ export function WorkScheduleTab({
         if (toPublish.length > 0) {
           await approveRegistrationsAndPublish(toPublish, actorUid ? [actorUid] : []);
         }
-        if (approvedOnlyIds.length > 0) {
-          await markShiftRegistrationsApprovedOnly(approvedOnlyIds);
+        if (approvedOnlyRegs.length > 0) {
+          await markShiftRegistrationsApprovedOnly(approvedOnlyRegs);
         }
         if (existingToMarkApproved.size > 0) {
           await Promise.all(
@@ -1143,6 +1144,28 @@ export function WorkScheduleTab({
         onNotify('info', `Đã từ chối đăng ký ngày ${formatViDate(reg.date)} của ${reg.staffName}.`);
       } catch (err) {
         onNotify('error', formatScheduleFirestoreError(err, 'Không thể từ chối đăng ký'));
+      }
+    },
+    [canManage, onScheduleActivity, onNotify]
+  );
+
+  const handleUpdateRegistrationNote = useCallback(
+    async (reg: ShiftRegistration, nextNote: string) => {
+      if (!canManage) return;
+      try {
+        await updateShiftRegistrationNote(reg.id, nextNote);
+        onScheduleActivity?.(
+          'update',
+          reg.id,
+          `Cập nhật ghi chú đăng ký của ${reg.staffName} (${formatViDate(reg.date)})`
+        );
+        onNotify('success', 'Đã cập nhật ghi chú đăng ký.');
+      } catch (err) {
+        onNotify(
+          'error',
+          formatScheduleFirestoreError(err, 'Không thể cập nhật ghi chú đăng ký')
+        );
+        throw err;
       }
     },
     [canManage, onScheduleActivity, onNotify]
@@ -1665,6 +1688,7 @@ export function WorkScheduleTab({
           onApproveOne={handleApproveOne}
           onApproveAll={handleApproveAll}
           onRejectOne={handleRejectOne}
+          onUpdateNote={handleUpdateRegistrationNote}
           onDeleteOne={handleDeleteRegistration}
           onNotify={onNotify}
         />

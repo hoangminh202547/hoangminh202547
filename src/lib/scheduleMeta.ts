@@ -532,8 +532,11 @@ export function hasApprovedScheduleNote(shift: {
   sourceRegId?: string | null;
   note?: string | null;
 }): boolean {
-  if (shift.sourceRegId) return true;
-  return (shift.note || '').toLowerCase().includes(APPROVED_TAG_LOWER);
+  const cleaned = (shift.note || '').trim();
+  if (!cleaned) return false;
+  return cleaned
+    .split(/\s*[·|]\s*|\r?\n+/)
+    .some((part) => part.trim().toLowerCase() === APPROVED_TAG_LOWER);
 }
 
 export function stripApprovedScheduleNote(rawNote?: string | null): string {

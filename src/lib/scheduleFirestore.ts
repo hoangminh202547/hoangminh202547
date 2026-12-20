@@ -355,6 +355,7 @@ export async function approveRegistrationsAndPublish(
 
       batch.update(regRef, {
         status: 'approved',
+        note: appendApprovedScheduleNote(reg.note),
         updatedAt: serverTimestamp(),
       });
 
@@ -385,16 +386,17 @@ export async function approveRegistrationsAndPublish(
 }
 
 export async function markShiftRegistrationsApprovedOnly(
-  regIds: string[]
+  regs: Array<Pick<ShiftRegistration, 'id' | 'note'>>
 ): Promise<void> {
-  if (regIds.length === 0) return;
+  if (regs.length === 0) return;
   const chunkSize = 400;
-  for (let i = 0; i < regIds.length; i += chunkSize) {
-    const chunk = regIds.slice(i, i + chunkSize);
+  for (let i = 0; i < regs.length; i += chunkSize) {
+    const chunk = regs.slice(i, i + chunkSize);
     const batch = writeBatch(db);
-    for (const regId of chunk) {
-      batch.update(doc(db, 'shiftRegistrations', regId), {
+    for (const reg of chunk) {
+      batch.update(doc(db, 'shiftRegistrations', reg.id), {
         status: 'approved',
+        note: appendApprovedScheduleNote(reg.note),
         updatedAt: serverTimestamp(),
       });
     }
@@ -403,6 +405,21 @@ export async function markShiftRegistrationsApprovedOnly(
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'shiftRegistrations');
     }
+  }
+}
+
+export async function updateShiftRegistrationNote(
+  regId: string,
+  note: string
+): Promise<void> {
+  const path = `shiftRegistrations/${regId}`;
+  try {
+    await updateDoc(doc(db, 'shiftRegistrations', regId), {
+      note: note.trim().slice(0, 300),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

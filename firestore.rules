@@ -584,13 +584,14 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if isScheduleManager() && isValidId(regId)
         && isValidShiftRegistration(incoming())
-        && (existing().status == 'pending' || isScheduleAdmin())
         && incoming().staffUid == existing().staffUid
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && (
-          (incoming().status in ['approved', 'rejected']
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          (existing().status == 'pending'
+            && incoming().status in ['approved', 'rejected']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'note', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['note', 'updatedAt'])) ||
           (isScheduleAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'note', 'shiftType', 'date', 'updatedAt']))
         );
