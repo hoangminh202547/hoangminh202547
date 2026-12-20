@@ -20,11 +20,14 @@ import {
 } from 'lucide-react';
 import type { MatrixExportRow } from '../../lib/scheduleExport';
 import {
+  APPROVED_SCHEDULE_NOTE_TAG,
   SHIFT_META,
   SHIFT_ORDER,
   formatViDate,
   formatYmd,
   getShiftMeta,
+  hasApprovedScheduleNote,
+  stripApprovedScheduleNote,
   type WeekDayInfo,
 } from '../../lib/scheduleMeta';
 import { useScrollAnchor } from '../../lib/useScrollAnchor';
@@ -945,11 +948,25 @@ export function WeeklyMatrixTab({
                                           ? 'Nghỉ'
                                           : `${shift.startTime}–${shift.endTime}`}
                                       </div>
-                                      {shift.note && (
-                                        <p className="mt-0.5 text-[10px] opacity-80 line-clamp-1">
-                                          {shift.note}
-                                        </p>
-                                      )}
+                                      {(() => {
+                                        const isApprovedShift = hasApprovedScheduleNote(shift);
+                                        const userNote = stripApprovedScheduleNote(shift.note);
+                                        if (!isApprovedShift && !userNote) return null;
+                                        return (
+                                          <div className="mt-0.5 space-y-0.5">
+                                            {userNote && (
+                                              <p className="text-[10px] opacity-80 line-clamp-1">
+                                                {userNote}
+                                              </p>
+                                            )}
+                                            {isApprovedShift && (
+                                              <p className="text-[10px] font-semibold leading-tight opacity-95">
+                                                {APPROVED_SCHEDULE_NOTE_TAG}
+                                              </p>
+                                            )}
+                                          </div>
+                                        );
+                                      })()}
                                     </div>
                                   );
                                 })}
@@ -1107,22 +1124,36 @@ export function WeeklyMatrixTab({
                                 ) : (
                                   items.map((shift) => {
                                     const meta = getShiftMeta(shift.shiftType);
+                                    const isApprovedShift = hasApprovedScheduleNote(shift);
+                                    const userNote = stripApprovedScheduleNote(shift.note);
                                     return (
                                       <button
                                         key={shift.id}
                                         type="button"
                                         onClick={() => canEdit && onOpenEditModal(shift)}
-                                        className={`px-2 py-1 rounded border text-[11px] font-semibold inline-flex items-center gap-1 ${meta.cardBgClass} ${meta.cardBorderClass} ${meta.cardTextClass}`}
+                                        className={`px-2 py-1 rounded border text-[11px] font-semibold inline-flex flex-col items-start gap-0.5 text-left ${meta.cardBgClass} ${meta.cardBorderClass} ${meta.cardTextClass}`}
                                       >
-                                        <span>{meta.shortLabel}</span>
-                                        {!meta.isOffDay && (
-                                          <span className="font-mono text-[10px] opacity-80">
-                                            {shift.startTime}–{shift.endTime}
+                                        <span className="inline-flex items-center gap-1">
+                                          <span>{meta.shortLabel}</span>
+                                          {!meta.isOffDay && (
+                                            <span className="font-mono text-[10px] opacity-80">
+                                              {shift.startTime}–{shift.endTime}
+                                            </span>
+                                          )}
+                                          {shift.isTrucDam && (
+                                            <span className="px-1 rounded bg-orange-600 text-white text-[9px] font-bold">
+                                              TĐ
+                                            </span>
+                                          )}
+                                        </span>
+                                        {userNote && (
+                                          <span className="text-[10px] font-normal opacity-80 leading-tight line-clamp-1">
+                                            {userNote}
                                           </span>
                                         )}
-                                        {shift.isTrucDam && (
-                                          <span className="px-1 rounded bg-orange-600 text-white text-[9px] font-bold">
-                                            TĐ
+                                        {isApprovedShift && (
+                                          <span className="text-[10px] font-semibold leading-tight opacity-95">
+                                            {APPROVED_SCHEDULE_NOTE_TAG}
                                           </span>
                                         )}
                                       </button>

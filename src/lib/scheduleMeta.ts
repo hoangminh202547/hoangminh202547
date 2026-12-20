@@ -523,3 +523,38 @@ export const SCHEDULE_LEVEL_LABELS: Record<SchedulePermissionLevel, string> = {
   manage: 'Duyệt & Quản lý lịch',
   admin: 'Quản trị toàn quyền',
 };
+
+export const APPROVED_SCHEDULE_NOTE_TAG = 'Đã duyệt LLV';
+
+const APPROVED_TAG_LOWER = APPROVED_SCHEDULE_NOTE_TAG.toLowerCase();
+
+export function hasApprovedScheduleNote(shift: {
+  sourceRegId?: string | null;
+  note?: string | null;
+}): boolean {
+  if (shift.sourceRegId) return true;
+  return (shift.note || '').toLowerCase().includes(APPROVED_TAG_LOWER);
+}
+
+export function stripApprovedScheduleNote(rawNote?: string | null): string {
+  const cleaned = (rawNote || '').trim();
+  if (!cleaned) return '';
+  return cleaned
+    .split(/\s*[·|]\s*|\r?\n+/)
+    .map((part) => part.trim())
+    .filter((part) => part && part.toLowerCase() !== APPROVED_TAG_LOWER)
+    .join(' · ');
+}
+
+export function appendApprovedScheduleNote(rawNote?: string | null): string {
+  const base = stripApprovedScheduleNote(rawNote);
+  if (!base) return APPROVED_SCHEDULE_NOTE_TAG;
+  const separator = ' · ';
+  const maxBaseLen = Math.max(0, 300 - separator.length - APPROVED_SCHEDULE_NOTE_TAG.length);
+  const trimmedBase =
+    base.length > maxBaseLen ? base.slice(0, maxBaseLen).trimEnd() : base;
+  return trimmedBase
+    ? `${trimmedBase}${separator}${APPROVED_SCHEDULE_NOTE_TAG}`
+    : APPROVED_SCHEDULE_NOTE_TAG;
+}
+

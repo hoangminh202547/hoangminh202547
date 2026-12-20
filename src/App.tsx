@@ -93,6 +93,7 @@ import {
 import {
   formatYmd,
   getShiftMeta,
+  isValidScheduleShiftCode,
   resolveSchedulePermissionLevel,
 } from './lib/scheduleMeta';
 import {
@@ -681,6 +682,8 @@ function MainApp() {
   const [myOfficialTodaySchedules, setMyOfficialTodaySchedules] = useState<
     OfficialWorkSchedule[]
   >([]);
+  const [officialTodaySchedulesLoaded, setOfficialTodaySchedulesLoaded] = useState(false);
+  const [todayYmd, setTodayYmd] = useState(() => formatYmd(new Date()));
 
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
   const [activityLoading, setActivityLoading] = useState(false);
@@ -1807,6 +1810,25 @@ function MainApp() {
     reportFirestoreError,
   ]);
 
+  // Keep todayYmd reactive across midnight and tab focus
+  useEffect(() => {
+    const syncToday = () => {
+      const next = formatYmd(new Date());
+      setTodayYmd((prev) => (prev === next ? prev : next));
+    };
+    const timer = window.setInterval(syncToday, 30_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncToday();
+    };
+    window.addEventListener('focus', syncToday);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', syncToday);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
   // Keep today's published Firestore workSchedules synchronized for AttendanceTab
   useEffect(() => {
     if (
@@ -1815,8 +1837,10 @@ function MainApp() {
       (!permissions.scheduleView && !permissions.modules.attendance)
     ) {
       setMyOfficialTodaySchedules([]);
+      setOfficialTodaySchedulesLoaded(false);
       return;
     }
+
     const normalizePersonFold = (val: string) =>
       val
         .trim()
@@ -1826,55 +1850,126 @@ function MainApp() {
         .replace(/đ/g, 'd')
         .replace(/\s+/g, ' ');
 
-    const selfEmailKey = currentUser?.email
-      ? emailToKey(normalizeEmail(currentUser.email))
+    const toLegacyCustomSlug = (name: string) =>
+      `staff_${name
+        .trim()
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_|_$/g, '')}`;
+
+    const selfEmail = currentUser?.email ? normalizeEmail(currentUser.email) : '';
+    const selfEmailKey = selfEmail ? emailToKey(selfEmail) : '';
+    const selfEmailPrefixFold = selfEmail
+      ? normalizePersonFold(selfEmail.split('@')[0] || '')
       : '';
-    const selfNameFold = normalizePersonFold(currentUser?.displayName || '');
-    const path = 'workSchedules';
-    const q = query(
-      collection(db, path),
-      where('isPublished', '==', true),
-      limit(500)
+
+    const selfExactUids = new Set<string>([firebaseUser.uid]);
+    if (selfEmailKey) selfExactUids.add(selfEmailKey);
+
+    const selfNameFolds = new Set<string>();
+    const selfLegacySlugs = new Set<string>();
+    const addNameAlias = (raw?: string | null) => {
+      const trimmed = (raw || '').trim();
+      if (!trimmed) return;
+      const fold = normalizePersonFold(trimmed);
+      if (fold) selfNameFolds.add(fold);
+      const slug = toLegacyCustomSlug(trimmed);
+      if (slug && slug !== 'staff_') selfLegacySlugs.add(slug);
+    };
+
+    addNameAlias(currentUser?.displayName);
+    if (selfEmail === SUPER_ADMIN_EMAIL) {
+      addNameAlias('Quản lý siêu thị (Gốc)');
+    }
+
+    const otherExactUids = new Set<string>();
+    const nameFoldCounts = new Map<string, number>();
+    const emailPrefixCounts = new Map<string, number>();
+
+    for (const m of authorizedMembers) {
+      const mEmail = normalizeEmail(m.email);
+      const mEmailKey = mEmail ? emailToKey(mEmail) : '';
+      const mPrefix = mEmail ? normalizePersonFold(mEmail.split('@')[0] || '') : '';
+      const mName = (m.displayName || '').trim();
+      const mNameFold = normalizePersonFold(mName);
+
+      if (mNameFold) {
+        nameFoldCounts.set(mNameFold, (nameFoldCounts.get(mNameFold) || 0) + 1);
+      }
+      if (mPrefix) {
+        emailPrefixCounts.set(mPrefix, (emailPrefixCounts.get(mPrefix) || 0) + 1);
+      }
+
+      if (mEmail && selfEmail && mEmail === selfEmail) {
+        addNameAlias(mName);
+      } else {
+        if (mEmailKey) otherExactUids.add(mEmailKey);
+      }
+    }
+
+    const isUniquePrefix = Boolean(
+      selfEmailPrefixFold && (emailPrefixCounts.get(selfEmailPrefixFold) || 0) <= 1
     );
-    const unsub = onSnapshot(
-      q,
-      (snapshot) => {
-        const todayYmd = formatYmd(new Date());
-        const list: OfficialWorkSchedule[] = [];
-        const seenSlots = new Set<string>();
-        for (const d of snapshot.docs) {
-          const data = d.data();
-          const date = String(data.date || '');
-          const isPublished = data.isPublished !== false;
-          if (date !== todayYmd || !isPublished) continue;
-          const staffUid = String(data.staffUid || '');
-          const staffName = String(data.staffName || '');
-          const matchesSelf =
-            staffUid === firebaseUser.uid ||
-            (selfEmailKey && staffUid === selfEmailKey) ||
-            (selfNameFold && normalizePersonFold(staffName) === selfNameFold);
-          if (!matchesSelf) continue;
 
-          const rawShift = String(data.shiftType || 'ca_sang');
-          const shiftType = (rawShift in {
-            ca_sang: 1,
-            hanh_chinh: 1,
-            ca_chieu: 1,
-            parttime_1700: 1,
-            parttime_1730: 1,
-            parttime_1800: 1,
-            do: 1,
-            al: 1,
-            ph: 1,
-            nb: 1,
-          }
-            ? rawShift
-            : 'ca_sang') as OfficialWorkSchedule['shiftType'];
-          const slotKey = `${date}__${shiftType}`;
-          if (seenSlots.has(slotKey)) continue;
-          seenSlots.add(slotKey);
+    const path = 'workSchedules';
+    let active = true;
+    let unsub: (() => void) | null = null;
+    let usedFallback = false;
 
-          list.push({
+    const handleSnapshotDocs = (docs: Array<{ id: string; data: () => Record<string, unknown> }>) => {
+      if (!active) return;
+      const latestBySlot = new Map<
+        string,
+        { sched: OfficialWorkSchedule; sortMs: number }
+      >();
+
+      for (const d of docs) {
+        const data = d.data();
+        const date = String(data.date || '');
+        const isPublished = data.isPublished !== false;
+        if (date !== todayYmd || !isPublished) continue;
+
+        const staffUid = String(data.staffUid || '');
+        const staffName = String(data.staffName || '');
+        const recNameFold = normalizePersonFold(staffName);
+
+        const isExactUidMatch = Boolean(staffUid && selfExactUids.has(staffUid));
+        const isOtherUserUid = Boolean(staffUid && otherExactUids.has(staffUid));
+        const isUniqueNameAlias =
+          Boolean(recNameFold && selfNameFolds.has(recNameFold)) &&
+          (nameFoldCounts.get(recNameFold) || 0) <= 1;
+        const isLegacySlugAlias = Boolean(staffUid && selfLegacySlugs.has(staffUid));
+        const isUniquePrefixAlias = Boolean(
+          isUniquePrefix && recNameFold && recNameFold === selfEmailPrefixFold
+        );
+
+        const matchesSelf =
+          isExactUidMatch ||
+          (!isOtherUserUid &&
+            (isUniqueNameAlias || isLegacySlugAlias || isUniquePrefixAlias));
+
+        if (!matchesSelf) continue;
+
+        const rawShift = data.shiftType;
+        const shiftType: OfficialWorkSchedule['shiftType'] = isValidScheduleShiftCode(
+          rawShift
+        )
+          ? rawShift
+          : 'ca_sang';
+        const updatedAtIso = toIso(data.updatedAt);
+        const createdAtIso = toIso(data.createdAt);
+        const sortMs = Date.parse(updatedAtIso || createdAtIso || '') || 0;
+        const slotKey = `${date}__${shiftType}`;
+
+        const existing = latestBySlot.get(slotKey);
+        if (existing && existing.sortMs > sortMs) continue;
+
+        latestBySlot.set(slotKey, {
+          sortMs,
+          sched: {
             id: d.id,
             staffUid,
             staffName,
@@ -1891,17 +1986,66 @@ function MainApp() {
               ? data.memberUids.filter((x): x is string => typeof x === 'string')
               : [],
             createdBy: String(data.createdBy || ''),
-            createdAt: toIso(data.createdAt),
-            updatedAt: toIso(data.updatedAt),
-          });
-        }
-        setMyOfficialTodaySchedules(list);
-      },
-      () => {
-        // Non-fatal fallback to legacy schedules
+            createdAt: createdAtIso,
+            updatedAt: updatedAtIso,
+          },
+        });
       }
-    );
-    return () => unsub();
+
+      const list = Array.from(latestBySlot.values())
+        .map((entry) => entry.sched)
+        .sort((a, b) => {
+          const cmp = a.startTime.localeCompare(b.startTime);
+          return cmp !== 0 ? cmp : a.shiftType.localeCompare(b.shiftType);
+        });
+
+      setMyOfficialTodaySchedules(list);
+      setOfficialTodaySchedulesLoaded(true);
+    };
+
+    const subscribeWithQuery = (fallback: boolean) => {
+      usedFallback = fallback;
+      const q = fallback
+        ? query(collection(db, path), where('isPublished', '==', true), limit(500))
+        : query(
+            collection(db, path),
+            where('date', '==', todayYmd),
+            where('isPublished', '==', true),
+            limit(200)
+          );
+
+      unsub = onSnapshot(
+        q,
+        (snapshot) => {
+          handleSnapshotDocs(
+            snapshot.docs.map((docSnap) => ({
+              id: docSnap.id,
+              data: () => docSnap.data() as Record<string, unknown>,
+            }))
+          );
+        },
+        (error: unknown) => {
+          if (!active) return;
+          const code =
+            typeof error === 'object' && error !== null && 'code' in error
+              ? String((error as { code?: unknown }).code || '')
+              : '';
+          if (!usedFallback && code === 'failed-precondition') {
+            unsub?.();
+            subscribeWithQuery(true);
+            return;
+          }
+          setOfficialTodaySchedulesLoaded(false);
+        }
+      );
+    };
+
+    subscribeWithQuery(false);
+
+    return () => {
+      active = false;
+      unsub?.();
+    };
   }, [
     firebaseUser,
     permissions.authorized,
@@ -1909,6 +2053,8 @@ function MainApp() {
     permissions.modules.attendance,
     currentUser?.email,
     currentUser?.displayName,
+    authorizedMembers,
+    todayYmd,
   ]);
 
   // ============================================================================
@@ -2973,42 +3119,39 @@ function MainApp() {
     }
   };
 
-  const todayStr = formatYmd(new Date());
   const effectiveScheduleLevel = resolveSchedulePermissionLevel(permissions);
-  const myTodaySchedules: WorkSchedule[] = [
-    ...myOfficialTodaySchedules.map((s) => {
-      const meta = getShiftMeta(s.shiftType);
-      return {
-        id: s.id,
-        ownerId: s.staffUid,
-        ownerEmail: currentUser.email,
-        employeeName: s.staffName,
-        title: meta.label,
-        workDate: s.date,
-        shiftType: 'custom' as ShiftType,
-        isDayOff: meta.isOffDay,
-        startTime: s.startTime,
-        endTime: s.endTime,
-        location: s.department || 'Cửa hàng',
-        status: 'confirmed' as ScheduleStatus,
-        note: s.note,
-        approvedBy: s.createdBy,
-        approvedAt: s.updatedAt,
-        version: 1,
-        updatedBy: s.createdBy,
-        syncedToSupabase: false,
-        createdAt: s.createdAt,
-        updatedAt: s.updatedAt,
-      };
-    }),
-    ...schedules.filter(
-      (s) =>
-        s.workDate === todayStr &&
-        normalizeEmail(s.ownerEmail) === normalizeEmail(currentUser.email) &&
-        s.status !== 'cancelled' &&
-        !myOfficialTodaySchedules.some((o) => o.id === s.id)
-    ),
-  ];
+  const myTodaySchedules: WorkSchedule[] = officialTodaySchedulesLoaded
+    ? myOfficialTodaySchedules.map((s) => {
+        const meta = getShiftMeta(s.shiftType);
+        return {
+          id: s.id,
+          ownerId: s.staffUid,
+          ownerEmail: currentUser.email,
+          employeeName: s.staffName,
+          title: meta.label,
+          workDate: s.date,
+          shiftType: 'custom' as ShiftType,
+          isDayOff: meta.isOffDay,
+          startTime: s.startTime,
+          endTime: s.endTime,
+          location: s.department || 'Cửa hàng',
+          status: 'confirmed' as ScheduleStatus,
+          note: s.note,
+          approvedBy: s.createdBy,
+          approvedAt: s.updatedAt,
+          version: 1,
+          updatedBy: s.createdBy,
+          syncedToSupabase: false,
+          createdAt: s.createdAt,
+          updatedAt: s.updatedAt,
+        };
+      })
+    : schedules.filter(
+        (s) =>
+          s.workDate === todayYmd &&
+          normalizeEmail(s.ownerEmail) === normalizeEmail(currentUser.email) &&
+          s.status !== 'cancelled'
+      );
 
   const sidebarCompact = uiPrefs.compactSidebar;
   const isSidebarCompactVisual = sidebarCompact && !sidebarHovered;

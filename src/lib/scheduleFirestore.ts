@@ -16,7 +16,11 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { OperationType, auth, db, handleFirestoreError } from './firebase';
-import { getShiftMeta, isValidScheduleShiftCode } from './scheduleMeta';
+import {
+  appendApprovedScheduleNote,
+  getShiftMeta,
+  isValidScheduleShiftCode,
+} from './scheduleMeta';
 import type {
   OfficialWorkSchedule,
   ScheduleMatrixConfig,
@@ -364,7 +368,7 @@ export async function approveRegistrationsAndPublish(
         endTime: meta.endTime,
         isPublished: true,
         sourceRegId: reg.id,
-        note: (reg.note || '').slice(0, 300),
+        note: appendApprovedScheduleNote(reg.note),
         isTrucDam: false,
         memberUids: members,
         createdBy: uid,
@@ -399,6 +403,23 @@ export async function markShiftRegistrationsApprovedOnly(
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'shiftRegistrations');
     }
+  }
+}
+
+export async function markOfficialScheduleApprovedNote(
+  scheduleId: string,
+  currentNote: string
+): Promise<void> {
+  const nextNote = appendApprovedScheduleNote(currentNote);
+  if (nextNote === (currentNote || '').trim()) return;
+  const path = `workSchedules/${scheduleId}`;
+  try {
+    await updateDoc(doc(db, 'workSchedules', scheduleId), {
+      note: nextNote,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

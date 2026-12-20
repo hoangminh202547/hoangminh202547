@@ -682,6 +682,11 @@ export function AttendanceTab({
                     <p className="text-xs font-mono text-slate-500 tabular-nums">
                       {s.startTime} – {s.endTime} {s.location ? `· ${s.location}` : ''}
                     </p>
+                    {s.note && (
+                      <p className="text-xs text-slate-600 leading-snug">
+                        Ghi chú: {s.note}
+                      </p>
+                    )}
                     {!existingRecord ? (
                       <span
                         className={`inline-block px-2 py-0.5 rounded border text-[11px] font-medium ${

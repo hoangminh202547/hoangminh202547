@@ -32,6 +32,7 @@ import {
   createShiftRegistrationsBatch,
   deleteOfficialWorkSchedule,
   deleteShiftRegistration,
+  markOfficialScheduleApprovedNote,
   markShiftRegistrationsApprovedOnly,
   rejectShiftRegistration,
   saveScheduleMatrixConfig,
@@ -54,6 +55,7 @@ import {
   getMondayOfWeek,
   getShiftMeta,
   getWeekDays,
+  hasApprovedScheduleNote,
 } from '../lib/scheduleMeta';
 import type {
   AuthenticatedUser,
@@ -979,7 +981,7 @@ export function WorkScheduleTab({
         staffName: canonicalStaff?.name || reg.staffName,
         department: canonicalStaff?.department || reg.department,
       };
-      const alreadyScheduled = syncedOfficialSchedules.some(
+      const matchedExisting = syncedOfficialSchedules.filter(
         (s) =>
           s.sourceRegId === reg.id ||
           (s.staffUid === canonicalUid &&
@@ -987,8 +989,13 @@ export function WorkScheduleTab({
             s.shiftType === reg.shiftType)
       );
       try {
-        if (alreadyScheduled) {
+        if (matchedExisting.length > 0) {
           await markShiftRegistrationsApprovedOnly([reg.id]);
+          await Promise.all(
+            matchedExisting
+              .filter((s) => !hasApprovedScheduleNote({ note: s.note }))
+              .map((s) => markOfficialScheduleApprovedNote(s.id, s.note))
+          );
           onNotify(
             'info',
             `Đã xác nhận duyệt đơn (ca ${getShiftMeta(reg.shiftType).shortLabel} của ${normalizedReg.staffName} ngày ${formatViDate(reg.date)} đã có trên lịch tuần).`
@@ -1044,22 +1051,28 @@ export function WorkScheduleTab({
       const seenSlots = new Set<string>();
       const toPublish: ShiftRegistration[] = [];
       const approvedOnlyIds: string[] = [];
+      const existingToMarkApproved = new Map<string, OfficialWorkSchedule>();
 
       for (const r of eligible) {
         const canonicalUid = aliasUidToCanonicalUid.get(r.staffUid) || r.staffUid;
         const canonicalStaff = staffByCanonicalUid.get(canonicalUid);
         const slotKey = `${canonicalUid}__${r.date}__${r.shiftType}`;
-        const exists =
-          syncedOfficialSchedules.some(
-            (s) =>
-              s.sourceRegId === r.id ||
-              (s.staffUid === canonicalUid &&
-                s.date === r.date &&
-                s.shiftType === r.shiftType)
-          ) || seenSlots.has(slotKey);
+        const matchedExisting = syncedOfficialSchedules.filter(
+          (s) =>
+            s.sourceRegId === r.id ||
+            (s.staffUid === canonicalUid &&
+              s.date === r.date &&
+              s.shiftType === r.shiftType)
+        );
+        const exists = matchedExisting.length > 0 || seenSlots.has(slotKey);
 
         if (exists) {
           approvedOnlyIds.push(r.id);
+          for (const existing of matchedExisting) {
+            if (!hasApprovedScheduleNote({ note: existing.note })) {
+              existingToMarkApproved.set(existing.id, existing);
+            }
+          }
         } else {
           seenSlots.add(slotKey);
           toPublish.push({
@@ -1077,6 +1090,13 @@ export function WorkScheduleTab({
         }
         if (approvedOnlyIds.length > 0) {
           await markShiftRegistrationsApprovedOnly(approvedOnlyIds);
+        }
+        if (existingToMarkApproved.size > 0) {
+          await Promise.all(
+            Array.from(existingToMarkApproved.values()).map((s) =>
+              markOfficialScheduleApprovedNote(s.id, s.note)
+            )
+          );
         }
         const skipped = pendingRegs.length - eligible.length;
         onScheduleActivity?.(
