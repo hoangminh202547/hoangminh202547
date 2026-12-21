@@ -379,7 +379,7 @@ export function AccessControlTab({
                   : 'Đồng bộ quyền sang Firestore chưa hoàn tất'}
               </p>
               <p className="text-xs text-amber-800 leading-relaxed">
-                Nhân viên mới được cấp quyền sẽ <strong>chưa thể đăng ký hoặc xem Lịch làm việc</strong> trên Firestore cho đến khi Quản lý kết nối đúng Gmail và bấm <strong>Kết nối Google &amp; Đồng bộ</strong>.
+                Nhân viên mới được cấp quyền sẽ <strong>chưa thể đồng bộ Lịch làm việc và Chấm công</strong> trên Firestore cho đến khi Quản lý kết nối đúng Gmail và bấm <strong>Kết nối Google &amp; Đồng bộ</strong>.
               </p>
             </div>
           </div>

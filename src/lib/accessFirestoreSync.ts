@@ -23,7 +23,6 @@ const VALID_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 interface FirestoreAccessFields {
   displayName: string;
   role: 'admin' | 'manager' | 'staff';
-  appRole: AuthorizedEmail['role'];
   allowBarcode: boolean;
   allowSchedule: boolean;
   allowExport: boolean;
@@ -32,6 +31,13 @@ interface FirestoreAccessFields {
   active: boolean;
   note: string;
   grantedBy: string;
+}
+
+export interface AccessFirestoreSyncResult {
+  syncedCount: number;
+  failedCount: number;
+  totalEligible: number;
+  firstError: string | null;
 }
 
 function mapMemberToFirestoreAccess(
@@ -94,10 +100,12 @@ function mapMemberToFirestoreAccess(
   ).slice(0, 254);
 
   const allowBarcode = Boolean(
-    member.barcodeView || member.barcodeCreate || member.modulePerms?.scanner
+    (member.barcodeView || member.barcodeCreate) &&
+      member.modulePerms?.scanner !== false
   );
   const allowSchedule = Boolean(
-    member.scheduleView || member.scheduleCreate || member.modulePerms?.schedule
+    (member.scheduleView || member.scheduleCreate) &&
+      member.modulePerms?.schedule !== false
   );
 
   return {
@@ -106,7 +114,6 @@ function mapMemberToFirestoreAccess(
     fields: {
       displayName: safeName,
       role,
-      appRole: member.role,
       allowBarcode,
       allowSchedule,
       allowExport: Boolean(member.allowExport),
@@ -123,7 +130,6 @@ const ALLOWED_FIRESTORE_ACCESS_KEYS = new Set([
   'email',
   'displayName',
   'role',
-  'appRole',
   'allowBarcode',
   'allowSchedule',
   'allowExport',
@@ -157,7 +163,6 @@ function hasAccessFieldsChanged(
   return (
     String(existingData.displayName || '') !== fields.displayName ||
     String(existingData.role || '') !== fields.role ||
-    String(existingData.appRole || '') !== fields.appRole ||
     Boolean(existingData.allowBarcode) !== fields.allowBarcode ||
     Boolean(existingData.allowSchedule) !== fields.allowSchedule ||
     Boolean(existingData.allowExport) !== fields.allowExport ||
@@ -261,7 +266,7 @@ type PendingSyncOp =
       fields: FirestoreAccessFields;
     };
 
-let inFlightSyncAll: Promise<number> | null = null;
+let inFlightSyncAll: Promise<AccessFirestoreSyncResult> | null = null;
 let queuedSyncAllArgs: {
   members: AuthorizedEmail[];
   fallbackGrantedBy: string;
@@ -270,8 +275,10 @@ let queuedSyncAllArgs: {
 async function runSyncAllMembersToFirestoreOnce(
   members: AuthorizedEmail[],
   fallbackGrantedBy: string
-): Promise<number> {
-  if (!auth.currentUser || members.length === 0) return 0;
+): Promise<AccessFirestoreSyncResult> {
+  if (!auth.currentUser || members.length === 0) {
+    return { syncedCount: 0, failedCount: 0, totalEligible: 0, firstError: null };
+  }
 
   const existingSnap = await getDocs(collection(db, 'authorized_emails'));
   const existingById = new Map<string, Record<string, unknown>>();
@@ -280,10 +287,12 @@ async function runSyncAllMembersToFirestoreOnce(
   }
 
   const pendingOps: PendingSyncOp[] = [];
+  let totalEligible = 0;
 
   for (const member of members) {
     const mapped = mapMemberToFirestoreAccess(member, fallbackGrantedBy);
     if (!mapped) continue;
+    totalEligible += 1;
 
     const existingData = existingById.get(mapped.docId);
     if (!existingData) {
@@ -316,9 +325,20 @@ async function runSyncAllMembersToFirestoreOnce(
     }
   }
 
-  if (pendingOps.length === 0) return 0;
+  if (pendingOps.length === 0) {
+    return { syncedCount: 0, failedCount: 0, totalEligible, firstError: null };
+  }
 
   let syncedCount = 0;
+  let failedCount = 0;
+  let firstError: string | null = null;
+  const recordErr = (err: unknown) => {
+    failedCount += 1;
+    if (!firstError) {
+      firstError = err instanceof Error ? err.message : String(err || 'Lỗi không xác định');
+    }
+  };
+
   const recreateOps = pendingOps.filter((op) => op.type === 'recreate');
   const batchableOps = pendingOps.filter((op) => op.type !== 'recreate');
 
@@ -327,6 +347,7 @@ async function runSyncAllMembersToFirestoreOnce(
       await recreateAccessDoc(op.docId, op.cleanEmail, op.fields);
       syncedCount += 1;
     } catch (err) {
+      recordErr(err);
       console.warn(`Không thể tái tạo quyền Firestore cho ${op.cleanEmail}:`, err);
     }
   }
@@ -381,6 +402,7 @@ async function runSyncAllMembersToFirestoreOnce(
             await recreateAccessDoc(op.docId, op.cleanEmail, op.fields);
             syncedCount += 1;
           } catch (singleErr) {
+            recordErr(singleErr);
             console.warn(
               `Không thể đồng bộ quyền Firestore cho ${op.cleanEmail}:`,
               singleErr
@@ -391,22 +413,27 @@ async function runSyncAllMembersToFirestoreOnce(
     }
   }
 
-  return syncedCount;
+  return { syncedCount, failedCount, totalEligible, firstError };
 }
 
 export async function syncAllMembersToFirestore(
   members: AuthorizedEmail[],
   fallbackGrantedBy: string
-): Promise<number> {
-  if (!auth.currentUser || members.length === 0) return 0;
+): Promise<AccessFirestoreSyncResult> {
+  if (!auth.currentUser || members.length === 0) {
+    return { syncedCount: 0, failedCount: 0, totalEligible: 0, firstError: null };
+  }
 
   if (inFlightSyncAll) {
     queuedSyncAllArgs = { members, fallbackGrantedBy };
     return inFlightSyncAll;
   }
 
-  const run = (async () => {
+  const run = (async (): Promise<AccessFirestoreSyncResult> => {
     let totalSynced = 0;
+    let lastFailed = 0;
+    let lastEligible = 0;
+    let lastError: string | null = null;
     let currentArgs: {
       members: AuthorizedEmail[];
       fallbackGrantedBy: string;
@@ -415,13 +442,22 @@ export async function syncAllMembersToFirestore(
     while (currentArgs) {
       const nextBatch = currentArgs;
       queuedSyncAllArgs = null;
-      totalSynced += await runSyncAllMembersToFirestoreOnce(
+      const res = await runSyncAllMembersToFirestoreOnce(
         nextBatch.members,
         nextBatch.fallbackGrantedBy
       );
+      totalSynced += res.syncedCount;
+      lastFailed = res.failedCount;
+      lastEligible = res.totalEligible;
+      lastError = res.firstError;
       currentArgs = queuedSyncAllArgs;
     }
-    return totalSynced;
+    return {
+      syncedCount: totalSynced,
+      failedCount: lastFailed,
+      totalEligible: lastEligible,
+      firstError: lastError,
+    };
   })();
 
   inFlightSyncAll = run;
